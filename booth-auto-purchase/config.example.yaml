@@ -6,6 +6,11 @@ cdp_url: http://127.0.0.1:9222
 # true = 只走到最终确认页，不点击「确认订单」。正式抢购时改为 false 或用 --live
 dry_run: true
 
+# 预热用的商品（任意店铺、有货、便宜的实体商品）。启动时会：加入购物车（如有 Cloudflare 验证，
+# 此时由你完成）→ 进入结算读取已保存地址 → 移出购物车 → 结算标签页保持打开。
+# 这样开售时既不会弹验证，又可以走最快的 direct_step3 路线。0 = 不预热
+warmup_item: 0
+
 # 要抢的商品。每个链接一份的情况，直接写商品 ID 即可；
 # 有多个规格时可以用 variation_ids 指定优先顺序（留空 = 任意可买规格）
 items:
@@ -31,7 +36,13 @@ checkout:
   # pixivcoban（推荐，预先充值）/ ucc（银行卡，经 PayPal 3D 验证，需要人工）/
   # econtext（便利店）/ minna_no_ginko / pixivpay_paypal / rakutenpay_v2 / atone / atone_lite
   payment_type: pixivcoban
-  skip_step2: false          # 用 probe_checkout.py 测试通过后再改成 true
+  # 到达最终确认页的路线（用 probe_checkout.py 测试哪条可行、哪条最快）：
+  #   standard     step1 → step2 → step3（与人工操作一致，最稳）
+  #   skip_step2   step1 → step3
+  #   direct_step3 直接 POST step3（需要 warmup_item；不可用时自动退回 skip_step2）
+  route: standard
+  # 最终金额最多可以比商品价格高出多少（运费等）。超出视为混入了其它商品，中止下单
+  max_extra_yen: 3000
   auto_click_create: true    # false = 停在最终确认页等你自己点
 
 notify:

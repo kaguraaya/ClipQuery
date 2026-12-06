@@ -5,26 +5,29 @@
     python bot.py --config config.yaml --live     # 真实下单（会点击「确认订单」）
 
 流程:
-    预检(登录/购物车/结算会话) → 等待开售窗口 → 轮询商品 JSON
-    → 发现可购买 → 加入购物车(页面内请求，被 Cloudflare 拦下则交给人) → 结算 → 通知
+    预检(登录/购物车/结算会话) → 预热(Cloudflare 放行 + 读取地址 + 打开结算标签页)
+    → 等待开售窗口 → 轮询商品 JSON → 发现可购买
+    → 加入购物车 → [并行] 购物车检查/清理  +  进入最终确认页 → 金额校验 → 确认订单 → 通知
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import random
 import sys
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from booth.checkout import (CART_EMPTY, FAILED, NEED_3DS, NEED_COBAN, NEED_HUMAN,
-                            NEED_LOGIN, READY, SUCCESS, run_checkout)
-from booth.common import (JS_CART_ADD, JS_CART_ADD_FORM, Config, ItemCfg, beep, connect,
-                          dump, fetch_json, fmt_ms, is_cf_challenge_html, load_config, log,
-                          notify, pick_variations, snapshot)
+from booth.checkout import (ABORTED, CART_EMPTY, FAILED, NEED_3DS, NEED_COBAN, NEED_HUMAN,
+                            NEED_LOGIN, READY, SUCCESS, capture_profile, run_checkout)
+from booth.common import (JS_CART_ADD, JS_CART_ADD_FORM, JS_CART_ENSURE, JS_CART_REMOVE, LOG_DIR,
+                          Config, ItemCfg, beep, connect, dump, fetch_json, fmt_ms,
+                          is_cf_challenge_html, load_config, log, notify, pick_variations, snapshot)
 
 MAX_ATTEMPTS_PER_ITEM = 3
+PROFILE_FILE = LOG_DIR / "checkout_profile.json"   # 本地保存的地址字段（logs/ 不会被提交）
 
 
 @dataclass
@@ -53,6 +56,8 @@ class Bot:
         self.shops: dict[str, Shop] = {}
         self.ctx = None
         self.monitor = None
+        self.warm_checkout = None        # 停在 checkout.booth.pm 的预热标签页
+        self.profile: dict | None = None
         self.tasks: set[asyncio.Task] = set()
 
     # ------------------------------------------------------------------ preflight
@@ -91,32 +96,77 @@ class Bot:
                 log(f"店铺 {shop.sub}: 未登录 BOOTH（js_const_user_signed_in={signed}）", tag="preflight")
                 ok = False
             cart = await fetch_json(shop.page, "/cart.json")
-            others = []
-            for c in (cart.get("data") or {}).get("carts", []):
-                for ci in c.get("cart_items", []):
-                    others.append(ci["variation"]["full_name"] if ci.get("variation") else ci.get("id"))
+            others = [ci["variation"]["full_name"]
+                      for c in (cart.get("data") or {}).get("carts", [])
+                      if (c.get("shop") or {}).get("subdomain", shop.sub) == shop.sub
+                      for ci in c.get("cart_items", []) if ci.get("variation")]
             if others:
-                log(f"店铺 {shop.sub}: ⚠ 购物车里已有 {others}，结算时会一起买下，请先清空", tag="preflight")
-                ok = False
+                log(f"店铺 {shop.sub}: 购物车里已有 {others}。下单时会自动移除（不影响速度），"
+                    f"如果想保留请现在手动处理", tag="preflight")
 
-        # 结算会话：购物车为空时 step1 会跳回购物车；若跳到登录页说明需要重新登录
-        if self.shops:
+        if cfg.warmup_item:
+            ok &= await self.warmup()
+        elif PROFILE_FILE.exists():
+            self.profile = json.loads(PROFILE_FILE.read_text(encoding="utf-8"))
+            log("已从本地读取地址字段（未配置 warmup_item，无法预热结算标签页）", tag="preflight")
+
+        if not cfg.warmup_item and self.shops:
             shop = next(iter(self.shops.values()))
             p = await self.ctx.new_page()
             await p.goto(f"https://checkout.booth.pm/checkout/step1?uuid={shop.uuid}",
                          wait_until="domcontentloaded")
             if "sign_in" in p.url or "accounts.pixiv.net" in p.url:
-                log("结算会话已失效，请在这个 Chrome 里手动走一次结算登录（登录 pixiv）", tag="preflight")
+                log("结算会话已失效，请在这个 Chrome 里手动走一次结算登录", tag="preflight")
                 ok = False
-            else:
-                log(f"结算会话正常（{p.url[:60]}）", tag="preflight")
             await p.close()
-        log(f"预检{'通过' if ok else '未通过'}；支付方式={cfg.payment_type} skip_step2={cfg.skip_step2} "
+        if cfg.route == "direct_step3" and not (self.warm_checkout and self.profile):
+            log("⚠ route=direct_step3 需要 warmup_item，本次会退回 skip_step2", tag="preflight")
+        log(f"预检{'通过' if ok else '未通过'}；支付={cfg.payment_type} 路线={cfg.route} "
             f"dry_run={cfg.dry_run}", tag="preflight")
         return ok
 
+    async def warmup(self) -> bool:
+        """开售前用一件有货商品走一遍：
+        1) 加入购物车 —— 如有 Cloudflare 验证，现在就由你完成，开售时就不会再弹；
+        2) 进入结算 step2，读取已保存地址，用于 direct_step3 路线；
+        3) 移出购物车，结算标签页保持打开（checkout.booth.pm 的会话和 CSRF 已就绪）。"""
+        tag = "warmup"
+        r = await fetch_json(self.monitor, f"https://booth.pm/ja/items/{self.cfg.warmup_item}.json")
+        d = r.get("data") or {}
+        picks = pick_variations(d, [])
+        if not picks:
+            log(f"预热商品 {self.cfg.warmup_item} 当前不可购买，跳过预热", tag=tag)
+            return True
+        sub, uuid, vid = d["shop"]["subdomain"], d["shop"]["uuid"], picks[0]["id"]
+        page = await self.ctx.new_page()
+        await page.goto(f"https://{sub}.booth.pm/items/{self.cfg.warmup_item}", wait_until="domcontentloaded")
+        shop = Shop(sub, uuid, page)
+        if not await self.add_to_cart(shop, vid, tag):
+            log("预热：加入购物车失败", tag=tag)
+            return False
+        self.warm_checkout = await self.ctx.new_page()
+        prof = await capture_profile(self.warm_checkout, uuid, self.cfg.payment_type)
+        if "sign_in" in self.warm_checkout.url or "accounts.pixiv.net" in self.warm_checkout.url:
+            await self.warm_checkout.bring_to_front()
+            await notify(self.cfg, "🔑 结算需要重新登录，请在 Chrome 中完成后重新启动")
+            return False
+        if prof:
+            self.profile = prof
+            try:
+                PROFILE_FILE.write_text(json.dumps(prof, ensure_ascii=False), encoding="utf-8")
+            except OSError as e:
+                log(f"保存地址字段失败（不影响本次运行）: {e!r}", tag=tag)
+            log(f"预热：已读取地址字段 {sorted(prof)}", tag=tag)
+        else:
+            log("预热：没有读到已保存地址（虚拟商品店铺或页面结构变化）", tag=tag)
+        await page.evaluate(JS_CART_REMOVE, {"vid": vid})
+        if sub not in self.shops:
+            await page.close()
+        log("预热完成：Cloudflare 放行有效，结算标签页已就绪", tag=tag)
+        return True
+
     # ------------------------------------------------------------------ cart
-    async def add_to_cart(self, shop: Shop, vid: int, tag: str) -> bool:
+    async def add_to_cart(self, shop: Shop, vid: int, tag: str, verify: bool = True) -> bool:
         page = shop.page
         r = await page.evaluate(JS_CART_ADD, {"vid": vid})
         log(f"加入购物车 vid={vid} → {r.get('status')} cf={r.get('cf')} {fmt_ms(r.get('ms'))}", tag=tag)
@@ -133,54 +183,72 @@ class Bot:
             deadline = time.time() + 180
             while time.time() < deadline:
                 try:
-                    html = await page.content()
-                    if "/cart" in page.url and not is_cf_challenge_html(html):
+                    if "/cart" in page.url and not is_cf_challenge_html(await page.content()):
                         break
                 except Exception:
-                    pass  # 验证过程中页面在跳转
-                await asyncio.sleep(0.5)
+                    pass
+                await asyncio.sleep(0.3)
             else:
                 await snapshot(page, "cf-timeout")
                 return False
+            verify = True
         elif r.get("status") != 200:
             return False
-        # 以购物车内容为准进行校验
+        if not verify:
+            return True
         cart = await fetch_json(page, "/cart.json")
         vids = {ci["variation"]["id"] for c in (cart.get("data") or {}).get("carts", [])
                 for ci in c.get("cart_items", []) if ci.get("variation")}
         ok = vid in vids
-        log(f"购物车校验 vid={vid}: {'✔ 已在购物车' if ok else '✘ 不在购物车'}", tag=tag)
+        log(f"购物车校验 vid={vid}: {'✔' if ok else '✘ 不在购物车'}", tag=tag)
         return ok
 
     # ------------------------------------------------------------------ purchase
     async def purchase(self, shop: Shop, picks: list[tuple[ItemState, dict]]) -> None:
         tag = f"buy:{shop.sub}"
         async with shop.lock:
-            added: list[ItemState] = []
+            added: list[tuple[ItemState, dict]] = []
             for st, v in picks:
                 if st.done:
                     continue
                 st.attempts += 1
-                if await self.add_to_cart(shop, v["id"], tag):
-                    added.append(st)
+                # 快速路径：只看 POST 是否成功，购物车内容交给下面的并行检查
+                if await self.add_to_cart(shop, v["id"], tag, verify=False):
+                    added.append((st, v))
             if not added:
                 return
-            names = ", ".join(f"{s.cfg.id}" for s in added)
-            page = await self.ctx.new_page()
+            expected = {str(v["id"]): 1 for _, v in added}
+            expected_total = sum(int(v.get("price") or 0) for _, v in added) or None
+            names = ", ".join(str(s.cfg.id) for s, _ in added)
+
+            # 购物车检查与进入确认页并行进行
+            ensure_task = asyncio.create_task(shop.page.evaluate(JS_CART_ENSURE, {"expected": expected}))
+
+            async def pre_create() -> str:
+                res = await ensure_task
+                log(f"购物车检查 {fmt_ms(res.get('ms'))} 原有={[(i['vid'], i['qty']) for i in res['before']]} "
+                    f"修正后={[(i['vid'], i['qty']) for i in res['after']]}", tag=tag)
+                if not res["clean"]:
+                    return f"abort: 购物车与预期不符 {res['after']}（预期 {expected}）"
+                return "refresh" if res["changed"] else "ok"
+
+            if self.warm_checkout and not self.warm_checkout.is_closed():
+                page, self.warm_checkout = self.warm_checkout, None   # 预热页只能用一次
+            else:
+                page = await self.ctx.new_page()
             try:
-                res = await run_checkout(page, shop.uuid, self.cfg, tag=tag)
+                res = await run_checkout(page, shop.uuid, self.cfg, tag=tag, profile=self.profile,
+                                         expected_total=expected_total, pre_create=pre_create)
             except Exception as e:
                 await snapshot(page, "checkout-exception")
-                res = None
                 log(f"结算异常: {e!r}", tag=tag)
-            if res is None:
-                await notify(self.cfg, f"✘ [{shop.sub}] 商品 {names} 结算异常，请人工检查")
+                await notify(self.cfg, f"✘ [{shop.sub}] 商品 {names} 结算异常，请人工检查: {e!r}")
                 return
-            log(f"结算结果 {res.status} 耗时={res.timings} {res.detail}", tag=tag)
-            if res.status in (SUCCESS, READY, NEED_COBAN, NEED_3DS, NEED_HUMAN):
-                for s in added:
+            log(f"结算结果 {res.status} 金额={res.amount} 耗时={res.timings} {res.detail}", tag=tag)
+            if res.status in (SUCCESS, READY, NEED_COBAN, NEED_3DS, NEED_HUMAN, ABORTED):
+                for s, _ in added:
                     s.done = True
-            if res.status in (NEED_COBAN, NEED_3DS, NEED_HUMAN, NEED_LOGIN, READY):
+            if res.status not in (SUCCESS,):
                 await page.bring_to_front()
                 beep()
             msg = {
@@ -190,10 +258,11 @@ class Bot:
                 NEED_3DS: "💳 订单已提交，请在 Chrome 中完成银行卡 3D 验证",
                 NEED_HUMAN: "👀 需要人工查看",
                 NEED_LOGIN: "🔑 结算需要重新登录",
+                ABORTED: "⛔ 已中止（购物车或金额异常，未下单）",
                 CART_EMPTY: "✘ 购物车为空（可能已被抢光）",
                 FAILED: "✘ 结算失败",
             }.get(res.status, res.status)
-            await notify(self.cfg, f"{msg} [{shop.sub}] 商品 {names}\n{res.detail}\n{res.url}")
+            await notify(self.cfg, f"{msg} [{shop.sub}] 商品 {names} 金额 {res.amount}\n{res.detail}\n{res.url}")
 
     # ------------------------------------------------------------------ monitor
     async def poll_once(self) -> None:
@@ -227,12 +296,12 @@ class Bot:
     def all_done(self) -> bool:
         return all(s.done or s.attempts >= MAX_ATTEMPTS_PER_ITEM for s in self.items.values())
 
-    async def run(self) -> None:
+    async def run(self, assume_yes: bool = False) -> None:
         cfg = self.cfg
         pw, browser, self.ctx = await connect(cfg.cdp_url)
         try:
             if not await self.preflight():
-                if input("预检未通过，仍然继续？(y/N) ").strip().lower() != "y":
+                if assume_yes or input("预检未通过，仍然继续？(y/N) ").strip().lower() != "y":
                     return
             await notify(cfg, f"BOOTH bot 已启动，监控 {len(self.items)} 个商品，dry_run={cfg.dry_run}")
             if cfg.window_start:

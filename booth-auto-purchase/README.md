@@ -19,6 +19,29 @@ pip install -r requirements.txt
 copy config.example.yaml config.yaml   # macOS: cp ...
 ```
 
+## 关于 Cloudflare：让它像正常浏览器一样通过
+
+- 程序连接的是**你自己正常启动的 Chrome**（有界面、真实用户目录、你自己的登录），不是自动化专用的无头浏览器。
+- 验证通过后的放行凭证 `cf_clearance` 作用于整个 booth.pm，有效期约 1 年。
+  配置 `warmup_item` 后，程序启动时会先加一次购物车，如果要验证，就在开售前完成，开售时不会再弹。
+- 尽量保持同一个网络/IP、同一个 Chrome 用户目录；换网络后建议重新预热。
+- 轮询间隔不要太激进（默认 1.5 秒），过于频繁的请求本身就会引来验证或限流，反而更慢。
+- 万一开售时仍弹出验证：窗口会切到前台并发出提示音，点一下即可，程序会自动继续。
+
+## 速度设计
+
+开售后的关键路径：
+
+```
+检测到可购买 → 加入购物车(页面内请求, ~150ms)
+            → [并行] 购物车检查/移除同店铺残留商品
+            → [并行] 进入最终确认页（direct_step3: 1 次请求）
+            → 金额校验 → 点击确认订单（只点一次）
+```
+
+- 购物车检查与进入确认页同时进行，正常情况下不增加耗时；如果检查时移除了残留商品，会重新进入确认页以刷新金额。
+- 确认页金额与商品价格不符（超过 `max_extra_yen`）时中止，不会下单。
+
 ## 一次性准备（在开售前做完）
 
 1. 运行 `start_chrome_windows.bat`（或 `start_chrome_mac.sh`），会打开一个带调试端口、使用独立用户目录的 Chrome。
@@ -39,7 +62,11 @@ python probe_monitor.py <商品ID> --watch --interval 30
 
 # 2) 结算链路：用一件「有货的、便宜的实体商品」测试，默认不下单，结束后自动移出购物车
 python probe_checkout.py --item <测试商品ID>
-#    报告：logs/probe-*.json（加入购物车耗时、各步耗时、能否跳过 step2、可用支付方式）
+#    同时测试购物车清理（再给一件同店铺有货商品）：
+python probe_checkout.py --item <测试商品ID> --extra-item <同店铺另一商品ID>
+#    报告：logs/probe-*.json
+#      E3 四条路线（standard / skip_step2 / direct_step3 / cross_origin）是否可行、各自耗时
+#      E4 字段矩阵：去掉/修改哪些字段服务器仍然接受
 
 # 3) （可选）真实提交一次，看 coban 支付确认页，然后你手动完成或取消
 python probe_checkout.py --item <测试商品ID> --payment pixivcoban --create

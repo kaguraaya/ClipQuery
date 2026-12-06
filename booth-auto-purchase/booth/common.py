@@ -52,7 +52,9 @@ class Config:
     poll_interval: float
     idle_poll_interval: float
     payment_type: str
-    skip_step2: bool
+    route: str                     # standard / skip_step2 / direct_step3
+    warmup_item: int               # 0 = 不预热
+    max_extra_yen: int             # 最终金额允许比商品价高出多少（运费等）
     dry_run: bool
     auto_click_create: bool
     discord_webhook: str
@@ -93,7 +95,9 @@ def load_config(path: str | os.PathLike) -> Config:
         poll_interval=max(0.5, float(poll.get("interval", 1.5))),
         idle_poll_interval=max(10.0, float(poll.get("idle_interval", 60))),
         payment_type=co.get("payment_type", "pixivcoban"),
-        skip_step2=bool(co.get("skip_step2", False)),
+        route=co.get("route") or ("skip_step2" if co.get("skip_step2") else "standard"),
+        warmup_item=int(raw.get("warmup_item") or 0),
+        max_extra_yen=int(co.get("max_extra_yen", 3000)),
         dry_run=bool(raw.get("dry_run", True)),
         auto_click_create=bool(co.get("auto_click_create", True)),
         discord_webhook=nt.get("discord_webhook", "") or "",
@@ -208,6 +212,39 @@ JS_CART_ADD_FORM = """
     const i = document.createElement('input'); i.type = 'hidden'; i.name = k; i.value = v; f.appendChild(i);
   }
   document.body.appendChild(f); f.submit();
+}
+"""
+
+# 检查并修正当前店铺的购物车：只保留 expected 中的规格和数量，其余并发移除。
+# 购物车按店铺分组，这里只看当前店铺（子域名）那一组，其它店铺不影响本次结算。
+JS_CART_ENSURE = """
+async ({expected}) => {
+  const sub = location.hostname.split('.')[0];
+  const meta = document.querySelector('meta[name="csrf-token"]');
+  const hdr = {'Content-Type': 'application/json', 'Accept': 'application/json',
+               'X-CSRF-Token': meta ? meta.content : ''};
+  const get = async () => {
+    const r = await fetch('/cart.json', {credentials: 'include', cache: 'no-store',
+                                         headers: {'Accept': 'application/json'}});
+    const j = await r.json();
+    return (j.carts || []).filter(c => !c.shop || c.shop.subdomain === sub)
+      .flatMap(c => (c.cart_items || []).map(ci => ({
+        vid: ci.variation ? ci.variation.id : null, qty: ci.quantity,
+        name: ci.variation ? ci.variation.full_name : ''})));
+  };
+  const t0 = performance.now();
+  const before = await get();
+  const fixes = before.filter(it => (expected[String(it.vid)] || 0) !== it.qty).map(it =>
+    fetch('/cart.json', {method: 'PUT', credentials: 'include', headers: hdr,
+      body: JSON.stringify({cart_item: {variation_id: it.vid,
+                            quantity: expected[String(it.vid)] || 0, is_gift: false}})})
+      .then(r => r.status));
+  let after = before, statuses = [];
+  if (fixes.length) { statuses = await Promise.all(fixes); after = await get(); }
+  const want = Object.keys(expected);
+  const clean = after.length === want.length &&
+                after.every(it => (expected[String(it.vid)] || 0) === it.qty);
+  return {before, after, changed: fixes.length > 0, statuses, clean, ms: performance.now() - t0};
 }
 """
 
