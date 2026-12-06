@@ -20,7 +20,7 @@ import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from booth.checkout import (ABORTED, CART_EMPTY, FAILED, NEED_3DS, NEED_COBAN, NEED_HUMAN,
+from booth.checkout import (LAUNCHPAD, ABORTED, CART_EMPTY, FAILED, NEED_3DS, NEED_COBAN, NEED_HUMAN,
                             NEED_LOGIN, READY, SUCCESS, capture_profile, run_checkout)
 from booth.common import (JS_CART_ADD, JS_CART_ADD_FORM, JS_CART_ENSURE, JS_CART_REMOVE, LOG_DIR,
                           Config, ItemCfg, beep, connect, dump, fetch_json, fmt_ms,
@@ -46,6 +46,7 @@ class Shop:
     sub: str
     uuid: str
     page: object = None              # 店铺子域名上的标签页（加入购物车用，同源）
+    launch: object = None            # 预先打开的 checkout 域名起跳页（direct_step3 用）
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -58,6 +59,7 @@ class Bot:
         self.monitor = None
         self.warm_checkout = None        # 停在 checkout.booth.pm 的预热标签页
         self.profile: dict | None = None
+        self.ck_token: str | None = None  # 结算域名页面上的 CSRF 令牌（预热时读取）
         self.tasks: set[asyncio.Task] = set()
 
     # ------------------------------------------------------------------ preflight
@@ -119,11 +121,30 @@ class Bot:
                 log("结算会话已失效，请在这个 Chrome 里手动走一次结算登录", tag="preflight")
                 ok = False
             await p.close()
-        if cfg.route == "direct_step3" and not (self.warm_checkout and self.profile):
-            log("⚠ route=direct_step3 需要 warmup_item，本次会退回 skip_step2", tag="preflight")
+        if cfg.route == "direct_step3":
+            for shop in self.shops.values():
+                await self.open_launchpad(shop)
+            log(f"direct_step3：起跳页已就绪，令牌来源={'结算页(预热)' if self.ck_token else '店铺页'}"
+                f"（失败时自动退回 skip_step2）", tag="preflight")
         log(f"预检{'通过' if ok else '未通过'}；支付={cfg.payment_type} 路线={cfg.route} "
             f"dry_run={cfg.dry_run}", tag="preflight")
         return ok
+
+    async def open_launchpad(self, shop: Shop) -> None:
+        try:
+            p = await self.ctx.new_page()
+            await p.goto(LAUNCHPAD, wait_until="domcontentloaded")
+            shop.launch = p
+        except Exception as e:
+            log(f"打开起跳页失败（不影响，会现场打开）: {e!r}", tag=shop.sub)
+
+    async def token_for(self, shop: Shop) -> str | None:
+        if self.ck_token:
+            return self.ck_token
+        try:
+            return await shop.page.evaluate("() => document.querySelector('meta[name=csrf-token]')?.content")
+        except Exception:
+            return None
 
     async def warmup(self) -> bool:
         """开售前用一件有货商品走一遍：
@@ -150,6 +171,8 @@ class Bot:
             await self.warm_checkout.bring_to_front()
             await notify(self.cfg, "🔑 结算需要重新登录，请在 Chrome 中完成后重新启动")
             return False
+        self.ck_token = await self.warm_checkout.evaluate(
+            "() => document.querySelector('meta[name=csrf-token]')?.content")
         if prof:
             self.profile = prof
             try:
@@ -232,19 +255,28 @@ class Bot:
                     return f"abort: 购物车与预期不符 {res['after']}（预期 {expected}）"
                 return "refresh" if res["changed"] else "ok"
 
+            token = None
             if self.warm_checkout and not self.warm_checkout.is_closed():
-                page, self.warm_checkout = self.warm_checkout, None   # 预热页只能用一次
+                page, self.warm_checkout = self.warm_checkout, None   # 预热页只能用一次（自带令牌）
+            elif shop.launch and not shop.launch.is_closed():
+                page, shop.launch = shop.launch, None
+                token = await self.token_for(shop)
             else:
                 page = await self.ctx.new_page()
+                token = await self.token_for(shop)
             try:
                 res = await run_checkout(page, shop.uuid, self.cfg, tag=tag, profile=self.profile,
-                                         expected_total=expected_total, pre_create=pre_create)
+                                         expected_total=expected_total, pre_create=pre_create, token=token)
             except Exception as e:
                 await snapshot(page, "checkout-exception")
                 log(f"结算异常: {e!r}", tag=tag)
                 await notify(self.cfg, f"✘ [{shop.sub}] 商品 {names} 结算异常，请人工检查: {e!r}")
                 return
             log(f"结算结果 {res.status} 金额={res.amount} 耗时={res.timings} {res.detail}", tag=tag)
+            if self.cfg.route == "direct_step3":   # 为下一次下单补一个起跳页（关键路径之后再做）
+                t = asyncio.create_task(self.open_launchpad(shop))
+                self.tasks.add(t)
+                t.add_done_callback(self.tasks.discard)
             if res.status in (SUCCESS, READY, NEED_COBAN, NEED_3DS, NEED_HUMAN, ABORTED):
                 for s, _ in added:
                     s.done = True

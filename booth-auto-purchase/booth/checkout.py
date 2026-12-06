@@ -18,6 +18,9 @@ from urllib.parse import urlparse
 from .common import Config, log, snapshot
 
 CHECKOUT = "https://checkout.booth.pm"
+# 「起跳页」：任意一个 checkout.booth.pm 域名下的轻量页面。从这里提交表单，请求来源与正常结算一致。
+# 不需要购物车里有东西就能打开，所以可以在开售前为每次下单准备好。
+LAUNCHPAD = f"{CHECKOUT}/robots.txt"
 ROUTES = ("standard", "skip_step2", "direct_step3")
 
 SUCCESS = "SUCCESS"
@@ -122,11 +125,13 @@ def classify(url: str) -> str | None:
     return None
 
 
-def step3_fields(uuid: str, profile: dict, payment_type: str) -> dict:
+def step3_fields(uuid: str, profile: dict | None, payment_type: str, full: bool = False) -> dict:
+    """实测（E4 字段矩阵）：服务器只需要 uuid + payment_type，地址会自动使用已保存的地址。"""
     f = {"uuid": uuid}
-    f.update(profile)
+    if full and profile:
+        f.update(profile)
+        f.setdefault("button", "")
     f["order[payment_type]"] = payment_type
-    f.setdefault("button", "")
     return f
 
 
@@ -143,8 +148,12 @@ async def submit_form(page, selector: str, action: str | None = None) -> None:
     await _nav(page, go)
 
 
-async def post_nav(page, action: str, fields: dict, token: str | None = None) -> None:
-    await _nav(page, lambda: page.evaluate(JS_POST_NAV, {"action": action, "fields": fields, "token": token}))
+async def post_nav(page, action: str, fields: dict, token: str | None = None, timeout: float = 20000) -> None:
+    """以表单跳转方式提交，等到目标页面（checkout 域名）加载完成。"""
+    target = urlparse(action).netloc or urlparse(page.url).netloc
+    async with page.expect_navigation(url=lambda u: urlparse(u).netloc == target or classify(u) is not None,
+                                      wait_until="domcontentloaded", timeout=timeout):
+        await page.evaluate(JS_POST_NAV, {"action": action, "fields": fields, "token": token})
 
 
 async def post_fetch(page, action: str, fields: dict) -> dict:
@@ -181,19 +190,28 @@ async def capture_profile(page, uuid: str, payment_type: str) -> dict | None:
 
 
 async def goto_step3(page, uuid: str, cfg: Config, route: str, profile: dict | None,
-                     T: dict, t0: float) -> CheckoutResult | None:
+                     T: dict, t0: float, token: str | None = None) -> CheckoutResult | None:
     """把 page 带到最终确认页。成功返回 None，失败返回结果。"""
     def mark(k: str) -> None:
         while k in T:          # 刷新确认页时不覆盖第一次的计时
             k += "'"
         T[k] = round((time.perf_counter() - t0) * 1000)
 
-    if route == "direct_step3" and profile and urlparse(page.url).netloc == "checkout.booth.pm":
-        await post_nav(page, "/checkout/step3", step3_fields(uuid, profile, cfg.payment_type))
-        mark("direct_step3")
-    else:
-        if route == "direct_step3":
-            route = "skip_step2"  # 没有预热页或地址信息时退回
+    if route == "direct_step3" and urlparse(page.url).netloc != "checkout.booth.pm":
+        await page.goto(LAUNCHPAD, wait_until="domcontentloaded")   # 没有准备好的起跳页时现开一个
+        mark("launchpad")
+    if route == "direct_step3":
+        try:
+            await post_nav(page, f"{CHECKOUT}/checkout/step3", step3_fields(uuid, profile, cfg.payment_type),
+                           token=token)
+            mark("direct_step3")
+            if classify(page.url) is None and not await page.query_selector("form.recaptcha-form"):
+                log(f"direct_step3 未到达确认页（{page.url[:60]}），退回 skip_step2")
+                route = "skip_step2"
+        except Exception as e:
+            log(f"direct_step3 异常 {e!r}，退回 skip_step2")
+            route = "skip_step2"
+    if route != "direct_step3":
         await page.goto(f"{CHECKOUT}/checkout/step1?uuid={uuid}", wait_until="domcontentloaded")
         mark("step1")
         c = classify(page.url)
@@ -232,13 +250,13 @@ PreCreateHook = Callable[[], Awaitable[str]]   # 返回 "ok" / "refresh" / "abor
 async def run_checkout(page, shop_uuid: str, cfg: Config, *, tag: str = "checkout",
                        route: str | None = None, profile: dict | None = None,
                        expected_total: int | None = None, pre_create: PreCreateHook | None = None,
-                       stop_before_create: bool | None = None) -> CheckoutResult:
+                       stop_before_create: bool | None = None, token: str | None = None) -> CheckoutResult:
     stop = cfg.dry_run if stop_before_create is None else stop_before_create
     route = route or cfg.route
     T: dict[str, float] = {}
     t0 = time.perf_counter()
 
-    r = await goto_step3(page, shop_uuid, cfg, route, profile, T, t0)
+    r = await goto_step3(page, shop_uuid, cfg, route, profile, T, t0, token)
     if r:
         return r
 
@@ -249,7 +267,7 @@ async def run_checkout(page, shop_uuid: str, cfg: Config, *, tag: str = "checkou
         if verdict.startswith("abort"):
             return CheckoutResult(ABORTED, page.url, verdict, T)
         if verdict == "refresh":  # 购物车被修正过，重新进入 step3 以刷新金额
-            r = await goto_step3(page, shop_uuid, cfg, route, profile, T, t0)
+            r = await goto_step3(page, shop_uuid, cfg, route, profile, T, t0, token)
             if r:
                 return r
 

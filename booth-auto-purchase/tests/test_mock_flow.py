@@ -110,16 +110,22 @@ class MockBooth:
                                            body=json.dumps({"carts": carts}))
             return await html("<h1>cart</h1>" if path == "/cart" else "item page")
         if host == "checkout.booth.pm":
+            if path == "/robots.txt":
+                return await route.fulfill(status=200, content_type="text/plain", body="User-agent: *")
+            if path == "/checkout/step3" and form.get("authenticity_token") != "CSRF":
+                return await route.fulfill(status=422, content_type="text/html", body="<html><body>422</body></html>")
             if not self.cart and path in ("/checkout/step1", "/checkout/step3"):
                 return await redirect(f"https://{SHOP}.booth.pm/cart")
             if path == "/checkout/step1":
                 radios = "".join(f"<input type=radio name='order[payment_type]' value='{p}'>"
                                  for p in ("pixivcoban", "ucc", "econtext"))
                 return await html(f"<form id=new_order class=new_order action='https://checkout.booth.pm/checkout/step2' "
-                                  f"method=post><input type=hidden name=uuid value='{UUID}'>{radios}"
+                                  f"method=post><input type=hidden name=authenticity_token value='CSRF'>"
+                                  f"<input type=hidden name=uuid value='{UUID}'>{radios}"
                                   f"<input type=submit name=commit value='Next'></form>")
             if path == "/checkout/step2":
                 return await html("<form class=new_shipping_address action='/checkout/step3' method=post>"
+                                  "<input type=hidden name=authenticity_token value='CSRF'>"
                                   "<input type=hidden name='order[warehouse_shipping_method]' value='box'>"
                                   "<input type=hidden name='shipping_address[name]' value='TEST'>"
                                   "<input type=hidden name='save_address' value=''>"
@@ -211,6 +217,12 @@ async def main() -> None:
     checks.append(("预热 + direct_step3 + 清理同店铺残留",
                    st == NEED_COBAN and m.created == 1 and LEFTOVER_VID not in m.cart
                    and sum("checkout/step1" in x for x in m.log) == 1))  # 只有预热时访问过 step1
+
+    m = MockBooth()
+    st = await run_case("direct_step3 无预热（起跳页 + 店铺令牌）", m, route="direct_step3", dry_run=False)
+    checks.append(("direct_step3 无预热（起跳页 + 店铺令牌）",
+                   st == NEED_COBAN and m.created == 1 and sum("checkout/step1" in x for x in m.log) <= 1
+                   and any("robots.txt" in x for x in m.log)))
 
     m = MockBooth(leftover=True, sticky_leftover=True)
     checks.append(("残留无法移除 → 中止", await run_case("残留无法移除 → 中止", m, dry_run=False) == ABORTED

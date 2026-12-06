@@ -33,7 +33,8 @@ window:
   lead_seconds: 120          # 在 start 之前多少秒开始高频轮询
 
 polling:
-  interval: 1.5              # 窗口内每轮间隔（秒，最小 0.5）。每轮会并发请求所有商品
+  interval: 1.0              # 窗口内每轮间隔（秒，最小 0.5）。每轮会并发请求所有商品。
+                             # 发现上架的平均延迟 ≈ 间隔/2 + 一次请求耗时；太小可能被限流
   idle_interval: 60          # 窗口外的间隔（秒，最小 10）
 
 checkout:
@@ -44,8 +45,9 @@ checkout:
   # 到达最终确认页的路线（用 probe_checkout.py 测试哪条可行、哪条最快）：
   #   standard     step1 → step2 → step3（与人工操作一致，最稳）
   #   skip_step2   step1 → step3
-  #   direct_step3 直接 POST step3（需要 warmup_item；不可用时自动退回 skip_step2）
-  route: standard
+  #   direct_step3 直接 POST step3（实测最快：约 0.6~0.9s，标准流程约 2.2~2.9s）
+  #                不可用时会自动退回 skip_step2
+  route: direct_step3
   # 最终金额最多可以比商品价格高出多少（运费等）。超出视为混入了其它商品，中止下单
   max_extra_yen: 3000
   auto_click_create: true    # false = 停在最终确认页等你自己点

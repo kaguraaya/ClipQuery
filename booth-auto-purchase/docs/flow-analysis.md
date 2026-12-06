@@ -45,6 +45,22 @@
 - 加入购物车用页面内 `fetch`（约 100~300ms），不需要等整页跳转。
 - 商品页、推荐、收藏、统计等请求全部不需要。
 
+## 4.1 实测结果（2026-12-07，probe_checkout.py）
+
+| 路线 | 到确认页耗时 | 结果 |
+|---|---|---|
+| standard（step1→2→3） | 2.2~2.9s | 可行 |
+| skip_step2（step1→3） | 1.5~1.6s | 可行 |
+| direct_step3（直接 POST step3） | **0.6~0.9s** | 可行 |
+
+字段矩阵（直接 POST step3）：
+- 去掉 `button` / `save_address` / `order[warehouse_shipping_method]` / 全部 `shipping_address[*]` → **仍接受**，金额不变
+- **只带 `uuid` + `order[payment_type]` → 接受**（服务器使用已保存的默认地址）
+- 去掉 `order[payment_type]` → 拒绝
+- `payment_type=ucc` → 接受；`econtext` → 拒绝（需要额外的姓名/电话字段）
+
+加入购物车（页面内请求）：110~290ms，未触发 Cloudflare。购物车清理（移除同店铺多余商品）：约 380ms，与进入确认页并行。
+
 ## 5. 待确认
 
 - coban 确认支付页面的完整流程（抓一份从 `coban.pixiv.net/clearance` 到支付完成的包）。
