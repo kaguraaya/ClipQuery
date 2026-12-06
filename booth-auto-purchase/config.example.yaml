@@ -1,0 +1,40 @@
+# 复制为 config.yaml 后修改。config.yaml 已在 .gitignore 中，不会被提交。
+
+# 你自己启动的 Chrome 的调试地址（见 start_chrome_windows.bat）
+cdp_url: http://127.0.0.1:9222
+
+# true = 只走到最终确认页，不点击「确认订单」。正式抢购时改为 false 或用 --live
+dry_run: true
+
+# 要抢的商品。每个链接一份的情况，直接写商品 ID 即可；
+# 有多个规格时可以用 variation_ids 指定优先顺序（留空 = 任意可买规格）
+items:
+  - id: 8285350
+    label: 示例A
+  - id: 8532782
+    variation_ids: [14239353]
+    label: 示例B
+
+# 开售时间窗口（建议写日本时间并带 +09:00）。
+# 实际开售可能偏移几分钟，所以 end 要留足余量。
+window:
+  start: 2026-12-20T21:00:00+09:00
+  end:   2026-12-20T21:20:00+09:00
+  lead_seconds: 120          # 在 start 之前多少秒开始高频轮询
+
+polling:
+  interval: 1.5              # 窗口内每轮间隔（秒，最小 0.5）。每轮会并发请求所有商品
+  idle_interval: 60          # 窗口外的间隔（秒，最小 10）
+
+checkout:
+  # 可选值见 probe_checkout.py 输出：
+  # pixivcoban（推荐，预先充值）/ ucc（银行卡，经 PayPal 3D 验证，需要人工）/
+  # econtext（便利店）/ minna_no_ginko / pixivpay_paypal / rakutenpay_v2 / atone / atone_lite
+  payment_type: pixivcoban
+  skip_step2: false          # 用 probe_checkout.py 测试通过后再改成 true
+  auto_click_create: true    # false = 停在最终确认页等你自己点
+
+notify:
+  discord_webhook: ""
+  telegram_bot_token: ""
+  telegram_chat_id: ""
