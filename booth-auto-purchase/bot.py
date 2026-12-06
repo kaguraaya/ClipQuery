@@ -19,8 +19,9 @@ import sys
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
+from urllib.parse import urlparse
 
-from booth.checkout import (LAUNCHPAD, ABORTED, CART_EMPTY, FAILED, NEED_3DS, NEED_COBAN, NEED_HUMAN,
+from booth.checkout import (ABORTED, open_launchpad_page, preload_recaptcha, CART_EMPTY, FAILED, NEED_3DS, NEED_COBAN, NEED_HUMAN,
                             NEED_LOGIN, READY, SUCCESS, capture_profile, run_checkout)
 from booth.common import (JS_CART_ADD, JS_CART_ADD_FORM, JS_CART_ENSURE, JS_CART_REMOVE, LOG_DIR,
                           Config, ItemCfg, beep, connect, dump, fetch_json, fmt_ms,
@@ -47,6 +48,7 @@ class Shop:
     uuid: str
     page: object = None              # 店铺子域名上的标签页（加入购物车用，同源）
     launch: object = None            # 预先打开的 checkout 域名起跳页（direct_step3 用）
+    launch_bad: bool = False         # 起跳页不可用（如被 Cloudflare 拦截）→ 该店铺直接走 skip_step2
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -79,8 +81,11 @@ class Bot:
             st.shop_sub = d["shop"]["subdomain"]
             st.shop_uuid = d["shop"]["uuid"]
             vs = [(v["id"], v.get("status")) for v in d.get("variations") or []]
-            log(f"商品 {st.cfg.id} 「{st.name}」 店铺={st.shop_sub} 规格={vs} 耗时={fmt_ms(r['ms'])}",
-                tag="preflight")
+            log(f"商品 {st.cfg.id} 「{st.name}」 店铺={st.shop_sub} 耗时={fmt_ms(r['ms'])}", tag="preflight")
+            for v in d.get("variations") or []:
+                want = "→ 目标" if (not st.cfg.variation_ids or v["id"] in st.cfg.variation_ids) else ""
+                log(f"    购买项 {v['id']}  {v.get('name') or '-'}  {v.get('price')}円  {v.get('status')} {want}",
+                    tag="preflight")
             if st.cfg.variation_ids:
                 missing = set(st.cfg.variation_ids) - {v for v, _ in vs}
                 if missing:
@@ -124,8 +129,9 @@ class Bot:
         if cfg.route == "direct_step3":
             for shop in self.shops.values():
                 await self.open_launchpad(shop)
-            log(f"direct_step3：起跳页已就绪，令牌来源={'结算页(预热)' if self.ck_token else '店铺页'}"
-                f"（失败时自动退回 skip_step2）", tag="preflight")
+            good = [s.sub for s in self.shops.values() if s.launch]
+            log(f"direct_step3：起跳页就绪 {len(good)}/{len(self.shops)}，令牌来源="
+                f"{'结算页(预热)' if self.ck_token else '店铺页'}（失败时自动退回 skip_step2）", tag="preflight")
         log(f"预检{'通过' if ok else '未通过'}；支付={cfg.payment_type} 路线={cfg.route} "
             f"dry_run={cfg.dry_run}", tag="preflight")
         return ok
@@ -133,7 +139,15 @@ class Bot:
     async def open_launchpad(self, shop: Shop) -> None:
         try:
             p = await self.ctx.new_page()
-            await p.goto(LAUNCHPAD, wait_until="domcontentloaded")
+            if not await open_launchpad_page(p):
+                log("起跳页显示的是 Cloudflare 验证页且未通过，本店铺将使用 skip_step2 路线", tag=shop.sub)
+                shop.launch_bad = True
+                await p.close()
+                return
+            shop.launch_bad = False
+            if self.cfg.fast_create:
+                rc = await preload_recaptcha(p)
+                log(f"起跳页 reCAPTCHA 预加载 {'✔' if rc.get('ok') else '✘'} {fmt_ms(rc.get('ms'))}", tag=shop.sub)
             shop.launch = p
         except Exception as e:
             log(f"打开起跳页失败（不影响，会现场打开）: {e!r}", tag=shop.sub)
@@ -265,7 +279,9 @@ class Bot:
                 page = await self.ctx.new_page()
                 token = await self.token_for(shop)
             try:
-                res = await run_checkout(page, shop.uuid, self.cfg, tag=tag, profile=self.profile,
+                route = "skip_step2" if (self.cfg.route == "direct_step3" and shop.launch_bad
+                                         and urlparse(page.url).netloc != "checkout.booth.pm") else None
+                res = await run_checkout(page, shop.uuid, self.cfg, tag=tag, profile=self.profile, route=route,
                                          expected_total=expected_total, pre_create=pre_create, token=token)
             except Exception as e:
                 await snapshot(page, "checkout-exception")
@@ -300,8 +316,8 @@ class Bot:
     async def poll_once(self) -> None:
         pending = [s for s in self.items.values() if not s.done and s.attempts < MAX_ATTEMPTS_PER_ITEM]
         ids = sorted({s.cfg.id for s in pending})   # 同一商品的多个购买项只请求一次
-        rs = await asyncio.gather(*[
-            fetch_json(self.monitor, f"https://booth.pm/ja/items/{i}.json") for i in ids])
+        sub_of = {s.cfg.id: s.shop_sub for s in pending}
+        rs = await asyncio.gather(*[self.fetch_item(i, sub_of.get(i)) for i in ids])
         by_id = dict(zip(ids, rs))
         found: dict[str, list] = defaultdict(list)
         for st in pending:
@@ -329,6 +345,33 @@ class Bot:
             self.tasks.add(t)
             t.add_done_callback(self.tasks.discard)
 
+    async def fetch_item(self, item_id: int, sub: str | None) -> dict:
+        """优先在店铺子域名的标签页里轮询（同源请求）：这样加入购物车要用的连接一直是热的。"""
+        shop = self.shops.get(sub) if sub else None
+        if shop and shop.page and not shop.page.is_closed():
+            try:
+                r = await fetch_json(shop.page, f"/items/{item_id}.json")
+                if r.get("status") == 200 and r.get("data"):
+                    return r
+            except Exception:
+                pass
+        return await fetch_json(self.monitor, f"https://booth.pm/ja/items/{item_id}.json")
+
+    async def keepalive(self) -> None:
+        """开售窗口内定时给结算域名发一个极小的请求，保持 TCP/TLS/HTTP2 连接不被关闭，
+        避免开售时重新建立连接（握手要多花 1~2 个往返）。商品轮询本身会让店铺域名的连接保持热。"""
+        while not self.all_done():
+            pages = [s.launch for s in self.shops.values() if s.launch and not s.launch.is_closed()]
+            if self.warm_checkout and not self.warm_checkout.is_closed():
+                pages.append(self.warm_checkout)
+            for p in pages:
+                try:
+                    await p.evaluate("() => fetch('/robots.txt', {method: 'HEAD', cache: 'no-store', "
+                                     "credentials: 'include'}).then(r => r.status).catch(() => 0)")
+                except Exception:
+                    pass
+            await asyncio.sleep(self.cfg.keepalive_seconds)
+
     def all_done(self) -> bool:
         return all(s.done or s.attempts >= MAX_ATTEMPTS_PER_ITEM for s in self.items.values())
 
@@ -348,6 +391,7 @@ class Bot:
                     while time.time() < t_fast and not self.all_done():
                         await self.poll_once()
                         await asyncio.sleep(min(cfg.idle_poll_interval, max(0.0, t_fast - time.time())))
+            ka = asyncio.create_task(self.keepalive())
             n = 0
             while not self.all_done():
                 in_window = cfg.window_end is None or time.time() <= cfg.window_end.timestamp()
@@ -358,6 +402,7 @@ class Bot:
                 if n % 50 == 0:
                     log(f"已轮询 {n} 轮", tag="poll")
                 await asyncio.sleep(max(0.0, interval * random.uniform(0.85, 1.15) - (time.perf_counter() - t)))
+            ka.cancel()
             if self.tasks:
                 await asyncio.gather(*self.tasks, return_exceptions=True)
             log("所有商品已处理完毕", tag="main")

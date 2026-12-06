@@ -18,7 +18,10 @@
         launchpad_shop 同上，但用店铺页的令牌（可行的话就完全不需要预热）
         cross_origin   在店铺页面直接 POST 到 checkout step3
   E4  字段矩阵：直接 POST step3，逐项去掉/修改字段，看服务器是否仍进入确认页
-  E5  （--create）用最快可行路线真实点击确认订单，记录跳转位置
+  E5  （--create）用最快可行路线真实点击确认订单，记录跳转位置（加 --fast 用快速下单路线）
+  E6  快速下单路线演练：起跳页预加载 reCAPTCHA → 并行取确认页数据+生成令牌 → 拼出订单字段，
+      与真实确认页的字段逐一对比；不提交
+  E7  （--conn-test）空闲 90 秒后的冷连接延迟 vs 热连接延迟
 结果：logs/probe-*.json（不含 Cookie / 地址 / 令牌，可以直接发给我）
 """
 from __future__ import annotations
@@ -30,7 +33,7 @@ import statistics
 from dataclasses import replace
 from datetime import datetime
 
-from booth.checkout import (LAUNCHPAD, READY, capture_profile, payment_options, post_fetch, post_nav,
+from booth.checkout import (JS_CONFIRM_FIELDS, READY, open_launchpad_page, fast_prepare, preload_recaptcha, capture_profile, payment_options, post_fetch, post_nav,
                             run_checkout, step3_fields)
 from booth.common import (JS_CART_ADD, JS_CART_ENSURE, JS_CART_REMOVE, LOG_DIR, connect,
                           fetch_json, fmt_ms, load_config, log, pick_variations)
@@ -60,6 +63,8 @@ async def main() -> None:
     ap.add_argument("--payment", default="")
     ap.add_argument("--repeat", type=int, default=2)
     ap.add_argument("--create", action="store_true", help="E5：真实点击确认订单（会产生订单）")
+    ap.add_argument("--fast", action="store_true", help="E5 使用快速下单路线（fast_create）")
+    ap.add_argument("--conn-test", action="store_true", help="E7：测量冷/热连接延迟差（约多花 2 分钟）")
     a = ap.parse_args()
     cfg = load_config(a.config)
     if a.payment:
@@ -153,12 +158,13 @@ async def main() -> None:
                 elif route.startswith("launchpad"):
                     # 预先打开的 checkout 域名轻量页 + 令牌，直接 POST step3
                     tmp = await ctx.new_page()
-                    await tmp.goto(LAUNCHPAD, wait_until="domcontentloaded")
-                    lp_url = tmp.url
+                    lp_ok = await open_launchpad_page(tmp)
+                    lp_url = tmp.url if lp_ok else f"不可用（{tmp.url}）"
                     tok = ck_token if route == "launchpad_ck" else await shop.evaluate(
                         "() => document.querySelector('meta[name=csrf-token]')?.content")
                     res = await run_checkout(tmp, uuid, replace(cfg, dry_run=True), tag=route, route="direct_step3",
-                                             expected_total=price or None, stop_before_create=True, token=tok)
+                                             expected_total=price or None, stop_before_create=True, token=tok,
+                                             fast=False)
                     fell_back = "step1" in (res.timings or {})
                     runs.append({"status": "FAILED(退回skip_step2)" if fell_back else res.status,
                                  "timings": res.timings, "amount": res.amount, "launchpad": lp_url,
@@ -170,7 +176,7 @@ async def main() -> None:
                                         wait_until="domcontentloaded")
                     res = await run_checkout(page, uuid, replace(cfg, dry_run=True), tag=route, route=route,
                                              profile=profile, expected_total=price or None,
-                                             stop_before_create=True)
+                                             stop_before_create=True, fast=False)
                     st = res.status
                     if route == "direct_step3" and "step1" in (res.timings or {}):
                         st = "FAILED(退回skip_step2)"
@@ -203,20 +209,71 @@ async def main() -> None:
                 await asyncio.sleep(0.5)
             rep["E4_field_matrix"] = e4
 
+        # ---- E6 快速下单路线演练（不提交）
+        lp = await ctx.new_page()
+        lp_ok = await open_launchpad_page(lp)
+        rc = await preload_recaptcha(lp) if lp_ok else {"ok": False, "ms": 0}
+        e6 = {"launchpad_ok": lp_ok, "recaptcha_preload": {"ok": rc.get("ok"), "ms": round(rc.get("ms") or 0)}, "runs": []}
+        log(f"E6 起跳页 reCAPTCHA 预加载 {'✔' if rc.get('ok') else '✘'} {fmt_ms(rc.get('ms'))}", tag="probe")
+        real_fields = None
+        if "checkout.booth.pm" in page.url and await page.query_selector("form.recaptcha-form"):
+            real_fields = await page.evaluate(JS_CONFIRM_FIELDS)
+        if rc.get("ok"):
+            for i in range(a.repeat):
+                prep = await fast_prepare(lp, uuid, cfg.payment_type, ck_token)
+                names = [k for k, _ in prep.get("pairs", [])]
+                run = {"ok": prep.get("ok"), "err": prep.get("err"), "amount": prep.get("amount"),
+                       "step3_ms": prep.get("step3Ms"), "token_ms": prep.get("tokenMs"),
+                       "total_ms": prep.get("totalMs"), "fields": names,
+                       "token_len": len(dict(prep.get("pairs", [])).get("g-recaptcha-response", ""))}
+                if real_fields is not None and prep.get("ok"):
+                    run["missing_vs_real"] = sorted(set(real_fields) - set(names))
+                    run["extra_vs_real"] = sorted(set(names) - set(real_fields) - {"g-recaptcha-response"})
+                e6["runs"].append(run)
+                log(f"E6 #{i+1}: {'✔' if prep.get('ok') else '✘ ' + str(prep.get('err'))} 总 {run['total_ms']}ms "
+                    f"(确认页数据 {run['step3_ms']}ms ∥ 令牌 {run['token_ms']}ms) 金额={run['amount']} "
+                    f"字段差异 缺{run.get('missing_vs_real')} 多{run.get('extra_vs_real')}", tag="probe")
+                await asyncio.sleep(1)
+        rep["E6_fast_create_dry"] = e6
+        await lp.close()
+
+        # ---- E7 冷/热连接
+        if a.conn_test:
+            lp = await ctx.new_page()
+            lp_ok = await open_launchpad_page(lp)
+            js = ("() => { const t = performance.now(); return fetch('/robots.txt', {method: 'HEAD', "
+                  "cache: 'no-store'}).then(() => performance.now() - t); }")
+            log("E7 等待 90 秒让连接空闲断开…", tag="probe")
+            await asyncio.sleep(90)
+            cold = await lp.evaluate(js)
+            warm = [await lp.evaluate(js) for _ in range(3)]
+            rep["E7_conn"] = {"cold_ms": round(cold), "warm_ms": [round(x) for x in warm]}
+            log(f"E7 冷连接 {fmt_ms(cold)}，热连接 {[round(x) for x in warm]}ms", tag="probe")
+            await lp.close()
+
         # ---- E5
         if a.create and viable:
             best = min(viable, key=viable.get)
             if best in ("cross_origin", "launchpad_ck", "launchpad_shop"):
                 best = "direct_step3"
-            ans = input(f"E5 将用路线 {best}、支付 {cfg.payment_type} 真实提交订单，输入 YES 继续: ")
+            if a.fast:
+                best = "direct_step3"
+            ans = input(f"E5 将用路线 {best}{'（快速下单）' if a.fast else ''}、支付 {cfg.payment_type} "
+                        f"真实提交订单，输入 YES 继续: ")
             if ans.strip() == "YES":
-                if "checkout.booth.pm" not in page.url:
+                tok = None
+                if a.fast:
+                    page = await ctx.new_page()
+                    await open_launchpad_page(page)
+                    await preload_recaptcha(page)
+                    tok = ck_token
+                elif "checkout.booth.pm" not in page.url:
                     await page.goto(f"https://checkout.booth.pm/checkout/step1?uuid={uuid}",
                                     wait_until="domcontentloaded")
                 res = await run_checkout(page, uuid, replace(cfg, dry_run=False, auto_click_create=True),
                                          tag="E5", route=best, profile=profile, expected_total=price or None,
-                                         stop_before_create=False)
-                rep["E5_create"] = {"route": best, "status": res.status, "timings": res.timings,
+                                         stop_before_create=False, token=tok, fast=a.fast)
+                rep["E5_create"] = {"route": best, "fast": a.fast, "status": res.status, "timings": res.timings,
                                     "amount": res.amount, "landing": res.url.split("?")[0],
                                     "detail": res.detail[:200]}
                 log(f"E5 {res.status} {res.timings} → {res.url.split('?')[0]}", tag="probe")

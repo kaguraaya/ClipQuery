@@ -57,6 +57,8 @@ class Config:
     max_extra_yen: int             # 最终金额允许比商品价高出多少（运费等）
     dry_run: bool
     auto_click_create: bool
+    fast_create: bool              # 快速下单路线（需先用 probe_checkout.py --create --fast 真实验证）
+    keepalive_seconds: float       # 开售窗口内保持连接的间隔
     discord_webhook: str
     telegram_bot_token: str
     telegram_chat_id: str
@@ -107,6 +109,8 @@ def load_config(path: str | os.PathLike) -> Config:
         max_extra_yen=int(co.get("max_extra_yen", 3000)),
         dry_run=bool(raw.get("dry_run", True)),
         auto_click_create=bool(co.get("auto_click_create", True)),
+        fast_create=bool(co.get("fast_create", False)),
+        keepalive_seconds=float(poll.get("keepalive", 10)),
         discord_webhook=nt.get("discord_webhook", "") or "",
         telegram_bot_token=nt.get("telegram_bot_token", "") or "",
         telegram_chat_id=str(nt.get("telegram_chat_id", "") or ""),

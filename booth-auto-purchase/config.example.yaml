@@ -36,6 +36,7 @@ polling:
   interval: 1.0              # 窗口内每轮间隔（秒，最小 0.5）。每轮会并发请求所有商品。
                              # 发现上架的平均延迟 ≈ 间隔/2 + 一次请求耗时；太小可能被限流
   idle_interval: 60          # 窗口外的间隔（秒，最小 10）
+  keepalive: 10              # 窗口内每隔几秒给结算域名发一个极小请求，保持连接（省掉开售时的握手）
 
 checkout:
   # 可选值见 probe_checkout.py 输出：
@@ -51,6 +52,10 @@ checkout:
   # 最终金额最多可以比商品价格高出多少（运费等）。超出视为混入了其它商品，中止下单
   max_extra_yen: 3000
   auto_click_create: true    # false = 停在最终确认页等你自己点
+  # 快速下单：不加载确认页，「取确认页数据」与「生成 reCAPTCHA 令牌」并行后直接提交（预计再省 0.2~0.5s）。
+  # 用 probe_checkout.py 的 E6 确认准备阶段能跑通，并用 --create --fast 真实下过一单后再打开。
+  # 准备阶段失败、或服务器明确拒绝（未成交）时，会自动退回普通路线。
+  fast_create: false
 
 notify:
   discord_webhook: ""

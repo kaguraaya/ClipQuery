@@ -24,12 +24,14 @@ WARM_ITEM, WARM_VID = 222, 888
 LEFTOVER_VID = 777
 VID2, VID3 = 1001, 1002
 SHIPPING = 500
+RC_KEY = "6LfF1dcZAAAAAOHQX8v16MX5SktDwmQINVD_6mBF"
 
 
 class MockBooth:
     def __init__(self, *, available_after=3, cf_once=False, leftover=False, sticky_leftover=False,
-                 two_vars=False):
+                 two_vars=False, lp_challenge=False):
         self.two_vars = two_vars
+        self.lp_challenge = lp_challenge
         self.polls = 0
         self.available_after = available_after
         self.cf_pending = cf_once
@@ -76,6 +78,11 @@ class MockBooth:
         if host == "booth.pm":
             return await html("top")
         if host == f"{SHOP}.booth.pm":
+            if path.startswith("/items/") and path.endswith(".json"):
+                self.shop_polls = getattr(self, "shop_polls", 0) + 1
+                iid = int(path.split("/")[-1].split(".")[0])
+                return await route.fulfill(status=200, content_type="application/json",
+                                           body=json.dumps(self.item_json(iid)))
             if path == "/cart" and m == "POST":
                 if "cf_passed" in form:
                     self.cf_pending = False
@@ -110,6 +117,11 @@ class MockBooth:
                                            body=json.dumps({"carts": carts}))
             return await html("<h1>cart</h1>" if path == "/cart" else "item page")
         if host == "checkout.booth.pm":
+            if path == "/robots.txt" and self.lp_challenge:
+                return await route.fulfill(status=403, headers={"cf-mitigated": "challenge"}, content_type="text/html",
+                                           body="<html><head><title>Just a moment...</title></head><body>"
+                                                "<div class='cf-turnstile'></div><script src='/cdn-cgi/challenge-platform/x'>"
+                                                "</script></body></html>")
             if path == "/robots.txt":
                 return await route.fulfill(status=200, content_type="text/plain", body="User-agent: *")
             if path == "/checkout/step3" and form.get("authenticity_token") != "CSRF":
@@ -132,7 +144,11 @@ class MockBooth:
                                   "<button name=button type=submit>next</button></form>")
             if path == "/checkout/step3":
                 return await html(
-                    "<form class=recaptcha-form action='/checkout/create' method=post>"
+                    f"<form class=recaptcha-form data-action='booth/checkout_order' data-site-key='{RC_KEY}' "
+                    "action='/checkout/create' method=post>"
+                    "<input type=hidden name=authenticity_token value='CSRF'>"
+                    "<input type=hidden name='order[save_address]' value=''>"
+                    "<input type=checkbox name=follow_shop value=true checked>"
                     f"<input type=hidden name=amount_of_customer_payment value='{self.amount()}'>"
                     "<input type=hidden name='g-recaptcha-response' value=''>"
                     "<input type=submit name=commit value='确认订单'></form>"
@@ -142,9 +158,17 @@ class MockBooth:
                     "f.dataset.ok=1; f.submit();},200);});</script>")
             if path == "/checkout/create":
                 assert form.get("g-recaptcha-response") == "TOKEN", "create 缺少 reCAPTCHA 令牌"
+                assert form.get("authenticity_token") == "CSRF" and form.get("amount_of_customer_payment"), form
+                self.create_forms = getattr(self, "create_forms", []) + [form]
                 self.created += 1
                 self.cart.clear()
                 return await redirect("https://coban.pixiv.net/clearance?token=T")
+        if host == "www.google.com" and path.startswith("/recaptcha/enterprise.js"):
+            self.rc_loads = getattr(self, "rc_loads", 0) + 1
+            return await route.fulfill(status=200, content_type="application/javascript", body=(
+                "window.grecaptcha={enterprise:{ready(cb){setTimeout(cb,10)},"
+                "execute(k,o){return new Promise(r=>setTimeout(()=>r(k==='%s'&&o.action==='booth/checkout_order'"
+                "?'TOKEN':'BAD'),150))}}};" % RC_KEY))
         if host == "coban.pixiv.net":
             return await html("coban confirm")
         return await route.fulfill(status=404, body="")
@@ -154,7 +178,7 @@ def make_cfg(**over) -> common.Config:
     cfg = common.Config(cdp_url="", items=over.pop("items", None) or [common.ItemCfg(id=ITEM)], window_start=None, window_end=None,
                         lead_seconds=0, poll_interval=0.5, idle_poll_interval=10, payment_type="pixivcoban",
                         route="standard", warmup_item=0, max_extra_yen=3000, dry_run=True,
-                        auto_click_create=True, discord_webhook="", telegram_bot_token="",
+                        auto_click_create=True, fast_create=False, keepalive_seconds=10, discord_webhook="", telegram_bot_token="",
                         telegram_chat_id="", raw={})
     for k, v in over.items():
         setattr(cfg, k, v)
@@ -197,7 +221,8 @@ async def main() -> None:
     checks = []
 
     m = MockBooth()
-    checks.append(("dry-run 标准链路", await run_case("dry-run 标准链路", m) == READY and m.created == 0))
+    checks.append(("dry-run 标准链路（经店铺域名轮询）", await run_case("dry-run 标准链路", m) == READY
+                   and m.created == 0 and getattr(m, "shop_polls", 0) >= 3))
 
     m = MockBooth()
     checks.append(("live + coban", await run_case("live + coban", m, dry_run=False) == NEED_COBAN
@@ -223,6 +248,24 @@ async def main() -> None:
     checks.append(("direct_step3 无预热（起跳页 + 店铺令牌）",
                    st == NEED_COBAN and m.created == 1 and sum("checkout/step1" in x for x in m.log) <= 1
                    and any("robots.txt" in x for x in m.log)))
+
+    m = MockBooth()
+    st = await run_case("快速下单 dry-run", m, route="direct_step3", fast_create=True)
+    checks.append(("快速下单 dry-run", st == READY and m.created == 0 and getattr(m, "rc_loads", 0) >= 1))
+
+    m = MockBooth(leftover=True)
+    st = await run_case("快速下单 live（含购物车清理）", m, route="direct_step3", fast_create=True, dry_run=False)
+    cf = getattr(m, "create_forms", [{}])[-1]
+    checks.append(("快速下单 live（含购物车清理）",
+                   st == NEED_COBAN and m.created == 1 and LEFTOVER_VID not in m.cart
+                   and cf.get("follow_shop") == "true" and cf.get("amount_of_customer_payment") == str(PRICE + SHIPPING)
+                   and cf.get("commit") == "确认订单"))
+
+    m = MockBooth(lp_challenge=True)
+    st = await run_case("起跳页被 Cloudflare 拦截 → 退回 skip_step2", m, route="direct_step3",
+                        fast_create=True, dry_run=False)
+    checks.append(("起跳页被 Cloudflare 拦截 → 退回 skip_step2", st == NEED_COBAN and m.created == 1
+                   and any("checkout/step1" in x for x in m.log)))
 
     m = MockBooth(leftover=True, sticky_leftover=True)
     checks.append(("残留无法移除 → 中止", await run_case("残留无法移除 → 中止", m, dry_run=False) == ABORTED

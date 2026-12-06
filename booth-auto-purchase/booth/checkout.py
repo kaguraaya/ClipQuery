@@ -9,13 +9,14 @@
 """
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from dataclasses import dataclass
 from typing import Awaitable, Callable
 from urllib.parse import urlparse
 
-from .common import Config, log, snapshot
+from .common import Config, is_cf_challenge_html, log, snapshot
 
 CHECKOUT = "https://checkout.booth.pm"
 # 「起跳页」：任意一个 checkout.booth.pm 域名下的轻量页面。从这里提交表单，请求来源与正常结算一致。
@@ -105,6 +106,26 @@ JS_READ_PROFILE = """
   return out;
 }
 """
+
+
+async def open_launchpad_page(page, timeout: float = 20.0) -> bool:
+    """打开起跳页并确认它是正常页面（不是 Cloudflare 验证页）。
+    如果出现验证页，等浏览器自动/人工通过；超时返回 False。"""
+    try:
+        await page.goto(LAUNCHPAD, wait_until="domcontentloaded")
+    except Exception:
+        return False
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            html = await page.content()
+            if urlparse(page.url).netloc == "checkout.booth.pm" and not is_cf_challenge_html(html) \
+                    and "Just a moment" not in html:
+                return True
+        except Exception:
+            pass  # 验证通过后页面会刷新
+        await asyncio.sleep(0.3)
+    return False
 
 
 def _path(url: str) -> tuple[str, str]:
@@ -198,7 +219,9 @@ async def goto_step3(page, uuid: str, cfg: Config, route: str, profile: dict | N
         T[k] = round((time.perf_counter() - t0) * 1000)
 
     if route == "direct_step3" and urlparse(page.url).netloc != "checkout.booth.pm":
-        await page.goto(LAUNCHPAD, wait_until="domcontentloaded")   # 没有准备好的起跳页时现开一个
+        if not await open_launchpad_page(page, timeout=5):   # 没有准备好的起跳页时现开一个
+            log("起跳页不可用（可能是 Cloudflare 验证页），退回 skip_step2")
+            route = "skip_step2"
         mark("launchpad")
     if route == "direct_step3":
         try:
@@ -246,15 +269,202 @@ async def goto_step3(page, uuid: str, cfg: Config, route: str, profile: dict | N
 
 PreCreateHook = Callable[[], Awaitable[str]]   # 返回 "ok" / "refresh" / "abort:原因"
 
+# ---------------------------------------------------------------- 快速下单（fast_create）
+# 普通路线：跳转到确认页（完整加载页面和 reCAPTCHA 脚本）→ 点击确认 → 页面 JS 生成令牌 → 提交。
+# 快速路线：在预先打开、已加载好 reCAPTCHA 的 checkout 起跳页上，
+#           「取确认页数据」和「生成 reCAPTCHA 令牌」同时进行，然后直接提交 create。
+# 令牌仍由真实浏览器里的官方 reCAPTCHA 脚本、按同样的 site key 和 action 生成，不伪造任何东西。
+RECAPTCHA_SITE_KEY = "6LfF1dcZAAAAAOHQX8v16MX5SktDwmQINVD_6mBF"
+RECAPTCHA_ACTION = "booth/checkout_order"
+RECAPTCHA_SRC = f"https://www.google.com/recaptcha/enterprise.js?render={RECAPTCHA_SITE_KEY}"
+
+JS_PRELOAD_RECAPTCHA = """
+async ({src}) => {
+  const t0 = performance.now();
+  if (!(window.grecaptcha && window.grecaptcha.enterprise)) {
+    if (!document.querySelector('script[data-booth-rc]')) {
+      const sc = document.createElement('script'); sc.src = src; sc.async = true; sc.dataset.boothRc = '1';
+      (document.head || document.documentElement).appendChild(sc);
+    }
+    for (let i = 0; i < 200 && !(window.grecaptcha && window.grecaptcha.enterprise); i++)
+      await new Promise(r => setTimeout(r, 50));
+  }
+  const g = window.grecaptcha && window.grecaptcha.enterprise;
+  if (!g) return {ok: false, ms: performance.now() - t0};
+  await new Promise(r => g.ready(r));
+  return {ok: true, ms: performance.now() - t0};
+}
+"""
+
+JS_FAST_PREPARE = """
+async ({uuid, payment, csrf, siteKey, action}) => {
+  const t0 = performance.now();
+  try {
+    const g = window.grecaptcha && window.grecaptcha.enterprise;
+    if (!g) return {ok: false, err: 'recaptcha 未加载'};
+    const tokP = new Promise((res, rej) => g.ready(() => g.execute(siteKey, {action}).then(res, rej)))
+      .then(t => ({t, ms: performance.now() - t0}));
+    const meta = document.querySelector('meta[name="csrf-token"]');
+    const body = new URLSearchParams({authenticity_token: csrf || (meta ? meta.content : ''),
+                                      uuid, 'order[payment_type]': payment});
+    const stP = fetch('/checkout/step3', {method: 'POST', body, credentials: 'include'})
+      .then(async r => ({url: r.url, status: r.status, html: await r.text(), ms: performance.now() - t0}));
+    const [tok, st] = await Promise.all([tokP, stP]);
+    const doc = new DOMParser().parseFromString(st.html, 'text/html');
+    const f = doc.querySelector('form.recaptcha-form');
+    if (!f) return {ok: false, err: '确认页没有订单表单', url: st.url, status: st.status,
+                    step3Ms: Math.round(st.ms), tokenMs: Math.round(tok.ms)};
+    if ((f.dataset.siteKey && f.dataset.siteKey !== siteKey) || (f.dataset.action && f.dataset.action !== action))
+      return {ok: false, err: `reCAPTCHA 参数已变化 ${f.dataset.siteKey} ${f.dataset.action}`};
+    const pairs = [];
+    for (const el of f.elements) {
+      if (!el.name || el.disabled) continue;
+      if (['submit', 'button', 'image', 'reset'].includes(el.type)) continue;
+      if ((el.type === 'checkbox' || el.type === 'radio') && !el.checked) continue;
+      pairs.push([el.name, el.value]);
+    }
+    const sub = f.querySelector('input[type=submit][name], button[type=submit][name]');
+    if (sub) pairs.push([sub.name, sub.value]);
+    const k = pairs.findIndex(p => p[0] === 'g-recaptcha-response');
+    if (k >= 0) pairs[k][1] = tok.t; else pairs.push(['g-recaptcha-response', tok.t]);
+    const amt = pairs.find(p => p[0] === 'amount_of_customer_payment');
+    return {ok: true, pairs, action: new URL(f.getAttribute('action'), st.url).href,
+            amount: amt ? Number(amt[1]) : null, step3Ms: Math.round(st.ms), tokenMs: Math.round(tok.ms),
+            totalMs: Math.round(performance.now() - t0)};
+  } catch (e) {
+    return {ok: false, err: String(e), totalMs: Math.round(performance.now() - t0)};
+  }
+}
+"""
+
+JS_POST_PAIRS_NAV = """
+({action, pairs}) => {
+  const f = document.createElement('form');
+  f.method = 'post'; f.action = action; f.acceptCharset = 'UTF-8';
+  for (const [k, v] of pairs) {
+    const i = document.createElement('input'); i.type = 'hidden'; i.name = k; i.value = v; f.appendChild(i);
+  }
+  (document.body || document.documentElement).appendChild(f); f.submit();
+}
+"""
+
+# 读取真实确认页上订单表单会提交的字段（用于和快速路线拼出的字段对比）
+JS_CONFIRM_FIELDS = """
+() => {
+  const f = document.querySelector('form.recaptcha-form');
+  if (!f) return null;
+  return [...new FormData(f).keys()].concat(
+    [...f.querySelectorAll('input[type=submit][name]')].map(b => b.name));
+}
+"""
+
+
+async def preload_recaptcha(page) -> dict:
+    """在起跳页加载官方 reCAPTCHA 脚本（开售前做，顺便预热到 google 的连接）。"""
+    try:
+        return await page.evaluate(JS_PRELOAD_RECAPTCHA, {"src": RECAPTCHA_SRC})
+    except Exception as e:
+        return {"ok": False, "err": repr(e)}
+
+
+async def fast_prepare(page, uuid: str, payment_type: str, csrf: str | None) -> dict:
+    return await page.evaluate(JS_FAST_PREPARE, {"uuid": uuid, "payment": payment_type, "csrf": csrf,
+                                                 "siteKey": RECAPTCHA_SITE_KEY, "action": RECAPTCHA_ACTION})
+
+
+async def _after_create(page, T: dict, amount: int | None) -> CheckoutResult:
+    c = classify(page.url)
+    if c in (NEED_COBAN, NEED_3DS):
+        return CheckoutResult(c, page.url, "订单已提交，等待支付确认", T, amount)
+    host, path = _path(page.url)
+    if host == "checkout.booth.pm" and path.startswith("/checkout/step"):
+        p = await snapshot(page, "create-back")
+        return CheckoutResult(FAILED, page.url, f"确认后回到结算步骤（库存不足或校验失败），快照 {p.name}", T, amount)
+    if c == CART_EMPTY:
+        return CheckoutResult(FAILED, page.url, "确认后回到购物车（可能已售罄或支付失败）", T, amount)
+    p = await snapshot(page, "create-result")
+    ok = bool(re.search(r"complete|thank|orders", path))
+    return CheckoutResult(SUCCESS if ok else NEED_HUMAN, page.url, f"确认后的页面已保存为 {p.name}", T, amount)
+
+
+def _amount_bad(amount, expected_total, cfg) -> str | None:
+    if expected_total is not None and amount is not None:
+        if amount < expected_total or amount > expected_total + cfg.max_extra_yen:
+            return (f"金额异常：确认页 {amount} 円，商品合计 {expected_total} 円"
+                    f"（允许额外 {cfg.max_extra_yen} 円）。可能混入了其它商品")
+    return None
+
+
+async def _fast_path(page, shop_uuid, cfg, *, tag, T, t0, token, expected_total, pre_create, stop):
+    """返回 CheckoutResult；返回 None 表示快速路线走不通，需要退回普通路线（此时尚未下单）。"""
+    def mark(k):
+        while k in T:
+            k += "'"
+        T[k] = round((time.perf_counter() - t0) * 1000)
+
+    prep = await fast_prepare(page, shop_uuid, cfg.payment_type, token)
+    mark("fast_prepare")
+    if not prep.get("ok"):
+        log(f"快速路线准备失败：{prep.get('err')}，退回普通路线", tag=tag)
+        return None
+    T["fast_step3_ms"], T["fast_token_ms"] = prep.get("step3Ms"), prep.get("tokenMs")
+    if pre_create:
+        verdict = await pre_create()
+        mark("cart_check_wait")
+        if verdict.startswith("abort"):
+            return CheckoutResult(ABORTED, page.url, verdict, T)
+        if verdict == "refresh":
+            prep = await fast_prepare(page, shop_uuid, cfg.payment_type, token)
+            mark("fast_prepare")
+            if not prep.get("ok"):
+                return None
+    amount = prep.get("amount")
+    bad = _amount_bad(amount, expected_total, cfg)
+    if bad:
+        return CheckoutResult(ABORTED, page.url, bad, T, amount)
+    if stop:
+        return CheckoutResult(READY, page.url,
+                              f"dry-run（快速路线）：订单字段 {len(prep['pairs'])} 个与令牌已就绪，未提交", T, amount)
+    if not cfg.auto_click_create:
+        return None   # 需要人工点击：退回普通路线显示确认页
+    log(f"快速提交订单（金额 {amount} 円；只提交一次）", tag=tag)
+    try:
+        await _nav(page, lambda: page.evaluate(JS_POST_PAIRS_NAV, {"action": prep["action"], "pairs": prep["pairs"]}),
+                   timeout=30000)
+    except Exception as e:
+        mark("create")
+        p = await snapshot(page, "fast-create-timeout")
+        return CheckoutResult(NEED_HUMAN, page.url,
+                              f"快速提交后未检测到跳转（{e!r}），请到订单列表确认是否成交；快照 {p.name}", T, amount)
+    mark("create")
+    res = await _after_create(page, T, amount)
+    res.detail = "[快速路线] " + res.detail
+    return res
+
 
 async def run_checkout(page, shop_uuid: str, cfg: Config, *, tag: str = "checkout",
                        route: str | None = None, profile: dict | None = None,
                        expected_total: int | None = None, pre_create: PreCreateHook | None = None,
-                       stop_before_create: bool | None = None, token: str | None = None) -> CheckoutResult:
+                       stop_before_create: bool | None = None, token: str | None = None,
+                       fast: bool | None = None) -> CheckoutResult:
     stop = cfg.dry_run if stop_before_create is None else stop_before_create
     route = route or cfg.route
+    fast = cfg.fast_create if fast is None else fast
     T: dict[str, float] = {}
     t0 = time.perf_counter()
+
+    if fast and route == "direct_step3" and urlparse(page.url).netloc == "checkout.booth.pm":
+        res = await _fast_path(page, shop_uuid, cfg, tag=tag, T=T, t0=t0, token=token,
+                               expected_total=expected_total, pre_create=pre_create, stop=stop)
+        if res is not None:
+            # 服务器明确拒绝（回到结算步骤）时没有成交，可以安全地用普通路线再试一次
+            if res.status == FAILED and "回到结算步骤" in res.detail:
+                log("快速提交被服务器拒绝（未成交），改用普通路线再试一次", tag=tag)
+                pre_create = None
+            else:
+                return res
+        else:
+            pre_create = None if "cart_check_wait" in T else pre_create
 
     r = await goto_step3(page, shop_uuid, cfg, route, profile, T, t0, token)
     if r:
@@ -272,11 +482,9 @@ async def run_checkout(page, shop_uuid: str, cfg: Config, *, tag: str = "checkou
                 return r
 
     amount = await read_amount(page)
-    if expected_total is not None and amount is not None:
-        if amount < expected_total or amount > expected_total + cfg.max_extra_yen:
-            return CheckoutResult(ABORTED, page.url,
-                                  f"金额异常：确认页 {amount} 円，商品合计 {expected_total} 円"
-                                  f"（允许额外 {cfg.max_extra_yen} 円）。可能混入了其它商品", T, amount)
+    bad = _amount_bad(amount, expected_total, cfg)
+    if bad:
+        return CheckoutResult(ABORTED, page.url, bad, T, amount)
 
     if stop:
         return CheckoutResult(READY, page.url, "dry-run：已停在最终确认页，未点击确认订单", T, amount)
@@ -292,15 +500,4 @@ async def run_checkout(page, shop_uuid: str, cfg: Config, *, tag: str = "checkou
         return CheckoutResult(NEED_HUMAN, page.url,
                               f"点击确认后未检测到跳转（{e!r}），请到订单列表确认是否成交；快照 {p.name}", T, amount)
     T["create"] = round((time.perf_counter() - t0) * 1000)
-    c = classify(page.url)
-    if c in (NEED_COBAN, NEED_3DS):
-        return CheckoutResult(c, page.url, "订单已提交，等待支付确认", T, amount)
-    host, path = _path(page.url)
-    if host == "checkout.booth.pm" and path.startswith("/checkout/step"):
-        p = await snapshot(page, "create-back")
-        return CheckoutResult(FAILED, page.url, f"确认后回到结算步骤（库存不足或校验失败），快照 {p.name}", T, amount)
-    if c == CART_EMPTY:
-        return CheckoutResult(FAILED, page.url, "确认后回到购物车（可能已售罄或支付失败）", T, amount)
-    p = await snapshot(page, "create-result")
-    ok = bool(re.search(r"complete|thank|orders", path))
-    return CheckoutResult(SUCCESS if ok else NEED_HUMAN, page.url, f"确认后的页面已保存为 {p.name}", T, amount)
+    return await _after_create(page, T, amount)
