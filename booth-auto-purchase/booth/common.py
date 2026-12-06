@@ -148,11 +148,25 @@ def beep() -> None:
 
 async def connect(cdp_url: str):
     """连接到用户自己启动的 Chrome（带 --remote-debugging-port）。"""
+    import httpx
     from playwright.async_api import async_playwright
+    try:
+        async with httpx.AsyncClient(timeout=3, trust_env=False) as c:
+            (await c.get(cdp_url.rstrip("/") + "/json/version")).raise_for_status()
+    except Exception:
+        raise SystemExit(
+            f"\n✘ 连接不到 Chrome 调试端口 {cdp_url}\n"
+            "  请先双击 start_chrome_windows.bat 启动 Chrome（必须用这个脚本启动，普通方式打开的 Chrome 没有调试端口），\n"
+            "  启动后保持窗口打开，再运行本程序。\n"
+            "  如果脚本启动后仍然连不上：先完全关闭所有 Chrome 窗口（包括托盘里的后台进程）再重新运行脚本。")
     pw = await async_playwright().start()
-    browser = await pw.chromium.connect_over_cdp(cdp_url)
-    if not browser.contexts:
-        raise RuntimeError("Chrome 里没有可用的浏览器上下文，请确认 Chrome 已用调试端口启动并打开过窗口")
+    try:
+        browser = await pw.chromium.connect_over_cdp(cdp_url)
+        if not browser.contexts:
+            raise RuntimeError("Chrome 里没有可用的浏览器上下文，请确认 Chrome 已用调试端口启动并打开过窗口")
+    except BaseException:
+        await pw.stop()
+        raise
     return pw, browser, browser.contexts[0]
 
 

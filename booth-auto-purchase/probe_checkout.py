@@ -81,6 +81,8 @@ async def main() -> None:
         rep["E1_item_json_ms"] = {"median": round(statistics.median(lat)), "all": [round(x) for x in lat]}
         log(f"E1 商品 JSON 延迟 中位数 {fmt_ms(statistics.median(lat))}", tag="probe")
         if not data:
+            log(f"✘ 读取商品 {a.item} 失败（HTTP {r.get('status')}）。--item 要填商品链接里 /items/ 后面的"
+                f"商品 ID，不是购买项 ID；购买项 ID 用 python list_variations.py <商品ID> 查看，填到 --variation", tag="probe")
             return
         sub, uuid = data["shop"]["subdomain"], data["shop"]["uuid"]
         picks = pick_variations(data, [a.variation] if a.variation else [])
