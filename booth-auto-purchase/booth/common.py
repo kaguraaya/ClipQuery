@@ -79,9 +79,16 @@ def load_config(path: str | os.PathLike) -> Config:
         if isinstance(it, (int, str)):
             items.append(ItemCfg(id=int(it)))
         else:
-            items.append(ItemCfg(id=int(it["id"]),
-                                 variation_ids=[int(x) for x in it.get("variation_ids", []) or []],
-                                 label=str(it.get("label", ""))))
+            vids = [int(x) for x in it.get("variation_ids", []) or []]
+            label = str(it.get("label", ""))
+            if str(it.get("buy", "first")).lower() == "all":
+                # 每个购买项单独作为一个目标，各买 1 件；同店铺同时有货的会合并成一次结算
+                if not vids:
+                    raise SystemExit(f"商品 {it['id']} 设置了 buy: all，但没有填 variation_ids"
+                                     f"（用 python list_variations.py {it['id']} 查看）")
+                items += [ItemCfg(id=int(it["id"]), variation_ids=[v], label=f"{label}#{v}") for v in vids]
+            else:
+                items.append(ItemCfg(id=int(it["id"]), variation_ids=vids, label=label))
     w = raw.get("window", {}) or {}
     poll = raw.get("polling", {}) or {}
     co = raw.get("checkout", {}) or {}

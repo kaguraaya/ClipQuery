@@ -52,7 +52,7 @@ class Shop:
 class Bot:
     def __init__(self, cfg: Config):
         self.cfg = cfg
-        self.items: dict[int, ItemState] = {it.id: ItemState(it) for it in cfg.items}
+        self.items: dict[int, ItemState] = {i: ItemState(it) for i, it in enumerate(cfg.items)}
         self.shops: dict[str, Shop] = {}
         self.ctx = None
         self.monitor = None
@@ -267,19 +267,23 @@ class Bot:
     # ------------------------------------------------------------------ monitor
     async def poll_once(self) -> None:
         pending = [s for s in self.items.values() if not s.done and s.attempts < MAX_ATTEMPTS_PER_ITEM]
+        ids = sorted({s.cfg.id for s in pending})   # 同一商品的多个购买项只请求一次
         rs = await asyncio.gather(*[
-            fetch_json(self.monitor, f"https://booth.pm/ja/items/{s.cfg.id}.json") for s in pending])
+            fetch_json(self.monitor, f"https://booth.pm/ja/items/{i}.json") for i in ids])
+        by_id = dict(zip(ids, rs))
         found: dict[str, list] = defaultdict(list)
-        for st, r in zip(pending, rs):
+        for st in pending:
+            r = by_id[st.cfg.id]
             if r.get("status") != 200 or not r.get("data"):
                 if r.get("status") in (403, 429) or r.get("cf"):
                     log(f"商品 {st.cfg.id} 轮询被限制 status={r.get('status')} cf={r.get('cf')}，请调大轮询间隔",
                         tag="poll")
                 continue
             d = r["data"]
-            summary = ",".join(f"{v['id']}:{v.get('status')}" for v in d.get("variations") or [])
+            summary = ",".join(f"{v['id']}:{v.get('status')}" for v in d.get("variations") or []
+                               if not st.cfg.variation_ids or v["id"] in st.cfg.variation_ids)
             if summary != st.last_status:
-                log(f"商品 {st.cfg.id} 状态变化: {st.last_status or '-'} → {summary}", tag="poll")
+                log(f"商品 {st.cfg.id}{(' ' + st.cfg.label) if st.cfg.label else ''} 状态变化: {st.last_status or '-'} → {summary}", tag="poll")
                 st.last_status = summary
             picks = pick_variations(d, st.cfg.variation_ids)
             if picks:

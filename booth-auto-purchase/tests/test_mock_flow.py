@@ -22,11 +22,14 @@ SHOP, UUID = "testshop", "00000000-0000-0000-0000-000000000001"
 ITEM, VID, PRICE = 111, 999, 1000
 WARM_ITEM, WARM_VID = 222, 888
 LEFTOVER_VID = 777
+VID2, VID3 = 1001, 1002
 SHIPPING = 500
 
 
 class MockBooth:
-    def __init__(self, *, available_after=3, cf_once=False, leftover=False, sticky_leftover=False):
+    def __init__(self, *, available_after=3, cf_once=False, leftover=False, sticky_leftover=False,
+                 two_vars=False):
+        self.two_vars = two_vars
         self.polls = 0
         self.available_after = available_after
         self.cf_pending = cf_once
@@ -42,8 +45,11 @@ class MockBooth:
             self.polls += 1
             st = "addable_to_cart" if self.polls > self.available_after else "before_sale"
             vid = VID
-        return {"id": iid, "name": "テスト商品", "shop": {"subdomain": SHOP, "uuid": UUID},
-                "variations": [{"id": vid, "status": st, "price": PRICE}]}
+        vs = [{"id": vid, "name": "A", "status": st, "price": PRICE}]
+        if self.two_vars and iid == ITEM:
+            vs += [{"id": VID2, "name": "B", "status": st, "price": PRICE},
+                   {"id": VID3, "name": "C", "status": st, "price": PRICE}]   # C 不在配置里，不应被买
+        return {"id": iid, "name": "テスト商品", "shop": {"subdomain": SHOP, "uuid": UUID}, "variations": vs}
 
     def amount(self):
         return sum(q * PRICE for q in self.cart.values()) + SHIPPING
@@ -139,7 +145,7 @@ class MockBooth:
 
 
 def make_cfg(**over) -> common.Config:
-    cfg = common.Config(cdp_url="", items=[common.ItemCfg(id=ITEM)], window_start=None, window_end=None,
+    cfg = common.Config(cdp_url="", items=over.pop("items", None) or [common.ItemCfg(id=ITEM)], window_start=None, window_end=None,
                         lead_seconds=0, poll_interval=0.5, idle_poll_interval=10, payment_type="pixivcoban",
                         route="standard", warmup_item=0, max_extra_yen=3000, dry_run=True,
                         auto_click_create=True, discord_webhook="", telegram_bot_token="",
@@ -209,6 +215,20 @@ async def main() -> None:
     m = MockBooth(leftover=True, sticky_leftover=True)
     checks.append(("残留无法移除 → 中止", await run_case("残留无法移除 → 中止", m, dry_run=False) == ABORTED
                    and m.created == 0))
+
+    m = MockBooth(two_vars=True)
+    seen = {}
+    orig_create = m.handle
+
+    async def spy_handle(route, request):
+        if request.url.endswith("/checkout/create"):
+            seen.update(m.cart)
+        return await orig_create(route, request)
+    m.handle = spy_handle
+    items = [common.ItemCfg(id=ITEM, variation_ids=[VID]), common.ItemCfg(id=ITEM, variation_ids=[VID2])]
+    st = await run_case("buy: all（同一商品两个购买项）", m, items=items, dry_run=False)
+    checks.append(("buy: all（同一商品两个购买项）",
+                   st == NEED_COBAN and m.created == 1 and seen == {VID: 1, VID2: 1}))
 
     for n, ok in checks:
         print(("PASS " if ok else "FAIL ") + n)

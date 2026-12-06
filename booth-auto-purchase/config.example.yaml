@@ -11,13 +11,18 @@ dry_run: true
 # 这样开售时既不会弹验证，又可以走最快的 direct_step3 路线。0 = 不预热
 warmup_item: 0
 
-# 要抢的商品。每个链接一份的情况，直接写商品 ID 即可；
-# 有多个规格时可以用 variation_ids 指定优先顺序（留空 = 任意可买规格）
+# 要抢的商品。商品链接里的数字是商品 ID；一个商品下可能有多个「购买项」（规格），
+# 每个购买项有自己的 variation_id。用下面的命令查看：
+#   python list_variations.py <商品ID或链接>
+#
+# buy: first（默认）= 按 variation_ids 的顺序，只买第一个有货的（留空 = 任意一个有货的）
+# buy: all          = variation_ids 里的每个购买项各买 1 件
 items:
   - id: 8285350
     label: 示例A
   - id: 8532782
-    variation_ids: [14239353]
+    variation_ids: [14239353, 14239354]
+    buy: all
     label: 示例B
 
 # 开售时间窗口（建议写日本时间并带 +09:00）。

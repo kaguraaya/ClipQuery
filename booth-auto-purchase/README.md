@@ -74,7 +74,9 @@ python probe_checkout.py --item <测试商品ID> --payment pixivcoban --create
 
 ## 正式使用
 
-1. 编辑 `config.yaml`：商品 ID、开售时间窗口（写宽一点，覆盖可能的偏移）、支付方式。
+0. 查看商品下的购买项及其 ID：`python list_variations.py <商品ID或链接>`，
+   输出最后会给出可以直接粘贴到 `config.yaml` 的配置。
+1. 编辑 `config.yaml`：商品 ID / 购买项（`variation_ids` + `buy: all|first`）、开售时间窗口（写宽一点，覆盖可能的偏移）、支付方式。
 2. 先 dry-run（默认），确认能停在最终确认页：
    ```bash
    python bot.py --config config.yaml
