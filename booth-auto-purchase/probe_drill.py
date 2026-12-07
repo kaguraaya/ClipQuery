@@ -11,6 +11,9 @@
   manual-warm   加购后不跟随跳转（现在的默认），连接是热的
   follow-cold   跟随跳转，开始前浏览器到店铺/结算域名闲置 --idle 秒（没有保活时的情况）
   manual-cold   不跟随跳转 + 闲置
+  early-warm    （实验）不跟随跳转 + 加购请求发出 --early-delay 毫秒后就开始取确认页和令牌，不等加购完成；
+                如果服务器处理确认页时商品还没进购物车（拿不到订单表单/金额），退回加购完成后再取一次。
+                记录命中率：命中 = 省掉「等加购完成」那一段
 先跑一轮热身（不计入），之后每轮按随机顺序把各做法各跑一次，共 --reps 轮。
 
 报告：每种做法的成功数、P50、P95、P95−P50、失败/超时，以及并行三项里最后完成的是谁、比倒数第二晚多少；
@@ -32,7 +35,32 @@ from booth.checkout import amount_stop, cart_verdict, fast_prepare, open_launchp
 from booth.common import (JS_CART_ADD, JS_CART_ADD_FORM, JS_CART_ENSURE, JS_CART_REMOVE, LOG_DIR, connect, fetch_json,
                           is_cf_challenge_html, load_config, log, pick_variations)
 
-ALL = ["follow-warm", "manual-warm", "follow-cold", "manual-cold"]
+ALL = ["follow-warm", "manual-warm", "follow-cold", "manual-cold", "early-warm"]
+DEFAULT_VARIANTS = ["follow-warm", "manual-warm", "follow-cold", "manual-cold"]
+
+# 往返基线（只在 warm 做法的准备阶段测，不在计时区间内）：同一个结算域名上的极小请求，
+# edge = 可以由 Cloudflare 边缘缓存直接回答；origin = 带随机参数、强制穿透到 BOOTH 服务器。
+# 「确认页等响应头」减去 origin 往返 ≈ 服务器生成确认页的时间（换网络线路省不掉这部分）。
+JS_RTT = """
+async () => {
+  try { performance.setResourceTimingBufferSize(2000); } catch (e) {}
+  const one = async (bust) => {
+    const u = new URL('/robots.txt' + (bust ? '?rtt=' + Date.now() + Math.random().toString(36).slice(2) : ''),
+                      location.href).href;
+    const t = performance.now();
+    try {
+      const r = await fetch(u, {cache: 'no-store', credentials: 'include'});
+      await r.text();
+      const e = performance.getEntriesByName(u).pop();
+      const ttfb = e && e.responseStart && e.requestStart ? e.responseStart - e.requestStart : performance.now() - t;
+      return {ttfb: Math.round(ttfb), cache: r.headers.get('cf-cache-status'), status: r.status};
+    } catch (e) { return {err: String(e).slice(0, 60)}; }
+  };
+  const edge = await one(false);
+  const origin = await one(true);
+  return {edge, origin};
+}
+"""
 PING = ("() => fetch('/robots.txt', {method: 'HEAD', cache: 'no-store', credentials: 'include'})"
         ".then(r => r.status).catch(() => 0)")
 
@@ -51,18 +79,36 @@ def pct(xs, q):
     return xs[min(len(xs) - 1, int(round(q * (len(xs) - 1))))]
 
 
-async def one(shop, lp, cfg, uuid, vid, price, csrf, variant: str, idle: float) -> dict:
-    manual = variant.startswith("manual")
+async def one(shop, lp, cfg, uuid, vid, price, csrf, variant: str, idle: float, early_delay: float = 60) -> dict:
+    manual = variant.startswith(("manual", "early"))
+    early = variant.startswith("early")
+    r: dict = {"variant": variant}
     if variant.endswith("cold"):
         await asyncio.sleep(idle)                     # 不发任何请求，让浏览器的连接闲置
     else:
         await asyncio.gather(shop.evaluate(PING), lp.evaluate(PING))   # 相当于开售前的保活
+        try:
+            r["rtt"] = await asyncio.wait_for(lp.evaluate(JS_RTT), 10)
+        except Exception:
+            pass
         await asyncio.sleep(0.5)
-    r: dict = {"variant": variant}
+
+    async def prep(max_tries: int = 3):
+        p = await fast_prepare(lp, uuid, cfg.payment_type, csrf, max_tries=max_tries)
+        return p, time.perf_counter()
+
     t0 = time.perf_counter()                          # = 收到「有货」响应
+    add_task = asyncio.ensure_future(asyncio.wait_for(shop.evaluate(JS_CART_ADD, {"vid": vid, "manual": manual}), 15))
+    early_task = None
+    if early:
+        await asyncio.sleep(early_delay / 1000)
+        early_task = asyncio.ensure_future(prep(max_tries=1))     # 只试一次：没取到就等加购完成再取
+        r["early_delay"] = early_delay
     try:
-        add = await asyncio.wait_for(shop.evaluate(JS_CART_ADD, {"vid": vid, "manual": manual}), 15)
+        add = await add_task
     except Exception as e:
+        if early_task:
+            early_task.add_done_callback(lambda t: t.cancelled() or t.exception())
         return {**r, "result": "timeout" if isinstance(e, asyncio.TimeoutError) else "fail", "err": repr(e)[:100]}
     t_add = time.perf_counter()
     r["add_sent"] = round((t_add - t0) * 1000 - (add.get("ms") or 0))
@@ -101,11 +147,18 @@ async def one(shop, lp, cfg, uuid, vid, price, csrf, variant: str, idle: float) 
         res = await shop.evaluate(JS_CART_ENSURE, {"expected": {str(vid): 1}})
         return res, time.perf_counter()
 
-    async def prep():
-        p = await fast_prepare(lp, uuid, cfg.payment_type, csrf)
-        return p, time.perf_counter()
+    async def prep_main():
+        if not early_task:
+            return await prep()
+        p, t = await early_task
+        if p.get("ok") and p.get("amount") is not None:
+            r["early"] = "hit"                       # 提前取到的确认页里已经有这件商品
+            return p, t
+        r["early"] = "miss"                          # 服务器处理时商品还没进购物车：加购完成后再取一次
+        r["early_miss"] = (p.get("err") or "")[:60]
+        return await prep()
     try:
-        (ens, t_cart), (p, t_prep) = await asyncio.wait_for(asyncio.gather(cart(), prep()), 20)
+        (ens, t_cart), (p, t_prep) = await asyncio.wait_for(asyncio.gather(cart(), prep_main()), 20)
     except Exception as e:
         return {**r, "result": "timeout" if isinstance(e, asyncio.TimeoutError) else "fail", "err": repr(e)[:100]}
     t_prep0 = t_prep - (p.get("totalMs") or 0) / 1000
@@ -167,7 +220,8 @@ async def main() -> None:
     ap.add_argument("--reps", type=int, default=5, help="每种做法计入结果的次数")
     ap.add_argument("--idle", type=float, default=25, help="cold 做法开始前闲置的秒数")
     # nargs="+"：Windows 的 cmd 会把逗号当成参数分隔符，「a,b」到 Python 这里可能变成两个参数，两种写法都接受
-    ap.add_argument("--variants", nargs="+", default=list(ALL),
+    ap.add_argument("--early-delay", type=float, default=60, help="early-warm：加购发出后多少毫秒开始取确认页")
+    ap.add_argument("--variants", nargs="+", default=list(DEFAULT_VARIANTS),
                     help=f"要对比的做法，空格或逗号分隔，可选：{' '.join(ALL)}")
     a = ap.parse_args()
     cfg = load_config(a.config)
@@ -221,7 +275,7 @@ async def main() -> None:
         log(f"共 {len(plan)} 次演练（含 1 次热身），预计约 {est / 60:.0f} 分钟；不会提交订单", tag="drill")
         for rnd, v in plan:
             try:
-                r = await one(shop, lp, cfg, uuid, vid, price, csrf, v, a.idle)
+                r = await one(shop, lp, cfg, uuid, vid, price, csrf, v, a.idle, a.early_delay)
             except Exception as e:
                 r = {"variant": v, "result": "fail", "err": repr(e)[:120]}
             try:
@@ -234,6 +288,8 @@ async def main() -> None:
                 f"可以提交 {r.get('ready')}ms  {r.get('branches', '')}"
                 f"{'  最后：' + r['last'] + ' +' + str(r['last_margin']) + 'ms' if r.get('last') else ''}"
                 f"{'  确认页 ' + str(r['st3']['seg']) + (' 新连接' if r['st3'].get('newConn') else '') if r.get('st3') else ''}"
+                f"{'  提前取确认页：' + ('命中' if r['early'] == 'hit' else '未命中') if r.get('early') else ''}"
+                f"{'  往返(到服务器) ' + str(r['rtt']['origin'].get('ttfb')) + 'ms' if (r.get('rtt') or {}).get('origin') else ''}"
                 f"{'  ' + r['err'] if r.get('err') else ''}", tag="drill")
             if rnd != "warmup":
                 out["runs"].append(r)
@@ -265,6 +321,22 @@ async def main() -> None:
             row["step3_seg"] = {k: {"p50": round(statistics.median(xs)), "p95": pct(xs, 0.95)} for k, xs in segs.items()}
             row["step3_newconn"] = sum(bool((r.get("st3") or {}).get("newConn")) for r in ok)
             row["step3_proto"] = sorted({(r.get("st3") or {}).get("proto") or "?" for r in ok if r.get("st3")})
+            # 往返基线与服务器处理估计
+            rtt_e = [r["rtt"]["edge"]["ttfb"] for r in rs if (r.get("rtt") or {}).get("edge", {}).get("ttfb") is not None]
+            rtt_o = [r["rtt"]["origin"]["ttfb"] for r in rs if (r.get("rtt") or {}).get("origin", {}).get("ttfb") is not None]
+            srv = [r["st3"]["seg"]["等响应头"] - r["rtt"]["origin"]["ttfb"] for r in ok
+                   if (r.get("st3") or {}).get("seg", {}).get("等响应头") is not None
+                   and (r.get("rtt") or {}).get("origin", {}).get("ttfb") is not None]
+            if rtt_o:
+                row["rtt"] = {"edge_p50": round(statistics.median(rtt_e)) if rtt_e else None,
+                              "origin_p50": round(statistics.median(rtt_o)), "origin_p95": pct(rtt_o, 0.95),
+                              "cache": sorted({str((r.get("rtt") or {}).get(k, {}).get("cache")) for r in rs
+                                               for k in ("edge", "origin") if r.get("rtt")})}
+            if srv:
+                row["server_est"] = {"p50": round(statistics.median(srv)), "p95": pct(srv, 0.95)}
+            if any(r.get("early") for r in rs):
+                row["early"] = {"hit": sum(r.get("early") == "hit" for r in rs),
+                                "miss": sum(r.get("early") == "miss" for r in rs), "delay": rs[0].get("early_delay")}
             summ[v] = row
             fmt = lambda x: f"{x['p50']:5} / {x['p95']:5} / ±{x['spread']:<4}" if x else "-"   # noqa: E731
             log(f"{v:12} 就绪 {row['ok']}/{row['n']}（重试后就绪 {row['retry']}，失败 {row['fail']}，超时 {row['timeout']}，"
@@ -274,6 +346,15 @@ async def main() -> None:
             if row["step3_seg"]:
                 log(f"{'':12} 确认页请求各段 P50/P95：" + "  ".join(f"{k} {x['p50']}/{x['p95']}" for k, x in row["step3_seg"].items())
                     + f"  新建连接 {row['step3_newconn']} 次  协议 {row['step3_proto']}", tag="drill")
+            if row.get("rtt"):
+                x = row["rtt"]
+                log(f"{'':12} 往返基线 P50：边缘 {x['edge_p50']}ms / 到 BOOTH 服务器 {x['origin_p50']}ms（P95 {x['origin_p95']}）"
+                    f"  缓存状态 {x['cache']}"
+                    + (f"  → 服务器生成确认页 ≈ {row['server_est']['p50']} / {row['server_est']['p95']}ms（P50/P95）"
+                       if row.get("server_est") else ""), tag="drill")
+            if row.get("early"):
+                e = row["early"]
+                log(f"{'':12} 提前取确认页（加购发出后 {e['delay']}ms）：命中 {e['hit']} 次，未命中 {e['miss']} 次", tag="drill")
         out["summary"] = summ
         best = min((v for v in summ if summ[v].get("ready")),
                    key=lambda v: (-summ[v]["ok"], summ[v]["ready"]["p95"], summ[v]["ready"]["spread"]), default=None)

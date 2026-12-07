@@ -533,8 +533,9 @@ async ({src}) => {
 """
 
 JS_FAST_PREPARE = """
-async ({uuid, payment, csrf, siteKey, action}) => {
+async ({uuid, payment, csrf, siteKey, action, maxTries}) => {
   const t0 = performance.now();
+  const MAX = maxTries || 3;      // 取确认页最多尝试几次（提前取确认页的实验只试 1 次：没取到就等加购完成再取）
   let stTries = 0, tokTries = 1, stErrs = [];   // 放在 try 外面：出错时也能报告原始错误和尝试次数
   try {
     const g = window.grecaptcha && window.grecaptcha.enterprise;
@@ -552,7 +553,8 @@ async ({uuid, payment, csrf, siteKey, action}) => {
     // 正常情况下 step3 直接返回确认页（200）。售罄 / 购物车被清空时服务器会跳转到购物车（另一个域名），
     // 浏览器的 fetch 跟随跨域跳转会报 "Failed to fetch"——这时下一次改成不跟随跳转，直接确认「被跳走了」，
     // 不再白白重试几秒。
-    let manual = false;
+    // 只试一次时（提前取确认页）一开始就不跟随跳转：任何跳转都说明「还没准备好」，立刻知道，不去跟随跨域跳转
+    let manual = MAX === 1;
     // 确认页请求拆成几个时刻（相对 t0，ms）：call 调用 fetch / sent 请求实际发出 / head 收到响应头 /
     // body 正文读完 / parse 解析完成。sent/head 来自浏览器的 Resource Timing（同源，精确到网络层），
     // 另记 newConn（是否新建了连接）、proto（h2/h3）——用来判断慢在网络/服务器还是本地。
@@ -579,13 +581,13 @@ async ({uuid, payment, csrf, siteKey, action}) => {
           const html = await r.text();
           const ms = performance.now() - t0;
           return {url: r.url, status: r.status, html, ms,
-                  tm: {call: call - t0, headJs, body: ms, bytes: html.length, ...rt(call)}};
+                  tm: {call: call - t0, headJs, body: ms, bytes: html.length, redir: r.redirected, ...rt(call)}};
         })
         .finally(() => clearTimeout(tm));
     };
     const stP = (async () => {
       let last = null;
-      for (let i = 0; i < 3; i++) {
+      for (let i = 0; i < MAX; i++) {
         stTries = i + 1;
         try {
           const r = await post();
@@ -597,9 +599,9 @@ async ({uuid, payment, csrf, siteKey, action}) => {
           stErrs.push(`status ${r.status}`);
         } catch (e) {
           last = e; stErrs.push(String(e).slice(0, 80));
-          if (e && e.name === 'TypeError' && !manual) { manual = true; continue; }   // 可能是跨域跳转：马上用不跟随方式再问一次
+          if (e && e.name === 'TypeError' && !manual && i < MAX - 1) { manual = true; continue; }   // 可能是跨域跳转：马上用不跟随方式再问一次
         }
-        if (i < 2) await new Promise(res => setTimeout(res, 250 * (i + 1)));   // 最后一次失败后不再空等
+        if (i < MAX - 1) await new Promise(res => setTimeout(res, 250 * (i + 1)));   // 最后一次失败后不再空等
       }
       if (last instanceof Error) throw last;
       return last;
@@ -622,12 +624,14 @@ async ({uuid, payment, csrf, siteKey, action}) => {
       if (sub) pairs.push([sub.name, sub.value]);
       return {st, pairs, action: new URL(f.getAttribute('action'), st.url).href, parse: performance.now() - t0};
     };
-    const [tok, pr] = await Promise.all([tokP, stP.then(parse)]);
+    // 先等确认页：拿不到订单表单时立刻返回，不必再等令牌（令牌在后台继续生成，不影响）
+    const pr = await stP.then(parse);
     const st = pr.st;
     if (pr.err) return {ok: false, err: pr.err};
     if (!pr.pairs) return {ok: false, err: `确认页没有订单表单（status ${st.status}，试了 ${stTries} 次）`, url: st.url,
-                           status: st.status, step3Ms: Math.round(st.ms), tokenMs: Math.round(tok.ms), stTries, stErrs,
-                           toCart: st.url.includes('/cart') || !!st.redirected};
+                           status: st.status, step3Ms: Math.round(st.ms), stTries, stErrs,
+                           toCart: st.url.includes('/cart') || !!st.redirected, totalMs: Math.round(performance.now() - t0)};
+    const tok = await tokP;
     const pairs = pr.pairs;
     const k = pairs.findIndex(p => p[0] === 'g-recaptcha-response');
     if (k >= 0) pairs[k][1] = tok.t; else pairs.push(['g-recaptcha-response', tok.t]);
@@ -692,10 +696,11 @@ async def recaptcha_token(page) -> dict:
         return {"ok": False, "err": repr(e)}
 
 
-async def fast_prepare(page, uuid: str, payment_type: str, csrf: str | None) -> dict:
+async def fast_prepare(page, uuid: str, payment_type: str, csrf: str | None, max_tries: int = 3) -> dict:
     try:
         return await page.evaluate(JS_FAST_PREPARE, {"uuid": uuid, "payment": payment_type, "csrf": csrf,
-                                                     "siteKey": RECAPTCHA_SITE_KEY, "action": RECAPTCHA_ACTION})
+                                                     "siteKey": RECAPTCHA_SITE_KEY, "action": RECAPTCHA_ACTION,
+                                                     "maxTries": max_tries})
     except Exception as e:      # 页面崩溃/被跳走：退回普通路线
         return {"ok": False, "err": f"页面异常 {e!r}"[:200]}
 
