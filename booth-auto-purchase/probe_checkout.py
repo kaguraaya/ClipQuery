@@ -33,7 +33,7 @@ import statistics
 from dataclasses import replace
 from datetime import datetime
 
-from booth.checkout import (JS_CONFIRM_FIELDS, READY, open_launchpad_page, fast_prepare, preload_recaptcha, capture_profile, payment_options, post_fetch, post_nav,
+from booth.checkout import (JS_CONFIRM_FIELDS, warm_recaptcha, READY, open_launchpad_page, fast_prepare, preload_recaptcha, capture_profile, payment_options, post_fetch, post_nav,
                             run_checkout, step3_fields)
 from booth.common import (JS_CART_ADD, JS_CART_ENSURE, JS_CART_REMOVE, LOG_DIR, connect,
                           fetch_json, fmt_ms, load_config, log, pick_variations)
@@ -282,7 +282,8 @@ async def main() -> None:
                 if a.fast:
                     page = await ctx.new_page()
                     await open_launchpad_page(page)
-                    await preload_recaptcha(page)
+                    w = await warm_recaptcha(page)     # 预热一次令牌（首个令牌可能要十几秒，不放在计时里）
+                    log(f"起跳页 reCAPTCHA 预热：{w}", tag="probe")
                     tok = ck_token
                 elif "checkout.booth.pm" not in page.url:
                     await page.goto(f"https://checkout.booth.pm/checkout/step1?uuid={uuid}",
@@ -294,6 +295,11 @@ async def main() -> None:
                                     "amount": res.amount, "landing": res.url.split("?")[0],
                                     "detail": res.detail[:200]}
                 log(f"E5 {res.status} {res.timings} → {res.url.split('?')[0]}", tag="probe")
+                if res.timings.get("pay_confirm_ms"):
+                    log(f"已自动点击 pixiv 支付确认（{res.timings['pay_confirm_ms']}ms），请看手机发卡行 App："
+                        "确认 = 付款；不想付款就拒绝（不会扣款，订单会自动失效）", tag="probe")
+                elif cfg.payment_type == "ucc":
+                    log(f"银行卡：{res.detail[:120]}", tag="probe")
                 await page.bring_to_front()
                 vid = None  # 已下单，不再移出购物车
     finally:

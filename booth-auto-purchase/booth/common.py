@@ -68,6 +68,8 @@ class Config:
     poll_timeout: float = 3.0      # 单次轮询超时（秒）
     max_inflight: int = 3          # 每个商品同时在途的轮询请求上限（不等上一次返回就发下一次）
     time_sync: bool = True         # 启动时用 NTP 校准时间
+    auto_confirm_payment: bool = True   # 银行卡：自动点击 pixiv 支付确认页上的按钮（之后的 3D 验证仍由你在手机上确认）
+    config_path: str = ""
 
 
 def _dt(v: Any) -> datetime | None:
@@ -78,7 +80,22 @@ def _dt(v: Any) -> datetime | None:
     return datetime.fromisoformat(str(v))
 
 
+SHARED_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share") / "booth-bot"
+
+
+def resolve_config(path: str | os.PathLike) -> Path:
+    """当前目录没有 config.yaml 时，使用共享位置的（setup_windows.bat 会放在那里，换新版本也不用重新配置）。"""
+    p = Path(path)
+    if p.exists() or p.name != "config.yaml":
+        return p
+    shared = SHARED_DIR / "config.yaml"
+    return shared if shared.exists() else p
+
+
 def load_config(path: str | os.PathLike) -> Config:
+    path = resolve_config(path)
+    if not path.exists():
+        raise SystemExit(f"找不到配置文件 {path}：请复制 config.example.yaml 为 config.yaml 并修改（或运行 setup_windows.bat）")
     with open(path, encoding="utf-8") as f:
         raw = yaml.safe_load(f) or {}
     items = []
@@ -114,13 +131,15 @@ def load_config(path: str | os.PathLike) -> Config:
         max_extra_yen=int(co.get("max_extra_yen", 3000)),
         dry_run=bool(raw.get("dry_run", True)),
         auto_click_create=bool(co.get("auto_click_create", True)),
-        fast_create=bool(co.get("fast_create", False)),
+        fast_create=bool(co.get("fast_create", True)),
         keepalive_seconds=max(3.0, float(poll.get("keepalive", 10))),
         engine=str(raw.get("engine", "http")).lower(),
         max_rps=min(20.0, max(0.5, float(poll.get("max_rps", 6)))),
         poll_timeout=max(1.0, float(poll.get("timeout", 3))),
         max_inflight=max(1, int(poll.get("max_inflight", 3))),
         time_sync=bool(raw.get("time_sync", True)),
+        auto_confirm_payment=bool(co.get("auto_confirm_payment", True)),
+        config_path=str(path),
         discord_webhook=nt.get("discord_webhook", "") or "",
         telegram_bot_token=nt.get("telegram_bot_token", "") or "",
         telegram_chat_id=str(nt.get("telegram_chat_id", "") or ""),
@@ -224,13 +243,24 @@ async ({vid}) => {
   body.set('cart_item[variation_id]', String(vid));
   body.set('authenticity_token', token);
   const t0 = performance.now();
-  try {
-    const r = await fetch('/cart?added_to_cart=true&via=market', {
-      method: 'POST', body, credentials: 'include', redirect: 'follow'});
-    return {status: r.status, ms: performance.now() - t0,
-            cf: r.headers.get('cf-mitigated'), url: r.url};
-  } catch (e) {
-    return {status: 0, ms: performance.now() - t0, error: String(e)};
+  // 5 秒超时；网络错误（如 Failed to fetch）重试一次 —— 重复加购会被之后的购物车检查修正为 1 件
+  const once = async () => {
+    const ac = new AbortController(); const tm = setTimeout(() => ac.abort(), 5000);
+    try {
+      return await fetch('/cart?added_to_cart=true&via=market', {
+        method: 'POST', body, credentials: 'include', redirect: 'follow', signal: ac.signal});
+    } finally { clearTimeout(tm); }
+  };
+  let retried = false;
+  for (;;) {
+    try {
+      const r = await once();
+      return {status: r.status, ms: performance.now() - t0, retried,
+              cf: r.headers.get('cf-mitigated'), url: r.url};
+    } catch (e) {
+      if (retried) return {status: 0, ms: performance.now() - t0, error: String(e), retried};
+      retried = true;
+    }
   }
 }
 """

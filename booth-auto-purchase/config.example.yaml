@@ -7,10 +7,14 @@ cdp_url: http://127.0.0.1:9222
 dry_run: true
 
 # 引擎：
-#   http    （推荐）监控/加购/购物车检查/确认页/提交订单都走 HTTP/2 长连接，用你 Chrome 的登录 Cookie 和 UA；
-#           不打开商品页和结算页，不受页面卡顿/白屏影响。浏览器只用来生成 reCAPTCHA 令牌、显示支付页、兜底。
-#           任何一步被 Cloudflare 拦截都会自动改用浏览器。先用 python probe_http.py --item <ID> 确认能跑通。
-#   browser 全部在浏览器页面里完成（之前的方式）
+#   http    （推荐，自动混合）能用 HTTP 的步骤用 HTTP，必须用浏览器的步骤用浏览器：
+#           - 监控（商品 JSON，公开 GET）：HTTP/2 长连接，不带 Cookie，不受页面卡顿/白屏影响
+#           - 加入购物车 / 购物车检查：启动时用一个“空写入”探测 Cloudflare 是否放行 HTTP 写请求；
+#             放行就走 HTTP，不放行（你的实测结果）就走预先打开的店铺标签页（页面内 fetch，和你手点一样）
+#           - 结算 / 提交订单：checkout.booth.pm 对 HTTP 一律 403，所以固定走预先打开的「起跳页」，
+#             页面内并行「取确认页数据 ∥ 生成 reCAPTCHA 令牌」后一次提交
+#           所有标签页都在启动预检时开好，开售时关键路径上不再新开/加载页面。
+#   browser 全部在浏览器页面里完成（包括监控）
 engine: http
 
 # 启动时用 NTP 校准本机时钟（不通时退回用 BOOTH 响应的 Date 头粗略校准）
@@ -31,7 +35,7 @@ items:
   - id: 8285350
     label: 示例A
   - id: 8532782
-    variation_ids: [14239353, 14239354]
+    variation_ids: [14239353, 14239354]   # 示例值，务必换成 list_variations.py 查到的你自己的 ID（不存在的会被跳过并报警）
     buy: all
     label: 示例B
 
@@ -47,7 +51,8 @@ polling:
   # 多个商品的节拍自动错开。实际间隔 = max(interval, 商品数 / max_rps)。
   # 发现上架的平均延迟 ≈ 实际间隔/2 + 一次请求耗时（热连接约 80ms）
   interval: 0.5
-  max_rps: 6                 # 所有商品合计每秒最多几次。用 python probe_ratelimit.py --item <ID> 测出上限后取一半左右
+  max_rps: 6                 # 所有商品合计每秒最多几次。你的实测：10 次/秒持续 20 秒未被限流，建议 5~6 留余量
+                             # （4 个商品、max_rps 6 → 每个商品约 0.67s 一次，平均发现延迟约 0.4s）
   timeout: 3                 # 单次请求超时（秒）
   max_inflight: 3            # 每个商品同时在途的请求上限
   idle_interval: 60          # 窗口外的间隔（秒，最小 10）
@@ -59,7 +64,6 @@ checkout:
   # pixivcoban（推荐，预先充值）/ ucc（银行卡，经 PayPal 3D 验证，需要人工）/
   # econtext（便利店）/ minna_no_ginko / pixivpay_paypal / rakutenpay_v2 / atone / atone_lite
   payment_type: pixivcoban
-  # 以下 route / fast_create 只用于 engine: browser 或 HTTP 被拦截后的浏览器兜底
   # 到达最终确认页的路线（用 probe_checkout.py 测试哪条可行、哪条最快）：
   #   standard     step1 → step2 → step3（与人工操作一致，最稳）
   #   skip_step2   step1 → step3
@@ -69,10 +73,14 @@ checkout:
   # 最终金额最多可以比商品价格高出多少（运费等）。超出视为混入了其它商品，中止下单
   max_extra_yen: 3000
   auto_click_create: true    # false = 停在最终确认页等你自己点
-  # 快速下单：不加载确认页，「取确认页数据」与「生成 reCAPTCHA 令牌」并行后直接提交（预计再省 0.2~0.5s）。
-  # 用 probe_checkout.py 的 E6 确认准备阶段能跑通，并用 --create --fast 真实下过一单后再打开。
-  # 准备阶段失败、或服务器明确拒绝（未成交）时，会自动退回普通路线。
-  fast_create: false
+  # 快速下单（默认开）：不加载确认页，「取确认页数据」与「生成 reCAPTCHA 令牌」在起跳页里并行，然后一次表单提交。
+  # 你的 E6 实测：确认页数据 340~881ms ∥ 令牌 235ms。起跳页启动时就预热一次令牌（你的首个令牌要 11s）。
+  # 准备阶段失败、或服务器明确拒绝（未成交）时，会自动退回普通路线（跳转确认页再点按钮）。
+  fast_create: true
+  # 银行卡（ucc）：BOOTH 提交订单后会到 pixiv 自己的支付确认页（payment.pixiv.net/.../confirm），
+  # 必须再点一次那里的确认按钮，手机发卡行 App 才会收到确认请求（之后有约 5 分钟付款时限）。
+  # true = 程序自动点这一下（只点一次）；手机 App 里的 3D 验证始终由你本人完成。
+  auto_confirm_payment: true
 
 notify:
   discord_webhook: ""

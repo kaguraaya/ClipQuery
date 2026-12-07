@@ -74,7 +74,12 @@ def summarize(rs: list[dict], seconds: float) -> dict:
     for r in rs:
         if r.get("cache"):
             cache[r["cache"]] = cache.get(r["cache"], 0) + 1
-    return {"n": len(rs), "rps": len(rs) / seconds if seconds else 0, "p50": statistics.median(ok) if ok else 0,
+    errs: dict = {}
+    for r in rs:
+        if r["status"] == 0:
+            e = (r.get("error") or "?").split("(")[0]
+            errs[e] = errs.get(e, 0) + 1
+    return {"errors": errs, "n": len(rs), "rps": len(rs) / seconds if seconds else 0, "p50": statistics.median(ok) if ok else 0,
             "p90": pct(ok, 0.9), "max": max(ok) if ok else 0, "codes": codes, "cache": cache,
             "limited": any(r["status"] in (403, 429, 503) or r.get("cf") for r in rs),
             "err_rate": 1 - len(ok) / len(rs) if rs else 0,
@@ -105,6 +110,12 @@ async def main() -> None:
         base = summarize(await stage(c, url, 1, 10), 10)
         log(f"基线（1 次/秒，10s）：p50={base['p50']:.0f}ms p90={base['p90']:.0f}ms 状态={base['codes']} "
             f"CDN缓存={base['cache'] or '无'}", tag="rate")
+        if base["errors"]:
+            log(f"基线网络错误：{base['errors']}", tag="rate")
+        if base["err_rate"] > 0.2:
+            log(f"⚠ 1 次/秒 的基线就有 {base['err_rate']:.0%} 请求失败（状态 0 = 没收到响应）：这不是 BOOTH 限流，"
+                "而是本机网络/代理节点不稳定。开售前请换稳定的线路（或关掉代理直连试试）；"
+                "程序已加超时重试和连接重建，但网络本身丢包时任何方案都会变慢", tag="rate")
         report = {"url": url, "baseline": base, "stages": [], "time": datetime.now().isoformat()}
         best_clean = 1.0 if not base["limited"] else 0.0
         stop_reason = ""
@@ -115,7 +126,8 @@ async def main() -> None:
             s["target_rps"] = rps
             report["stages"].append(s)
             log(f"{rps:>4} 次/秒：实际 {s['rps']:.1f}/s，p50={s['p50']:.0f}ms p90={s['p90']:.0f}ms max={s['max']:.0f}ms "
-                f"状态={s['codes']} 错误率={s['err_rate']:.1%}{' CDN缓存=' + str(s['cache']) if s['cache'] else ''}",
+                f"状态={s['codes']} 错误率={s['err_rate']:.1%}{' CDN缓存=' + str(s['cache']) if s['cache'] else ''}"
+                f"{' 网络错误=' + str(s['errors']) if s['errors'] else ''}",
                 tag="rate")
             if s["limited"]:
                 stop_reason = f"{rps} 次/秒 时被限制 {s['codes']} retry-after={s['retry_after']}"
@@ -123,7 +135,7 @@ async def main() -> None:
             if s["p90"] > max(600, base["p90"] * 3):
                 stop_reason = f"{rps} 次/秒 时延迟明显升高（p90 {s['p90']:.0f}ms，基线 {base['p90']:.0f}ms）"
                 break
-            if s["err_rate"] > 0.05:
+            if s["err_rate"] > max(0.05, base["err_rate"] * 1.5):
                 stop_reason = f"{rps} 次/秒 时错误率 {s['err_rate']:.1%}"
                 break
             best_clean = rps

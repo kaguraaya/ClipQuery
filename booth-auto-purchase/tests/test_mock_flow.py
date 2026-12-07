@@ -19,7 +19,7 @@ import booth.common as common  # noqa: E402
 import bot as botmod  # noqa: E402
 import httpx  # noqa: E402
 
-from booth.checkout import ABORTED, NEED_COBAN, NEED_HUMAN, READY  # noqa: E402
+from booth.checkout import ABORTED, NEED_3DS, NEED_COBAN, NEED_HUMAN, READY  # noqa: E402
 
 SHOP, UUID = "testshop", "00000000-0000-0000-0000-000000000001"
 ITEM, VID, PRICE = 111, 999, 1000
@@ -32,7 +32,11 @@ RC_KEY = "6LfF1dcZAAAAAOHQX8v16MX5SktDwmQINVD_6mBF"
 
 class MockBooth:
     def __init__(self, *, available_after=3, cf_once=False, leftover=False, sticky_leftover=False,
-                 two_vars=False, lp_challenge=False, create_reject=0, create_500=False):
+                 two_vars=False, lp_challenge=False, create_reject=0, create_500=False,
+                 http_write_cf=False, card=False):
+        self.http_write_cf = http_write_cf
+        self.card = card
+        self.pay_clicks = 0
         self.create_reject = create_reject
         self.create_500 = create_500
         self.create_requests = 0
@@ -176,7 +180,22 @@ class MockBooth:
                 self.create_forms = getattr(self, "create_forms", []) + [form]
                 self.created += 1
                 self.cart.clear()
+                if self.card:
+                    return await redirect("https://payment.pixiv.net/paypal/advancedCheckout/v2/confirm?token=T")
                 return await redirect("https://coban.pixiv.net/clearance?token=T")
+        if host == "payment.pixiv.net" and path == "/paypal/advancedCheckout/v2/confirm":
+            # pixiv 自己的银行卡支付确认页：按钮在页面脚本就绪后才可点击
+            return await html("<div id=payment-confirm><button type=button id=b disabled>確認する</button></div>"
+                              "<script>const b=document.getElementById('b');setTimeout(()=>b.disabled=false,300);"
+                              "b.onclick=()=>{const f=document.createElement('form');f.method='post';"
+                              "f.action='/paypal/advancedCheckout/authorization3d?token=T';"
+                              "document.body.appendChild(f);f.submit();};</script>")
+        if host == "payment.pixiv.net" and path == "/paypal/advancedCheckout/authorization3d" and m == "POST":
+            self.pay_clicks += 1
+            return await route.fulfill(status=303, headers={"Location": "https://www.paypal.com/heliosnext/threeDS"},
+                                       body="")
+        if host == "www.paypal.com":
+            return await html("3DS: 请在发卡行 App 中确认")
         if host == "www.google.com" and path.startswith("/recaptcha/enterprise.js"):
             self.rc_loads = getattr(self, "rc_loads", 0) + 1
             return await route.fulfill(status=200, content_type="application/javascript", body=(
@@ -209,6 +228,13 @@ class _Route:
 def transport_for(mock: "MockBooth") -> httpx.MockTransport:
     async def handler(request: httpx.Request) -> httpx.Response:
         await asyncio.sleep(0.01)
+        host = request.url.host
+        if mock.http_write_cf and (host == "checkout.booth.pm" or
+                                   (request.method not in ("GET", "HEAD") and host.endswith("booth.pm"))):
+            # 模拟真实情况：Cloudflare 放行 HTTP 客户端的读请求，拦截写请求和整个结算域名
+            mock.log.append(f"HTTP-CF {request.method} {host}{request.url.path}")
+            return httpx.Response(403, headers={"cf-mitigated": "challenge", "content-type": "text/html"},
+                                  content=b"<html>Just a moment<script src='/cdn-cgi/challenge-platform/x'></script></html>")
         r = _Route()
         await mock.handle(r, _Req(request))
         return r.resp
@@ -261,6 +287,27 @@ async def run_case(name: str, mock: MockBooth, drill: float = 0.0, **over) -> st
     print(f"[{name}] polls={mock.polls} created={mock.created} result={r and r.status} "
           f"amount={r and r.amount} timings={r and r.timings}")
     return r.status if r else "NONE"
+
+
+async def pay_confirm_unit() -> bool:
+    from playwright.async_api import async_playwright
+    from booth.checkout import confirm_pixiv_payment
+    m = MockBooth()
+    pw = await async_playwright().start()
+    kw = {}
+    cands = sorted(Path("/opt/pw-browsers").glob("chromium-*/chrome-linux*/chrome"))
+    if cands:
+        kw["executable_path"] = str(cands[-1])
+    browser = await pw.chromium.launch(**kw)
+    ctx = await browser.new_context()
+    await ctx.route("**/*", m.handle)
+    p = await ctx.new_page()
+    await p.goto("https://payment.pixiv.net/paypal/advancedCheckout/v2/confirm?token=T")
+    clicked, msg = await confirm_pixiv_payment(p, timeout=5)
+    print("[pay_confirm_unit]", clicked, msg, p.url)
+    await browser.close()
+    await pw.stop()
+    return clicked and m.pay_clicks == 1
 
 
 async def main() -> None:
@@ -401,6 +448,30 @@ async def main() -> None:
                    st == READY and m.created == 0 and not m.cart and m.elapsed >= 1.5
                    and "模拟开售" in rep and "reCAPTCHA 令牌" in rep and "确认页数据" in rep
                    and len(m.bot.reports) == 2))
+
+    # ------------------------------------------------------------ 混合模式（真实环境：HTTP 写请求被拦截）
+    m = MockBooth(http_write_cf=True, leftover=True)
+    st = await run_case("[混合] HTTP 监控 + 浏览器加购/快速结算", m, dry_run=False, fast_create=True, **H)
+    rep = "\n".join(m.bot.reports)
+    checks.append(("[混合] HTTP 监控 + 浏览器加购（预开店铺页）+ 起跳页快速结算",
+                   st == NEED_COBAN and m.created == 1 and LEFTOVER_VID not in m.cart
+                   and m.bot.caps["cart"] is False and m.bot.caps["checkout"] is False
+                   and not any("checkout/step1" in x for x in m.log) and "确认页数据 ∥ 令牌" in rep
+                   and not any(x.startswith("HTTP-CF") and "/cart" in x and "PUT" not in x for x in m.log)))
+
+    m = MockBooth(http_write_cf=True, card=True)
+    st = await run_case("[混合] 银行卡：自动点击 pixiv 支付确认", m, dry_run=False, payment_type="ucc",
+                        fast_create=True, **H)
+    r = m.bot.results[-1] if m.bot.results else None
+    # Playwright 的 route 不拦截重定向后的请求，所以这里只验证「提交后尝试了自动确认」，点击本身在下面单独测
+    checks.append(("[混合] 银行卡：提交订单后进入 pixiv 支付确认并尝试自动点击",
+                   st == NEED_3DS and m.created == 1 and r and "pay_confirm_ms" in (r.timings or {})))
+    checks.append(("pixiv 支付确认页：等按钮可用后只点一次 → 跳到 3D 验证", await pay_confirm_unit()))
+
+    m = MockBooth()
+    items = [common.ItemCfg(id=ITEM, variation_ids=[VID]), common.ItemCfg(id=ITEM, variation_ids=[424242])]
+    st = await run_case("[http] 配置了不存在的购买项 → 跳过，不会一直等", m, items=items, dry_run=False, **H)
+    checks.append(("[http] 配置了不存在的购买项 → 跳过，不会一直等", st == NEED_COBAN and m.created == 1))
 
     for n, ok in checks:
         print(("PASS " if ok else "FAIL ") + n)

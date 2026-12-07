@@ -156,9 +156,20 @@ def step3_fields(uuid: str, profile: dict | None, payment_type: str, full: bool 
     return f
 
 
-async def _nav(page, coro_fn, timeout: float = 20000) -> None:
-    async with page.expect_navigation(wait_until="domcontentloaded", timeout=timeout):
+async def _nav(page, coro_fn, timeout: float = 20000, wait_until: str = "domcontentloaded") -> None:
+    async with page.expect_navigation(wait_until=wait_until, timeout=timeout):
         await coro_fn()
+
+
+async def _nav_create(page, coro_fn, timeout: float = 30000) -> None:
+    """提交订单后的跳转：只等到新页面的响应头到达（URL 已确定 = 服务器已经处理完 create），
+    不等页面脚本加载，这样结果判断和后续动作更早开始。"""
+    async with page.expect_navigation(wait_until="commit", timeout=timeout):
+        await coro_fn()
+    try:   # 支付页需要它自己的脚本，给它一点时间（不影响结果判断）
+        await page.wait_for_load_state("domcontentloaded", timeout=15000)
+    except Exception:
+        pass
 
 
 async def submit_form(page, selector: str, action: str | None = None) -> None:
@@ -331,13 +342,21 @@ async ({uuid, payment, csrf, siteKey, action}) => {
   try {
     const g = window.grecaptcha && window.grecaptcha.enterprise;
     if (!g) return {ok: false, err: 'recaptcha 未加载'};
-    const tokP = new Promise((res, rej) => g.ready(() => g.execute(siteKey, {action}).then(res, rej)))
+    const tokP = Promise.race([
+        new Promise((res, rej) => g.ready(() => g.execute(siteKey, {action}).then(res, rej))),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('reCAPTCHA 令牌超时 10s')), 10000))])
       .then(t => ({t, ms: performance.now() - t0}));
     const meta = document.querySelector('meta[name="csrf-token"]');
     const body = new URLSearchParams({authenticity_token: csrf || (meta ? meta.content : ''),
                                       uuid, 'order[payment_type]': payment});
-    const stP = fetch('/checkout/step3', {method: 'POST', body, credentials: 'include'})
-      .then(async r => ({url: r.url, status: r.status, html: await r.text(), ms: performance.now() - t0}));
+    // 取确认页：8 秒超时，网络错误/超时重试一次（只是读取确认页，不会下单）
+    const post = () => {
+      const ac = new AbortController(); const tm = setTimeout(() => ac.abort(), 8000);
+      return fetch('/checkout/step3', {method: 'POST', body, credentials: 'include', signal: ac.signal})
+        .then(async r => ({url: r.url, status: r.status, html: await r.text(), ms: performance.now() - t0}))
+        .finally(() => clearTimeout(tm));
+    };
+    const stP = post().catch(() => post());
     const [tok, st] = await Promise.all([tokP, stP]);
     const doc = new DOMParser().parseFromString(st.html, 'text/html');
     const f = doc.querySelector('form.recaptcha-form');
@@ -396,6 +415,16 @@ async def preload_recaptcha(page) -> dict:
         return {"ok": False, "err": repr(e)}
 
 
+async def warm_recaptcha(page) -> dict:
+    """加载 reCAPTCHA 脚本并生成一次（不使用的）令牌：实测第一次生成可能要 10 秒以上，
+    之后约 0.2~0.3 秒。开售前做一次，开售时就是快的那种。"""
+    rc = await preload_recaptcha(page)
+    if not rc.get("ok"):
+        return rc
+    t = await recaptcha_token(page)
+    return {"ok": bool(t.get("ok")), "ms": rc.get("ms"), "first_token_ms": t.get("ms"), "err": t.get("err")}
+
+
 async def recaptcha_token(page) -> dict:
     """在已预加载 reCAPTCHA 的起跳页上，用官方脚本生成一次令牌（与确认页按钮触发的完全相同）。"""
     try:
@@ -409,8 +438,39 @@ async def fast_prepare(page, uuid: str, payment_type: str, csrf: str | None) -> 
                                                  "siteKey": RECAPTCHA_SITE_KEY, "action": RECAPTCHA_ACTION})
 
 
-async def _after_create(page, T: dict, amount: int | None) -> CheckoutResult:
+PIXIV_CARD_CONFIRM = "payment.pixiv.net/paypal/advancedCheckout/v2/confirm"
+
+
+async def confirm_pixiv_payment(page, timeout: float = 20.0) -> tuple[bool, str]:
+    """银行卡（ucc）：BOOTH 提交订单后会跳到 pixiv 自己的支付确认页（payment.pixiv.net），
+    页面上还有一个确认按钮，点了才会进入 PayPal 3D 验证（发卡行 App 推送确认）。
+    这里替你点这一下（只点一次）。按钮由页面自己的脚本处理：它会生成 reCAPTCHA 令牌、等 PayPal 风控脚本就绪。"""
+    if PIXIV_CARD_CONFIRM not in page.url:
+        return False, "不在 pixiv 支付确认页"
+    btn = page.locator("#payment-confirm button:not([disabled]), #payment-confirm [type=submit]:not([disabled])")
+    try:
+        await btn.first.wait_for(state="visible", timeout=timeout * 1000)
+    except Exception:
+        return False, "没有找到 pixiv 支付确认按钮（页面结构变化？）请手动点击"
+    t0 = time.perf_counter()
+    try:
+        async with page.expect_navigation(url=lambda u: PIXIV_CARD_CONFIRM not in u, wait_until="commit",
+                                          timeout=30000):
+            await btn.first.click()
+    except Exception as e:
+        return True, f"已点击 pixiv 支付确认，但 30 秒内没有跳转（{type(e).__name__}），请查看浏览器"
+    return True, f"已点击 pixiv 支付确认（{(time.perf_counter() - t0) * 1000:.0f}ms 后跳转到 {urlparse(page.url).netloc}）"
+
+
+async def _after_create(page, T: dict, amount: int | None, cfg: Config | None = None) -> CheckoutResult:
     c = classify(page.url)
+    if c == NEED_3DS and PIXIV_CARD_CONFIRM in page.url and (cfg is None or cfg.auto_confirm_payment):
+        t0 = time.perf_counter()
+        clicked, msg = await confirm_pixiv_payment(page)
+        T["pay_confirm_ms"] = round((time.perf_counter() - t0) * 1000)
+        log(msg, tag="pay")
+        return CheckoutResult(NEED_3DS, page.url, f"订单已提交；{msg}。请在手机发卡行 App 中确认（约 5 分钟内）",
+                              T, amount)
     if c in (NEED_COBAN, NEED_3DS):
         return CheckoutResult(c, page.url, "订单已提交，等待支付确认", T, amount)
     host, path = _path(page.url)
@@ -466,15 +526,15 @@ async def _fast_path(page, shop_uuid, cfg, *, tag, T, t0, token, expected_total,
         return None   # 需要人工点击：退回普通路线显示确认页
     log(f"快速提交订单（金额 {amount} 円；只提交一次）", tag=tag)
     try:
-        await _nav(page, lambda: page.evaluate(JS_POST_PAIRS_NAV, {"action": prep["action"], "pairs": prep["pairs"]}),
-                   timeout=30000)
+        await _nav_create(page, lambda: page.evaluate(JS_POST_PAIRS_NAV,
+                                                      {"action": prep["action"], "pairs": prep["pairs"]}))
     except Exception as e:
         mark("create")
         p = await snapshot(page, "fast-create-timeout")
         return CheckoutResult(NEED_HUMAN, page.url,
                               f"快速提交后未检测到跳转（{e!r}），请到订单列表确认是否成交；快照 {p.name}", T, amount)
     mark("create")
-    res = await _after_create(page, T, amount)
+    res = await _after_create(page, T, amount, cfg)
     res.detail = "[快速路线] " + res.detail
     return res
 
@@ -530,11 +590,11 @@ async def run_checkout(page, shop_uuid: str, cfg: Config, *, tag: str = "checkou
 
     log(f"点击「确认订单」（金额 {amount} 円；只点一次）", tag=tag)
     try:
-        await _nav(page, lambda: page.click('form.recaptcha-form [type="submit"]'), timeout=30000)
+        await _nav_create(page, lambda: page.click('form.recaptcha-form [type="submit"]'))
     except Exception as e:
         T["create"] = round((time.perf_counter() - t0) * 1000)
         p = await snapshot(page, "create-timeout")
         return CheckoutResult(NEED_HUMAN, page.url,
                               f"点击确认后未检测到跳转（{e!r}），请到订单列表确认是否成交；快照 {p.name}", T, amount)
     T["create"] = round((time.perf_counter() - t0) * 1000)
-    return await _after_create(page, T, amount)
+    return await _after_create(page, T, amount, cfg)

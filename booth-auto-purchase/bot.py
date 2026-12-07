@@ -28,9 +28,10 @@ from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
 from booth.checkout import (ABORTED, CART_EMPTY, CHECKOUT, FAILED, LAUNCHPAD, NEED_3DS, NEED_COBAN, NEED_HUMAN,
-                            NEED_LOGIN, READY, RECAPTCHA_ACTION, RECAPTCHA_SITE_KEY, RECAPTCHA_SRC, SUCCESS,
-                            CheckoutResult, _amount_bad, capture_profile, classify, open_launchpad_page,
-                            post_nav, preload_recaptcha, recaptcha_token, run_checkout, step3_fields)
+                            NEED_LOGIN, PIXIV_CARD_CONFIRM, READY, RECAPTCHA_ACTION, RECAPTCHA_SITE_KEY,
+                            RECAPTCHA_SRC, SUCCESS, CheckoutResult, _amount_bad, capture_profile, classify,
+                            confirm_pixiv_payment, open_launchpad_page, post_nav, recaptcha_token, run_checkout,
+                            step3_fields, warm_recaptcha)
 from booth.common import (JS_CART_ADD, JS_CART_ADD_FORM, JS_CART_ENSURE, JS_CART_REMOVE, LOG_DIR,
                           Config, ItemCfg, beep, connect, dump, fetch_json, fmt_ms,
                           is_cf_challenge_html, load_config, log, notify, pick_variations, snapshot)
@@ -122,6 +123,7 @@ class Bot:
         self.drill_until = 0.0
         self.reports: list[str] = []
         self.results: list[CheckoutResult] = []
+        self.http_wrote = False          # HTTP 引擎做过写操作（之后要把 Cookie 写回浏览器）
 
     def spawn(self, coro) -> asyncio.Task:
         t = asyncio.create_task(coro)
@@ -134,6 +136,19 @@ class Bot:
 
     def all_done(self) -> bool:
         return not self.pending()
+
+    @staticmethod
+    def _check_vids(st: ItemState, d: dict) -> None:
+        if not st.cfg.variation_ids:
+            return
+        have = {v["id"] for v in d.get("variations") or []}
+        missing = set(st.cfg.variation_ids) - have
+        if missing and not (set(st.cfg.variation_ids) & have):
+            st.done = True    # 否则会一直等一个不存在的购买项，程序看起来像卡住
+            log(f"  ⚠ 配置的购买项 {sorted(missing)} 不在商品 {st.cfg.id} 里 → 跳过这个目标"
+                f"（用 python list_variations.py {st.cfg.id} 查看正确的 ID）", tag="preflight")
+        elif missing:
+            log(f"  ⚠ 配置的购买项 {sorted(missing)} 不在商品 {st.cfg.id} 里（其余的照常监控）", tag="preflight")
 
     # ================================================================== HTTP 引擎：预检
     async def time_sync(self) -> bool:
@@ -171,10 +186,11 @@ class Bot:
         if tl:
             tl.mark("浏览器：打开结算域名起跳页", start=t)
         t = time.perf_counter()
-        rc = await preload_recaptcha(p)
+        rc = await warm_recaptcha(p)
         self.caps["token"] = bool(rc.get("ok"))
         if tl:
-            tl.mark("浏览器：加载 reCAPTCHA 脚本", "✔" if rc.get("ok") else f"✘ {rc}", start=t)
+            tl.mark("浏览器：加载 reCAPTCHA + 预热一次令牌", f"首个令牌 {fmt_ms(rc.get('first_token_ms'))}"
+                    if rc.get("ok") else f"✘ {rc}", start=t)
         return self.caps["token"]
 
     async def preflight_http(self) -> bool:
@@ -209,10 +225,7 @@ class Bot:
                 want = "→ 目标" if (not st.cfg.variation_ids or v["id"] in st.cfg.variation_ids) else ""
                 log(f"    购买项 {v['id']}  {v.get('name') or '-'}  {v.get('price')}円  {v.get('status')} {want}",
                     tag="preflight")
-            if st.cfg.variation_ids:
-                missing = set(st.cfg.variation_ids) - {v["id"] for v in d.get("variations") or []}
-                if missing:
-                    log(f"  ⚠ 配置的购买项 {missing} 不在该商品里", tag="preflight")
+            self._check_vids(st, d)
             self.shops.setdefault(st.shop_sub, Shop(st.shop_sub, st.shop_uuid))
 
         # 店铺：登录状态 + CSRF + 购物车（同时把店铺域名的连接建好）
@@ -230,6 +243,13 @@ class Bot:
                 log(f"店铺 {shop.sub}：HTTP 请求显示未登录（Cookie 没有生效？）→ 加入购物车改用浏览器", tag="preflight")
                 self.caps["cart"] = False
                 return False
+            if self.caps["cart"]:
+                w = await self.engine.write_probe(shop.sub, shop.csrf or "")
+                tl.mark(f"店铺 {shop.sub}：HTTP 写请求测试", f"{w['status']} cf={w.get('cf')}", quiet=True)
+                if w.get("cf") or w["status"] in (0, 403):
+                    self.caps["cart"] = False
+                    log(f"店铺 {shop.sub}：Cloudflare 不放行 HTTP 引擎的写请求（{w['status']} {w.get('cf')}）"
+                        f"→ 加入购物车/购物车检查用浏览器（标签页预先打开，连接保持热）", tag="preflight")
             items, _ = await self.engine.cart_items(shop.sub)
             if items:
                 log(f"店铺 {shop.sub}：购物车里已有 {[(i['vid'], i['name']) for i in items]}，下单时会自动移除",
@@ -252,9 +272,19 @@ class Bot:
             await self.warmup_http()
         if not self.caps["cart"]:
             for shop in self.shops.values():
+                t = time.perf_counter()
                 await self.ensure_shop_page(shop)
+                tl.mark(f"浏览器：预先打开店铺页 {shop.sub}", start=t)
+        if not self.caps["token"]:
+            for shop in self.shops.values():
+                shop.launch_bad = True    # 起跳页本身打不开（如验证页），不再为每个店铺等一遍
+        elif not self.caps["checkout"]:
+            for shop in self.shops.values():
+                t = time.perf_counter()
+                await self.open_launchpad(shop)
+                tl.mark(f"浏览器：预先打开结算起跳页 {shop.sub}", "✔" if shop.launch else "✘（下单时现开）", start=t)
         tl.print_table()
-        log(f"引擎=http  能力：加购={'HTTP' if self.caps['cart'] else '浏览器'}  "
+        log(f"引擎=http（自动混合）  监控=HTTP  加购={'HTTP' if self.caps['cart'] else '浏览器'}  "
             f"结算={'HTTP' if self.caps['checkout'] and self.caps['token'] else '浏览器'}  "
             f"令牌={'起跳页' if self.caps['token'] else '确认页'}；支付={cfg.payment_type} dry_run={cfg.dry_run}；"
             f"预检{'通过' if ok else '未通过'}", tag="preflight")
@@ -327,10 +357,15 @@ class Bot:
     async def ensure_shop_page(self, shop: Shop) -> None:
         if shop.page and not shop.page.is_closed():
             return
-        await self.engine.push_cookies(self.ctx)
+        await self.sync_cookies_to_browser()
         first = next(s for s in self.items.values() if s.shop_sub == shop.sub)
         shop.page = await self.ctx.new_page()
         await shop.page.goto(f"https://{shop.sub}.booth.pm/items/{first.cfg.id}", wait_until="domcontentloaded")
+
+    async def sync_cookies_to_browser(self) -> None:
+        """只有 HTTP 引擎做过写操作时才把它的 Cookie 写回浏览器；否则浏览器的会话才是最新的，不能覆盖。"""
+        if self.http_wrote and self.engine:
+            await self.engine.push_cookies(self.ctx)
 
     async def get_token(self) -> dict:
         t0 = time.perf_counter()
@@ -428,7 +463,7 @@ class Bot:
             tl.mark("上一次「无货」轮询：发出", at=det.neg_sent, quiet=True)
             tl.mark("上一次「无货」轮询：收到", at=det.neg_recv, start=det.neg_sent, quiet=True)
         tl.mark("「有货」轮询：发出", at=det.sent, quiet=True)
-        tl.mark("发现有货（起点）", f"轮询 HTTP/{det.http[-3:] if det.http else '?'}", start=det.sent, at=det.recv)
+        tl.mark("发现有货（起点）", f"轮询 {det.http or '?'}", start=det.sent, at=det.recv)
         if det.neg_sent:
             log(f"检测窗口：上架发生在 {wall_of(det.neg_sent)} ~ {wall_of(det.recv)} 之间，"
                 f"最坏检测延迟 ≤ {(det.recv - det.neg_sent) * 1000:.0f}ms", tag=tag)
@@ -461,10 +496,16 @@ class Bot:
 
         log(f"结算结果 {res.status} 金额={res.amount} {res.detail}", tag=tag)
         self.results.append(res)
+        if self.drill and res.status == READY and not self.caps["cart"]:
+            for _, v in added:   # 演练：浏览器加购的，用浏览器移出
+                try:
+                    await shop.page.evaluate(JS_CART_REMOVE, {"vid": v["id"]})
+                except Exception:
+                    pass
         if res.status in (SUCCESS, READY, NEED_COBAN, NEED_3DS, NEED_HUMAN, ABORTED, CART_EMPTY):
             for s, _ in added:
                 s.done = True
-        if self.drill and res.status == READY:
+        if self.drill and res.status == READY and self.caps["cart"]:
             t = time.perf_counter()
             sts = await asyncio.gather(*[self.engine.cart_set(shop.sub, v["id"], 0, shop.csrf) for _, v in added])
             tl.mark("（演练）移出购物车", str(sts), start=t)
@@ -491,6 +532,7 @@ class Bot:
                     f"{' cf=' + str(r['cf']) if r.get('cf') else ''}{' ' + r['error'][:60] if r.get('error') else ''}",
                     start=t)
             if r.get("ok"):
+                self.http_wrote = True
                 return True
             if r.get("cf"):
                 log("加入购物车被 Cloudflare 拦截 → 改用浏览器（如有验证请在 Chrome 中完成）", tag=tl.name)
@@ -558,6 +600,7 @@ class Bot:
             return s, None, None
 
         s, res, why = await step3("确认页数据 step3（HTTP）")
+        self.http_wrote = True
         if res:
             return res
         if why:
@@ -611,8 +654,14 @@ class Bot:
             k = classify(loc)
             host, path = urlparse(loc).netloc, urlparse(loc).path
             if k in (NEED_COBAN, NEED_3DS):
-                await self.open_in_browser(loc, tl, "支付页")
-                return CheckoutResult(k, loc, "订单已提交（HTTP），请在浏览器中完成支付确认", amount=amount)
+                p = await self.open_in_browser(loc, tl, "支付页")
+                msg = "订单已提交（HTTP），请在浏览器中完成支付确认"
+                if p and k == NEED_3DS and PIXIV_CARD_CONFIRM in p.url and cfg.auto_confirm_payment:
+                    t = time.perf_counter()
+                    _, m = await confirm_pixiv_payment(p)
+                    tl.mark("点击 pixiv 支付确认", m, start=t)
+                    msg = f"订单已提交；{m}。请在手机发卡行 App 中确认"
+                return CheckoutResult(k, loc, msg, amount=amount)
             if host == "checkout.booth.pm" and path.startswith("/checkout/step"):
                 return await self.checkout_browser(shop, ensure_task, expected, expected_total, tl,
                                                    "提交后被退回结算步骤（服务器拒绝，未成交）")
@@ -635,45 +684,81 @@ class Bot:
 
     async def checkout_browser(self, shop: Shop, ensure_task, expected, expected_total, tl: Timeline,
                                reason: str) -> CheckoutResult:
-        log(f"改用浏览器结算：{reason}", tag=tl.name)
+        """浏览器结算：用预先打开、已预热 reCAPTCHA 的起跳页。fast_create 时不加载确认页：
+        页面内「取确认页数据 ∥ 生成令牌」→ 一次表单提交；否则跳转到确认页再点击确认。"""
+        log(f"浏览器结算：{reason}", tag=tl.name)
         t = time.perf_counter()
-        await self.engine.push_cookies(self.ctx)
-        page = await self.ctx.new_page()
+        await self.sync_cookies_to_browser()
+        page = None
+        if shop.launch and not shop.launch.is_closed():
+            page, shop.launch = shop.launch, None
+            src = "预开起跳页"
+        elif shop.launch_bad:
+            page = await self.ctx.new_page()
+            src = "起跳页不可用 → skip_step2"
+        else:
+            page = await self.ctx.new_page()
+            src = "现开起跳页"
+            if await open_launchpad_page(page, timeout=5) and self.cfg.fast_create:
+                await warm_recaptcha(page)
+        tl.mark(f"取得结算页面（{src}）", start=t, quiet=True)
 
         async def pre_create() -> str:
             return self._ensure_verdict(await ensure_task, expected)
-        route = "skip_step2" if (self.cfg.route == "direct_step3" and not self.caps["token"]) else None
+        route = None if urlparse(page.url).netloc == "checkout.booth.pm" else "skip_step2"
+        t1 = time.perf_counter()
         try:
             res = await run_checkout(page, shop.uuid, self.cfg, tag=tl.name, route=route, pre_create=pre_create,
-                                     expected_total=expected_total, token=shop.csrf, fast=False)
+                                     expected_total=expected_total, token=shop.csrf)
         except Exception as e:
             await snapshot(page, "checkout-exception")
             res = CheckoutResult(FAILED, page.url, f"浏览器结算异常: {e!r}")
-        tl.mark("浏览器结算", f"{res.status} {res.timings}", start=t)
+        names = {"fast_prepare": "确认页数据 ∥ 令牌（页面内并行）", "cart_check_wait": "等待购物车检查结论",
+                 "create": "提交订单 → 跳转", "direct_step3": "跳转到确认页", "launchpad": "打开起跳页",
+                 "pay_confirm_ms": None, "fast_step3_ms": None, "fast_token_ms": None}
+        tm = res.timings or {}
+        for k, ms in tm.items():
+            label = names.get(k.rstrip("'"), k)
+            if label and k.endswith("'") and k.startswith("fast_prepare"):
+                label = "确认页数据 ∥ 令牌（购物车修正后刷新）"
+            if label and isinstance(ms, (int, float)):
+                note = ""
+                if k == "fast_prepare":
+                    note = f"确认页 {tm.get('fast_step3_ms')}ms ∥ 令牌 {tm.get('fast_token_ms')}ms"
+                tl.mark(f"浏览器：{label}", note, at=t1 + ms / 1000, quiet=True)
+        if tm.get("pay_confirm_ms"):
+            tl.mark("点击 pixiv 支付确认 → 进入 3D 验证", start=time.perf_counter() - tm["pay_confirm_ms"] / 1000,
+                    quiet=True)
+        tl.mark("浏览器结算完成", res.status, start=t)
+        if self.cfg.route == "direct_step3" and not shop.launch_bad:   # 为下一次下单补一个起跳页（关键路径之后）
+            self.spawn(self.open_launchpad(shop))
         if res.status not in (SUCCESS,):
             try:
                 await page.bring_to_front()
             except Exception:
                 pass
-        await self.engine.refresh_cookies(self.ctx)
+        if self.engine:
+            await self.engine.refresh_cookies(self.ctx)
         return res
 
-    async def open_in_browser(self, url: str, tl: Timeline, what: str) -> None:
+    async def open_in_browser(self, url: str, tl: Timeline, what: str):
         t = time.perf_counter()
         try:
-            await self.engine.push_cookies(self.ctx)
+            await self.sync_cookies_to_browser()
             p = await self.ctx.new_page()
             await p.goto(url, wait_until="domcontentloaded", timeout=30000)
             await p.bring_to_front()
             tl.mark(f"浏览器打开{what}", p.url[:70], start=t)
+            return p
         except Exception as e:
             tl.mark(f"浏览器打开{what}失败", repr(e)[:80], start=t)
             log(f"请手动打开: {url}", tag=tl.name)
+            return None
 
     async def show_confirm_page(self, shop: Shop) -> None:
         """dry-run / 人工确认：在浏览器里显示同一个确认页（关键路径之外）。"""
         try:
-            await self.engine.push_cookies(self.ctx)
+            await self.sync_cookies_to_browser()
             p = await self.ctx.new_page()
             if await open_launchpad_page(p, timeout=10):
                 await post_nav(p, f"{CHECKOUT}/checkout/step3", step3_fields(shop.uuid, None, self.cfg.payment_type),
@@ -740,16 +825,12 @@ class Bot:
             st.name = (d.get("name") or "")[:40]
             st.shop_sub = d["shop"]["subdomain"]
             st.shop_uuid = d["shop"]["uuid"]
-            vs = [(v["id"], v.get("status")) for v in d.get("variations") or []]
             log(f"商品 {st.cfg.id} 「{st.name}」 店铺={st.shop_sub} 耗时={fmt_ms(r['ms'])}", tag="preflight")
             for v in d.get("variations") or []:
                 want = "→ 目标" if (not st.cfg.variation_ids or v["id"] in st.cfg.variation_ids) else ""
                 log(f"    购买项 {v['id']}  {v.get('name') or '-'}  {v.get('price')}円  {v.get('status')} {want}",
                     tag="preflight")
-            if st.cfg.variation_ids:
-                missing = set(st.cfg.variation_ids) - {v for v, _ in vs}
-                if missing:
-                    log(f"  ⚠ 配置的规格 {missing} 不在该商品里", tag="preflight")
+            self._check_vids(st, d)
             self.shops.setdefault(st.shop_sub, Shop(st.shop_sub, st.shop_uuid))
 
         for shop in self.shops.values():
@@ -806,8 +887,9 @@ class Bot:
                 return
             shop.launch_bad = False
             if self.cfg.fast_create:
-                rc = await preload_recaptcha(p)
-                log(f"起跳页 reCAPTCHA 预加载 {'✔' if rc.get('ok') else '✘'} {fmt_ms(rc.get('ms'))}", tag=shop.sub)
+                rc = await warm_recaptcha(p)
+                log(f"起跳页 reCAPTCHA {'✔' if rc.get('ok') else '✘'} 加载 {fmt_ms(rc.get('ms'))}，"
+                    f"预热令牌 {fmt_ms(rc.get('first_token_ms'))}", tag=shop.sub)
             shop.launch = p
         except Exception as e:
             log(f"打开起跳页失败（不影响，会现场打开）: {e!r}", tag=shop.sub)
@@ -1119,7 +1201,10 @@ def main() -> None:
         sys.exit("config 里没有配置 items")
     if not cfg.dry_run:
         log("⚠ LIVE 模式：将会真实提交订单", tag="main")
-    asyncio.run(Bot(cfg, drill=a.drill).run())
+    try:
+        asyncio.run(Bot(cfg, drill=a.drill).run())
+    except KeyboardInterrupt:
+        log("已手动停止（Ctrl+C）", tag="main")
 
 
 if __name__ == "__main__":

@@ -37,6 +37,8 @@ class HttpMonitor:
         self.reqs: set[asyncio.Task] = set()      # 在途请求（保留引用，防止被回收）
         self.stopped = False
         self._last_err_log = 0.0
+        self.consec_net_err = 0
+        self._resetting = False
 
     # 当前每个商品的请求间隔
     def interval(self) -> float:
@@ -113,6 +115,18 @@ class HttpMonitor:
         st["codes"][code] = st["codes"].get(code, 0) + 1
         if r.get("cache"):
             st["cache"][r["cache"]] = st["cache"].get(r["cache"], 0) + 1
+        if code == 0:
+            self.consec_net_err += 1
+            if self.consec_net_err >= 3 and not self._resetting:
+                self._resetting = True
+                log(f"连续 {self.consec_net_err} 次网络错误（{r.get('error', '')[:60]}）→ 重建连接", tag="monitor")
+                try:
+                    await self.engine.reset()
+                finally:
+                    self.consec_net_err = 0
+                    self._resetting = False
+        else:
+            self.consec_net_err = 0
         if code == 200:
             st["lat"].append((recv - sent) * 1000)
             if len(st["lat"]) > 2000:
@@ -142,7 +156,8 @@ class HttpMonitor:
             p50 = statistics.median(lat) if lat else 0
             p90 = lat[int(len(lat) * 0.9) - 1] if len(lat) >= 10 else (lat[-1] if lat else 0)
             rps = (st["n"] - last_n) / (now - last_t)
-            log(f"监控心跳：{len(self.targets)} 个商品，{rps:.1f} 次/秒，延迟 p50={p50:.0f}ms p90={p90:.0f}ms，"
-                f"累计 {st['n']} 次，错误 {st['err']}，被限制 {st['limited']}，状态码 {st['codes']}"
+            log(f"监控心跳：{len(self.targets)} 个商品 {list(self.targets)}，{rps:.1f} 次/秒，延迟 p50={p50:.0f}ms p90={p90:.0f}ms，"
+                f"累计 {st['n']} 次，错误 {st['err']}，被限制 {st['limited']}，重建连接 {self.engine.resets} 次，"
+                f"状态码 {st['codes']}"
                 f"{'，CDN缓存 ' + str(st['cache']) if st['cache'] else ''}", tag="monitor")
             last_n, last_t = st["n"], now

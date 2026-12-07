@@ -88,10 +88,31 @@
 | 提交 | 页面跳转 + 等新页面加载 | 一次 POST，拿到 Location 即算完成 | 支付页加载在关键路径之后 |
 | 合计（发现 → 订单已提交） | 约 1.8~2.5s | 预计约 0.9~1.4s | 以 probe_http.py H7/H8 和 `--drill` 实测为准 |
 
+## 4.3 实测结论（2026-12-07，你的网络）→ 混合引擎
+
+| 测试 | 结果 |
+|---|---|
+| probe_ratelimit | 1→10 次/秒、每级 20s 均无 403/429；`cf-cache-status: DYNAMIC`（不走 CDN 缓存）。基线 1 次/秒 时 10 次里 5 次没响应（状态 0）→ 本机网络/节点不稳定，不是限流 |
+| probe_http H2 | 读请求（商品 JSON、店铺页、cart.json）放行；**写请求（加购 POST/PUT）和 checkout.booth.pm 全部 403 `cf-mitigated: challenge`** |
+| probe_checkout | direct_step3 465~496ms；起跳页路线 556~670ms；skip_step2 ≈1.6s；standard ≈2.0s |
+| E6 快速准备 | 确认页数据 340~881ms ∥ 令牌 235ms（但起跳页的**首个**令牌要 11s → 现在预检时就预热一次） |
+| E5 ucc 真实提交 | create 2266ms，落在 `payment.pixiv.net/paypal/advancedCheckout/v2/confirm`（pixiv 支付确认页，尚未点按钮 → 未发起 3D 验证） |
+| drill | 检测延迟 227~573ms；到就绪 2.0~2.5s，其中约 1s 浪费在 HTTP 加购 403 后才去开店铺页（已改为预开） |
+
+结论：Cloudflare 按 TLS 指纹区分浏览器与脚本，读放行、写拦截。所以：
+监控 = HTTP；加购/购物车检查 = 预开店铺标签页内 fetch（启动时空写入探测，放行才用 HTTP）；
+结算/提交 = 预开起跳页内并行「确认页数据 ∥ 令牌」后一次提交；银行卡 = 自动点 pixiv 支付确认按钮一次，3D 验证由本人在手机完成。
+
+pixiv 支付确认页（`#payment-confirm` 的 `data-props`）：按钮提交 `csrfToken, fraudnet_session_id, g-recaptcha-response`
+到 `/paypal/advancedCheckout/authorization3d?token=…`，303 到 `www.paypal.com/webapps/helios?…flow=3ds`。
+页面会加载 PayPal 反欺诈脚本（fraudnet）和 reCAPTCHA，所以只能在页面上点按钮，不能用脚本拼请求。
+
+预计（发现 → 订单已提交）：加购 ≈150~300ms → 确认页数据∥令牌 ≈350~900ms → 提交 → 跳转 commit ≈300~600ms，
+合计约 0.9~1.8s（之前 drill 到就绪 2.0~2.5s 且未提交）。以新的 `--drill` 链路表为准。
+
 ## 5. 待确认
 
 - coban 确认支付页面的完整流程（抓一份从 `coban.pixiv.net/clearance` 到支付完成的包）。
 - 开售前 `variations[].status` 的取值（用 `probe_monitor.py --watch` 在一个即将开售的商品上记录）。
 - 库存是在加入购物车时锁定，还是在 create 时锁定（影响多件商品时的策略）。
-- HTTP 引擎在你的网络上能否通过结算域名的 Cloudflare（probe_http.py H2），以及 HTTP 提交订单是否被接受（H8）。
-- 轮询频率上限（probe_ratelimit.py）。
+- 银行卡快速提交 + 自动点 pixiv 支付确认后，手机 App 是否按预期收到确认请求（probe_checkout --create --fast）。

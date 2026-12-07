@@ -195,11 +195,21 @@ class HttpEngine:
         self.store = CookieStore()
         if cookies:
             self.store.load_playwright(cookies)
-        self.client = httpx.AsyncClient(
-            http2=transport is None, follow_redirects=False, proxy=proxy, transport=transport,
-            timeout=httpx.Timeout(10.0, connect=5.0),
-            limits=httpx.Limits(max_connections=50, max_keepalive_connections=20, keepalive_expiry=300),
-            headers={"User-Agent": user_agent, "Accept-Language": accept_language})
+        self._mk = dict(http2=transport is None, follow_redirects=False, proxy=proxy, transport=transport,
+                        timeout=httpx.Timeout(10.0, connect=5.0),
+                        limits=httpx.Limits(max_connections=50, max_keepalive_connections=20, keepalive_expiry=300),
+                        headers={"User-Agent": user_agent, "Accept-Language": accept_language})
+        self.client = httpx.AsyncClient(**self._mk)
+        self.resets = 0
+
+    async def reset(self) -> None:
+        """连续网络错误时重建连接池（旧连接可能已被中间网络/节点悄悄断开，复用只会继续超时）。"""
+        old, self.client = self.client, httpx.AsyncClient(**self._mk)
+        self.resets += 1
+        try:
+            await old.aclose()
+        except Exception:
+            pass
 
     @classmethod
     async def from_browser(cls, ctx, page, proxy: str | None = None, transport=None) -> "HttpEngine":
@@ -231,9 +241,9 @@ class HttpEngine:
     async def close(self) -> None:
         await self.client.aclose()
 
-    async def request(self, method: str, url: str, *, headers: dict | None = None, **kw) -> dict:
+    async def request(self, method: str, url: str, *, headers: dict | None = None, auth: bool = True, **kw) -> dict:
         h = dict(headers or {})
-        ck = self.store.header_for(url)
+        ck = self.store.header_for(url) if auth else ""
         if ck:
             h["Cookie"] = ck
         t0 = time.perf_counter()
@@ -242,7 +252,8 @@ class HttpEngine:
         except Exception as e:
             return {"status": 0, "ms": (time.perf_counter() - t0) * 1000, "error": repr(e), "resp": None}
         ms = (time.perf_counter() - t0) * 1000
-        self.store.absorb(url, r)
+        if auth:
+            self.store.absorb(url, r)
         self.last_used[urlparse(url).hostname or ""] = time.monotonic()
         return {"status": r.status_code, "ms": ms, "resp": r, "cf": _cf(r),
                 "location": r.headers.get("location"), "http": r.http_version,
@@ -253,7 +264,9 @@ class HttpEngine:
     async def item(self, item_id: int, sub: str | None = None, timeout: float | None = None) -> dict:
         url = f"https://{sub}.booth.pm/items/{item_id}.json" if sub else f"https://booth.pm/ja/items/{item_id}.json"
         kw = {"timeout": timeout} if timeout else {}
-        r = await self.request("GET", url, headers={"Accept": "application/json", "Cache-Control": "no-cache"}, **kw)
+        # 公开接口：不带登录 Cookie（不需要，也避免和浏览器的会话互相影响）
+        r = await self.request("GET", url, headers={"Accept": "application/json", "Cache-Control": "no-cache"},
+                               auth=False, **kw)
         data = None
         if r["status"] == 200:
             try:
@@ -290,6 +303,14 @@ class HttpEngine:
         r["ok"] = r["status"] in (200, 302) and not r.get("cf") and \
             not (r.get("location") or "").startswith(("https://accounts", "https://checkout.booth.pm/customers"))
         return r
+
+    async def write_probe(self, sub: str, csrf: str) -> dict:
+        """测试 Cloudflare 是否放行 HTTP 引擎的写请求：把一个不存在的购买项数量设为 0（不改变购物车）。"""
+        origin = f"https://{sub}.booth.pm"
+        return await self.request("PUT", f"{origin}/cart.json",
+                                  headers={"Origin": origin, "Referer": f"{origin}/cart", "X-CSRF-Token": csrf,
+                                           "Accept": "application/json", "Content-Type": "application/json"},
+                                  json={"cart_item": {"variation_id": 0, "quantity": 0, "is_gift": False}})
 
     async def cart_items(self, sub: str) -> tuple[list[dict], dict]:
         r = await self.request("GET", f"https://{sub}.booth.pm/cart.json",
