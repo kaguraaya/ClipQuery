@@ -41,6 +41,7 @@ class ItemCfg:
     variation_ids: list[int] = field(default_factory=list)  # 空 = 任意可购买规格
     label: str = ""
     shop: str = ""        # 可选：店铺子域名。商品还没公开（404）时，用它预先打开店铺页、建好连接
+    shipping: int | None = None   # 可选：运费（円）。skip_step3 用来算订单金额；不填就用以前学到的
 
 
 @dataclass
@@ -76,6 +77,13 @@ class Config:
     http_proxy: str = "auto"       # HTTP 引擎的代理：auto = 跟随系统代理（和 Chrome 一样）；none = 直连；或 http://host:port
     serverchan_sendkey: str = ""   # Server酱（³ 或 Turbo）的 SendKey，留空 = 不用
     notify_events: list = field(default_factory=lambda: ["all"])   # 哪些事件推送到手机（见 config.example.yaml）
+    cart_via: str = "browser"      # 加购走哪里：browser（默认，实测 HTTP 加购总被 Cloudflare 拦截）/ auto（先探测）
+    skip_step3: bool = False       # 不取确认页，直接用缓存的订单字段 + 已知金额提交（先用 probe_checkout --e7 验证）
+    pay_prewarm: bool = True       # 银行卡：预先建立到 pixiv 支付页 / PayPal / reCAPTCHA 的连接、缓存脚本
+    rolling_token: bool = True     # 开售窗口内每 60 秒预先生成一个 reCAPTCHA 令牌（2 分钟有效），提交时直接用
+    # 对照测试用（bench）：恢复旧行为
+    legacy_dom_wait: bool = False      # 提交后总是等页面 DOMContentLoaded 再继续
+    legacy_cookie_sync: bool = False   # 浏览器每加购一件都把 Cookie 同步回 HTTP 引擎
 
 
 def _dt(v: Any) -> datetime | None:
@@ -122,6 +130,8 @@ def load_config(path: str | os.PathLike) -> Config:
             for x in items:
                 if x.id == int(it["id"]):
                     x.shop = str(it.get("shop", "") or "").strip()
+                    if it.get("shipping") is not None:
+                        x.shipping = int(it["shipping"])
     w = raw.get("window", {}) or {}
     poll = raw.get("polling", {}) or {}
     co = raw.get("checkout", {}) or {}
@@ -154,6 +164,10 @@ def load_config(path: str | os.PathLike) -> Config:
         http_proxy=str(raw.get("http_proxy", "auto") or "auto").strip(),
         serverchan_sendkey=str(nt.get("serverchan_sendkey", "") or "").strip(),
         notify_events=[str(x) for x in (nt.get("events") or ["all"])],
+        cart_via=str(co.get("cart_via", raw.get("cart_via", "browser")) or "browser").lower(),
+        skip_step3=bool(co.get("skip_step3", False)),
+        pay_prewarm=bool(co.get("pay_prewarm", True)),
+        rolling_token=bool(co.get("rolling_token", True)),
         discord_webhook=nt.get("discord_webhook", "") or "",
         telegram_bot_token=nt.get("telegram_bot_token", "") or "",
         telegram_chat_id=str(nt.get("telegram_chat_id", "") or ""),
@@ -244,7 +258,7 @@ def resolve_proxy(cfg: Config | None) -> str | None:
     return v
 
 
-def beep() -> None:
+def _beep_blocking() -> None:
     try:
         if os.name == "nt":
             import winsound
@@ -254,6 +268,12 @@ def beep() -> None:
             print("\a", end="", flush=True)
     except Exception:
         pass
+
+
+def beep() -> None:
+    """提示音在后台线程播放：winsound.Beep 是同步的，三声约 0.75 秒，放在事件循环里会让所有店铺的处理一起停住。"""
+    import threading
+    threading.Thread(target=_beep_blocking, daemon=True).start()
 
 
 # --------------------------------------------------------------------------- browser

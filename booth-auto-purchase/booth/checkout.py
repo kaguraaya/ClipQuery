@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 from urllib.parse import urlparse
 
-from .common import Config, is_cf_challenge_html, log, snapshot
+from .common import LOG_DIR, Config, is_cf_challenge_html, log, snapshot
 
 CHECKOUT = "https://checkout.booth.pm"
 # 「起跳页」：任意一个 checkout.booth.pm 域名下的轻量页面。从这里提交表单，请求来源与正常结算一致。
@@ -45,6 +45,16 @@ class CheckoutResult:
     amount: int | None = None
     retryable: bool = False   # 可以安全重试（确定没有锁单）：例如网络错误、错误页、提交被拒绝
     page: object = field(default=None, repr=False)   # 结果所在的浏览器标签页（锁单后用来观察支付是否完成）
+    t0: float = 0.0           # 本次结算开始的 perf_counter（timings 都是相对它的毫秒数）
+
+
+def make_marker(T: dict, t0: float):
+    """打点：T[名字] = 相对 t0 的毫秒数；同名重复打点时名字后面加 '。at 可以传入事件发生时的 perf_counter。"""
+    def mark(k: str, at: float | None = None) -> None:
+        while k in T:
+            k += "'"
+        T[k] = round(((at if at is not None else time.perf_counter()) - t0) * 1000)
+    return mark
 
 
 JS_SUBMIT_FORM = """
@@ -208,21 +218,44 @@ async def _nav(page, coro_fn, timeout: float = 20000, wait_until: str = "domcont
         await coro_fn()
 
 
-async def _nav_create(page, coro_fn, timeout: float = 30000) -> int | None:
-    """提交订单后的跳转：只等到新页面的响应头到达（URL 已确定 = 服务器已经处理完 create），
-    不等页面脚本加载，这样结果判断和后续动作更早开始。返回新页面的 HTTP 状态码。"""
-    async with page.expect_navigation(wait_until="commit", timeout=timeout) as nav:
-        await coro_fn()
+async def _nav_create(page, coro_fn, mark=None, timeout: float = 30000, legacy_dom_wait: bool = False) -> int | None:
+    """提交订单：只等到新页面的响应头到达（commit：URL 和状态码已确定 = 服务器已经处理完 create）就返回，
+    不等页面加载。后面要操作哪个页面，就各自等哪个控件（支付页等按钮，错误页才等正文）。
+    打点：create_call（调用提交）→ create_sent（浏览器实际发出 create 请求）→ create_commit（收到跳转响应）。
+    返回新页面的 HTTP 状态码。注意：commit 只说明收到了响应，不代表付款成功。"""
+    sent: dict = {}
+
+    def on_req(req) -> None:
+        if "t" not in sent and req.method == "POST" and "/checkout/create" in req.url:
+            sent["t"] = time.perf_counter()
+    page.on("request", on_req)
+    try:
+        if mark:
+            mark("create_call")
+        async with page.expect_navigation(wait_until="commit", timeout=timeout) as nav:
+            await coro_fn()
+    finally:
+        try:
+            page.remove_listener("request", on_req)
+        except Exception:
+            pass
+    if mark:
+        if "t" in sent:
+            mark("create_sent", sent["t"])
+        mark("create_commit")
     status = None
     try:
         resp = await nav.value
         status = resp.status if resp else None
     except Exception:
         pass
-    try:   # 支付页需要它自己的脚本，给它一点时间（不影响结果判断）
-        await page.wait_for_load_state("domcontentloaded", timeout=15000)
-    except Exception:
-        pass
+    if legacy_dom_wait:      # 旧行为（对照测试用）：无条件等页面加载
+        try:
+            await page.wait_for_load_state("domcontentloaded", timeout=15000)
+        except Exception:
+            pass
+        if mark:
+            mark("create_dom")
     return status
 
 
@@ -611,7 +644,7 @@ def is_locked_url(url: str) -> bool:
 
 
 async def confirm_pixiv_payment(page, timeout: float = 20.0, max_clicks: int = 2,
-                                max_reloads: int = 3) -> tuple[str, str]:
+                                max_reloads: int = 3, mark=None) -> tuple[str, str]:
     """银行卡（ucc）：BOOTH 提交订单后会跳到 pixiv 自己的支付确认页（payment.pixiv.net），
     点了这里的确认按钮才会进入 PayPal 3D 验证（= 锁单，发卡行 App 收到确认请求，约 5 分钟时限）。
     返回 (状态, 说明)：状态 = locked（已锁单）/ unknown（点了但没确认到跳转）/ failed（没能点）。
@@ -646,6 +679,8 @@ async def confirm_pixiv_payment(page, timeout: float = 20.0, max_clicks: int = 2
             continue
         if clicks >= max_clicks:
             return "unknown", f"已点击 {clicks} 次 pixiv 支付确认，仍没有进入 3D 验证页，请查看浏览器"
+        if mark and not clicks:
+            mark("pay_ready")            # 支付页按钮可以点了
         clicks += 1
         t0 = time.perf_counter()
         try:
@@ -662,6 +697,8 @@ async def confirm_pixiv_payment(page, timeout: float = 20.0, max_clicks: int = 2
                 pass
         ms = (time.perf_counter() - t0) * 1000
         if is_locked_url(page.url):
+            if mark:
+                mark("pay_locked")
             return "locked", f"已点击 pixiv 支付确认，{ms:.0f}ms 后进入 3D 验证页（{urlparse(page.url).netloc}）"
         try:
             await page.wait_for_load_state("domcontentloaded", timeout=10000)
@@ -675,11 +712,12 @@ async def confirm_pixiv_payment(page, timeout: float = 20.0, max_clicks: int = 2
 
 
 async def _after_create(page, T: dict, amount: int | None, cfg: Config | None = None,
-                        status: int | None = None) -> CheckoutResult:
+                        status: int | None = None, mark=None) -> CheckoutResult:
+    """根据 commit 时已经确定的 URL 分类；只有需要读正文才能判断的页面才等 DOM。"""
     c = classify(page.url)
     if c == NEED_3DS and PIXIV_CARD_CONFIRM in page.url and (cfg is None or cfg.auto_confirm_payment):
         t0 = time.perf_counter()
-        state, msg = await confirm_pixiv_payment(page)
+        state, msg = await confirm_pixiv_payment(page, mark=mark)
         T["pay_confirm_ms"] = round((time.perf_counter() - t0) * 1000)
         log(msg, tag="pay")
         if state == "locked":
@@ -690,15 +728,23 @@ async def _after_create(page, T: dict, amount: int | None, cfg: Config | None = 
     host, path = _path(page.url)
     if host == "checkout.booth.pm" and path.startswith("/checkout/step"):
         p = await snapshot(page, "create-back")
-        return CheckoutResult(FAILED, page.url, f"确认后回到结算步骤（库存不足或校验失败），快照 {p.name}", T, amount,
-                              retryable=True)
+        return CheckoutResult(FAILED, page.url, f"确认后回到结算步骤（库存不足或校验失败，未成交），快照 {p.name}", T,
+                              amount, retryable=True)
+    if c == CART_EMPTY:
+        return CheckoutResult(FAILED, page.url, "确认后回到购物车（可能已售罄或支付失败）", T, amount)
+    try:      # 不是已知的支付页：要读正文才能判断（错误页 / 仍是确认页 / 完成页）
+        await page.wait_for_load_state("domcontentloaded", timeout=10000)
+    except Exception:
+        pass
     st = await page_state(page)
+    if st.get("confirm_form") and not st.get("error"):
+        p = await snapshot(page, "create-rejected")
+        return CheckoutResult(FAILED, page.url, f"提交后仍是确认页（金额/字段校验未通过，未成交），快照 {p.name}", T,
+                              amount, retryable=True)
     if st.get("error") or st.get("blank") or (status or 0) >= 500:
         p = await snapshot(page, "create-error-page")
         return CheckoutResult(NEED_HUMAN, page.url, f"提交后到了{describe_state(st)}（HTTP {status}），结果不明确；"
                                                     f"快照 {p.name}", T, amount, retryable=_pre_lock(cfg))
-    if c == CART_EMPTY:
-        return CheckoutResult(FAILED, page.url, "确认后回到购物车（可能已售罄或支付失败）", T, amount)
     p = await snapshot(page, "create-result")
     ok = bool(re.search(r"complete|thank|orders", path))
     return CheckoutResult(SUCCESS if ok else NEED_HUMAN, page.url, f"确认后的页面已保存为 {p.name}", T, amount)
@@ -717,18 +763,27 @@ def _amount_bad(amount, expected_total, cfg) -> str | None:
     return None
 
 
-async def _fast_path(page, shop_uuid, cfg, *, tag, T, t0, token, expected_total, pre_create, stop):
+async def _fast_path(page, shop_uuid, cfg, *, tag, T, t0, token, expected_total, pre_create, stop,
+                     skip: dict | None = None):
     """返回 CheckoutResult；返回 None 表示快速路线走不通，需要退回普通路线（此时尚未下单）。"""
-    def mark(k):
-        while k in T:
-            k += "'"
-        T[k] = round((time.perf_counter() - t0) * 1000)
+    mark = make_marker(T, t0)
+    if skip:
+        res = await _skip_step3(page, shop_uuid, cfg, tag=tag, T=T, mark=mark, token=token,
+                                expected_total=expected_total, pre_create=pre_create, stop=stop, skip=skip)
+        if res is not None and not (res.status == FAILED and "未成交" in res.detail):
+            return res
+        if res is not None:
+            log(f"跳过 step3 的提交被拒绝（{res.detail[:60]}），改为先取确认页再提交", tag=tag)
+            await _back_to_launchpad(page)
+            await preload_recaptcha(page)
+        pre_create = None if "cart_check_wait" in T else pre_create
 
     prep = await fast_prepare(page, shop_uuid, cfg.payment_type, token)
     mark("fast_prepare")
     if not prep.get("ok"):
         log(f"快速路线准备失败：{prep.get('err')}，退回普通路线", tag=tag)
         return None
+    save_form_cache(prep, shop_uuid, expected_total)
     T["fast_step3_ms"], T["fast_token_ms"] = prep.get("step3Ms"), prep.get("tokenMs")
     T["fast_tries"] = f"{prep.get('stTries', 1)}/{prep.get('tokTries', 1)}"
     if pre_create:
@@ -751,18 +806,109 @@ async def _fast_path(page, shop_uuid, cfg, *, tag, T, t0, token, expected_total,
     if not cfg.auto_click_create:
         return None   # 需要人工点击：退回普通路线显示确认页
     log(f"快速提交订单（金额 {amount} 円；只提交一次）", tag=tag)
+    res = await _submit_create(page, cfg, T, mark, prep["action"], prep["pairs"], amount, "fast-create-timeout")
+    res.detail = "[快速路线] " + res.detail
+    return res
+
+
+async def _submit_create(page, cfg, T, mark, action, pairs, amount, snap_name) -> CheckoutResult:
     try:
-        status = await _nav_create(page, lambda: page.evaluate(JS_POST_PAIRS_NAV,
-                                                               {"action": prep["action"], "pairs": prep["pairs"]}))
+        status = await _nav_create(page, lambda: page.evaluate(JS_POST_PAIRS_NAV, {"action": action, "pairs": pairs}),
+                                   mark=mark, legacy_dom_wait=cfg.legacy_dom_wait)
     except Exception as e:
         mark("create")
-        p = await snapshot(page, "fast-create-timeout")
+        p = await snapshot(page, snap_name)
         return CheckoutResult(NEED_HUMAN, page.url,
-                              f"快速提交后未检测到跳转（{type(e).__name__}），快照 {p.name}", T, amount,
+                              f"提交后未检测到跳转（{type(e).__name__}），快照 {p.name}", T, amount,
                               retryable=_pre_lock(cfg))
     mark("create")
-    res = await _after_create(page, T, amount, cfg, status)
-    res.detail = "[快速路线] " + res.detail
+    return await _after_create(page, T, amount, cfg, status, mark=mark)
+
+
+# ---- 跳过 step3（可选，默认关闭；先用 probe_checkout.py E7 验证）----
+# 订单字段除了金额、令牌、商店 uuid 以外，每次都一样（收货地址、支付方式、配送方式……）。
+# 上一次成功取到的确认页表单保存在 logs/checkout_form.json；开售时用它 + 已知运费算出的金额 + 新令牌直接提交，
+# 省掉一次 step3 往返（实测 0.5~1.1 秒）。服务器会校验金额：不对就回到结算步骤（银行卡在点 pixiv 确认前不锁单，
+# 没有成交），这时自动退回「先取确认页再提交」。只对银行卡（ucc）启用。
+FORM_CACHE = LOG_DIR / "checkout_form.json"
+SHIPPING_CACHE = LOG_DIR / "shipping_cache.json"
+_VOLATILE = {"amount_of_customer_payment", "g-recaptcha-response", "uuid", "authenticity_token"}
+
+
+def _read_json(p) -> dict:
+    import json
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _write_json(p, d: dict) -> None:
+    import json
+    try:
+        p.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def save_form_cache(prep: dict, shop_uuid: str, expected_total: int | None) -> None:
+    """快速路线取到确认页后：保存订单表单（不含令牌）和这家店的运费（确认页金额 - 商品合计）。"""
+    pairs = [p for p in prep.get("pairs") or [] if p[0] not in _VOLATILE]
+    if pairs:
+        _write_json(FORM_CACHE, {"action": prep.get("action"), "pairs": pairs, "saved": time.time()})
+    amt = prep.get("amount")
+    if amt is not None and expected_total is not None and amt >= expected_total:
+        d = _read_json(SHIPPING_CACHE)
+        d[shop_uuid] = amt - expected_total
+        _write_json(SHIPPING_CACHE, d)
+
+
+def skip_plan(cfg: Config, shop_uuid: str, shipping: int | None) -> dict | None:
+    """能否跳过 step3：需要缓存的表单 + 已知运费（配置里的 shipping 优先，其次是上次实测的缓存）。"""
+    if not cfg.skip_step3 or cfg.payment_type != "ucc":
+        return None
+    form = _read_json(FORM_CACHE)
+    if not form.get("pairs") or not form.get("action"):
+        return None
+    if shipping is None:
+        shipping = _read_json(SHIPPING_CACHE).get(shop_uuid)
+    if shipping is None:
+        return None
+    pt = dict(form["pairs"]).get("order[payment_type]")
+    if pt and pt != cfg.payment_type:
+        return None
+    return {"form": form, "shipping": int(shipping)}
+
+
+async def _skip_step3(page, shop_uuid, cfg, *, tag, T, mark, token, expected_total, pre_create, stop, skip):
+    """返回 None = 条件不满足（尚未提交）；FAILED+未成交 = 服务器拒绝，调用方退回取确认页。"""
+    if expected_total is None:
+        return None
+    meta_csrf = await page.evaluate("() => (document.querySelector('meta[name=csrf-token]') || {}).content || ''")
+    csrf = token or meta_csrf
+    tok_t = asyncio.ensure_future(recaptcha_token(page))   # 令牌与购物车核对并行
+    verdict = "ok"
+    if pre_create:
+        verdict = await pre_create()
+        mark("cart_check_wait")
+    tok = await tok_t
+    mark("token")
+    if verdict.startswith("abort"):
+        return CheckoutResult(ABORTED, page.url, verdict, T)
+    if verdict == "refresh" or not tok.get("ok") or not csrf:
+        return None
+    amount = expected_total + skip["shipping"]
+    T["skip_step3"] = 1
+    if stop:
+        return CheckoutResult(READY, page.url, f"dry-run（跳过 step3）：金额 {amount} 円、令牌已就绪，未提交", T, amount)
+    if not cfg.auto_click_create:
+        return None
+    pairs = [["authenticity_token", csrf], ["uuid", shop_uuid]] + [list(p) for p in skip["form"]["pairs"]]
+    pairs += [["amount_of_customer_payment", str(amount)], ["g-recaptcha-response", tok["token"]]]
+    log(f"跳过 step3 直接提交订单（金额 {amount} 円 = 商品 {expected_total} + 运费 {skip['shipping']}；只提交一次）",
+        tag=tag)
+    res = await _submit_create(page, cfg, T, mark, skip["form"]["action"], pairs, amount, "skip-create-timeout")
+    res.detail = "[跳过step3] " + res.detail
     return res
 
 
@@ -770,50 +916,58 @@ async def run_checkout(page, shop_uuid: str, cfg: Config, *, tag: str = "checkou
                        route: str | None = None, profile: dict | None = None,
                        expected_total: int | None = None, pre_create: PreCreateHook | None = None,
                        stop_before_create: bool | None = None, token: str | None = None,
-                       fast: bool | None = None) -> CheckoutResult:
+                       fast: bool | None = None, skip: dict | None = None) -> CheckoutResult:
+    """skip：skip_plan() 的结果，非 None 时先尝试跳过 step3 直接提交。"""
     stop = cfg.dry_run if stop_before_create is None else stop_before_create
     route = route or cfg.route
     fast = cfg.fast_create if fast is None else fast
     T: dict[str, float] = {}
     t0 = time.perf_counter()
+    mark = make_marker(T, t0)
+
+    def done(r: CheckoutResult) -> CheckoutResult:
+        r.t0 = t0
+        if r.timings is None:
+            r.timings = T
+        return r
 
     if fast and route == "direct_step3" and urlparse(page.url).netloc == "checkout.booth.pm":
         res = await _fast_path(page, shop_uuid, cfg, tag=tag, T=T, t0=t0, token=token,
-                               expected_total=expected_total, pre_create=pre_create, stop=stop)
+                               expected_total=expected_total, pre_create=pre_create, stop=stop, skip=skip)
         if res is not None:
-            # 服务器明确拒绝（回到结算步骤）时没有成交，可以安全地用普通路线再试一次
-            if res.status == FAILED and "回到结算步骤" in res.detail:
+            # 服务器明确拒绝（回到结算步骤 / 仍是确认页）时没有成交，可以安全地用普通路线再试一次
+            if res.status == FAILED and "未成交" in res.detail:
                 log("快速提交被服务器拒绝（未成交），改用普通路线再试一次", tag=tag)
                 pre_create = None
             else:
-                return res
+                return done(res)
         else:
             pre_create = None if "cart_check_wait" in T else pre_create
 
     r = await goto_step3(page, shop_uuid, cfg, route, profile, T, t0, token)
     if r:
-        return r
+        return done(r)
 
     # 与加入购物车后的购物车检查并行：这里等它的结论
     if pre_create:
         verdict = await pre_create()
         T["cart_check_wait"] = round((time.perf_counter() - t0) * 1000)
         if verdict.startswith("abort"):
-            return CheckoutResult(ABORTED, page.url, verdict, T)
+            return done(CheckoutResult(ABORTED, page.url, verdict, T))
         if verdict == "refresh":  # 购物车被修正过，重新进入 step3 以刷新金额
             r = await goto_step3(page, shop_uuid, cfg, route, profile, T, t0, token)
             if r:
-                return r
+                return done(r)
 
     amount = await read_amount(page)
     bad = _amount_bad(amount, expected_total, cfg)
     if bad:
-        return CheckoutResult(ABORTED, page.url, bad, T, amount)
+        return done(CheckoutResult(ABORTED, page.url, bad, T, amount))
 
     if stop:
-        return CheckoutResult(READY, page.url, "dry-run：已停在最终确认页，未点击确认订单", T, amount)
+        return done(CheckoutResult(READY, page.url, "dry-run：已停在最终确认页，未点击确认订单", T, amount))
     if not cfg.auto_click_create:
-        return CheckoutResult(NEED_HUMAN, page.url, "已到最终确认页，等待人工点击「确认订单」", T, amount)
+        return done(CheckoutResult(NEED_HUMAN, page.url, "已到最终确认页，等待人工点击「确认订单」", T, amount))
 
     st = await page_state(page)
     if st.get("submit_visible"):
@@ -828,18 +982,18 @@ async def run_checkout(page, shop_uuid: str, cfg: Config, *, tag: str = "checkou
             tok = await recaptcha_token(page)
         if not form or not tok.get("ok"):
             p = await snapshot(page, "confirm-no-button")
-            return CheckoutResult(FAILED, page.url, f"确认页按钮没加载出来，令牌也生成失败（{tok.get('err')}），"
-                                                    f"快照 {p.name}", T, amount, retryable=True)
+            return done(CheckoutResult(FAILED, page.url, f"确认页按钮没加载出来，令牌也生成失败（{tok.get('err')}），"
+                                                         f"快照 {p.name}", T, amount, retryable=True))
         log(f"确认页按钮没加载出来 → 用页面表单 + 令牌提交（金额 {amount} 円；只提交一次）", tag=tag)
         pairs = form["pairs"] + [["g-recaptcha-response", tok["token"]]]
         go = lambda: page.evaluate(JS_POST_PAIRS_NAV, {"action": form["action"], "pairs": pairs})   # noqa: E731
     try:
-        status = await _nav_create(page, go)
+        status = await _nav_create(page, go, mark=mark, legacy_dom_wait=cfg.legacy_dom_wait)
     except Exception as e:
-        T["create"] = round((time.perf_counter() - t0) * 1000)
+        mark("create")
         p = await snapshot(page, "create-timeout")
-        return CheckoutResult(NEED_HUMAN, page.url,
-                              f"提交后未检测到跳转（{type(e).__name__}），快照 {p.name}", T, amount,
-                              retryable=_pre_lock(cfg))
-    T["create"] = round((time.perf_counter() - t0) * 1000)
-    return await _after_create(page, T, amount, cfg, status)
+        return done(CheckoutResult(NEED_HUMAN, page.url,
+                                   f"提交后未检测到跳转（{type(e).__name__}），快照 {p.name}", T, amount,
+                                   retryable=_pre_lock(cfg)))
+    mark("create")
+    return done(await _after_create(page, T, amount, cfg, status, mark=mark))
