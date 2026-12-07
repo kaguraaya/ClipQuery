@@ -31,7 +31,7 @@ from booth.checkout import (ABORTED, CART_EMPTY, CHECKOUT, FAILED, LAUNCHPAD, LO
                             NEED_LOGIN, PIXIV_CARD_CONFIRM, READY, RECAPTCHA_ACTION, RECAPTCHA_SITE_KEY,
                             RECAPTCHA_SRC, SUCCESS, CheckoutResult, _amount_bad, _pre_lock, capture_profile, classify,
                             confirm_pixiv_payment, open_launchpad_page, post_nav, recaptcha_token, run_checkout,
-                            step3_fields, warm_recaptcha)
+                            skip_plan, step3_fields, verdict_stop, warm_recaptcha)
 from booth.common import (JS_CART_ADD, JS_CART_ADD_FORM, JS_CART_ENSURE, JS_CART_REMOVE, LOG_DIR,
                           Config, ItemCfg, beep, connect, dump, fetch_json, fmt_ms,
                           flush_notify, is_cf_challenge_html, load_config, log, notify, pick_variations,
@@ -42,6 +42,27 @@ from booth.timeline import Timeline, wall
 from booth.timesync import Clock, date_offset, describe, ntp_offset
 
 MAX_ATTEMPTS_PER_ITEM = 3
+
+# pixiv 支付确认页会加载的第三方资源（来自实测 HAR）。在 pixiv.net 顶级页面里用 no-cors GET 请求一次：
+# 建好 TCP/TLS 连接，可缓存的脚本进入缓存，点「确认」前的页面加载更快。
+PAY_PREWARM_URLS = [
+    "https://payment.pixiv.net/robots.txt",
+    "https://www.recaptcha.net/recaptcha/enterprise.js",
+    "https://c.paypal.com/da/r/fb.js",
+    "https://c6.paypal.com/robots.txt",
+    "https://www.paypal.com/robots.txt",
+]
+JS_PAY_PREWARM = """
+async (urls) => {
+  const t0 = performance.now();
+  const rs = await Promise.all(urls.map(u => {
+    const ac = new AbortController(); const tm = setTimeout(() => ac.abort(), 8000);
+    return fetch(u, {mode: 'no-cors', credentials: 'include', signal: ac.signal})
+      .then(() => 1, () => 0).finally(() => clearTimeout(tm));
+  }));
+  return {ok: rs.reduce((a, b) => a + b, 0), n: urls.length, ms: Math.round(performance.now() - t0)};
+}
+"""
 PROFILE_FILE = LOG_DIR / "checkout_profile.json"   # 本地保存的地址字段（logs/ 不会被提交）
 HTTP_TRANSPORT = None                              # 测试时替换为模拟的 httpx transport
 
@@ -101,6 +122,7 @@ class Shop:
     launch_bad: bool = False         # 起跳页不可用（如被 Cloudflare 拦截）→ 该店铺直接走 skip_step2
     csrf: str | None = None          # HTTP 引擎：店铺页上的 CSRF 令牌（结算域名同样接受）
     busy: bool = False
+    shipping: int | None = None      # 本次购买的运费（配置里写了才有；跳过 step3 用）
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -128,6 +150,11 @@ class Bot:
         self.http_wrote = False          # HTTP 引擎做过写操作（之后要把 Cookie 写回浏览器）
         self.egress_same: bool | None = None
         self.watch_seconds = 330.0        # 锁单后观察支付页的时长（5 分钟时限 + 余量）
+        self.cookies_stale = False        # 浏览器做过写操作（加购/结算），HTTP 引擎的 Cookie 可能旧了
+        self.cookie_syncs: list[float] = []   # 每次「浏览器 → HTTP」Cookie 同步的耗时（ms）
+        self.rolling: tuple[str, float] | None = None   # 开售窗口里滚动生成的 reCAPTCHA 令牌（令牌, 生成时刻）
+        self.pay_page = None              # 预热 pixiv 支付页资源用的标签页
+        self.moments: list[dict] = []     # 每次下单的 5 个关键时间点
 
     def spawn(self, coro) -> asyncio.Task:
         t = asyncio.create_task(coro)
@@ -259,7 +286,9 @@ class Bot:
                 log(f"店铺 {shop.sub}：HTTP 请求显示未登录（Cookie 没有生效？）→ 加入购物车改用浏览器", tag="preflight")
                 self.caps["cart"] = False
                 return False
-            if self.caps["cart"]:
+            if self.cfg.cart_via == "browser":
+                self.caps["cart"] = False      # 默认：实测 HTTP 加购（POST /cart）总被 Cloudflare 要求验证
+            if self.caps["cart"] and self.cfg.cart_via == "auto":
                 w = await self.engine.write_probe(shop.sub, shop.csrf or "")
                 tl.mark(f"店铺 {shop.sub}：HTTP 写请求测试", f"{w['status']} cf={w.get('cf')}", quiet=True)
                 if w.get("cf") or w["status"] in (0, 403):
@@ -286,11 +315,13 @@ class Bot:
             await self.time_sync_http()
         if cfg.warmup_item:
             await self.warmup_http()
-        if not self.caps["cart"]:
-            for shop in self.shops.values():
-                t = time.perf_counter()
-                await self.ensure_shop_page(shop)
-                tl.mark(f"浏览器：预先打开店铺页 {shop.sub}", start=t)
+        # 店铺页总是预先打开：浏览器加购用它；HTTP 加购被拦截时退回浏览器也不用现开（实测现开要 1 秒以上）
+        for shop in self.shops.values():
+            t = time.perf_counter()
+            await self.ensure_shop_page(shop)
+            tl.mark(f"浏览器：预先打开店铺页 {shop.sub}", start=t)
+        if cfg.pay_prewarm and cfg.payment_type == "ucc" and cfg.auto_confirm_payment:
+            await self.open_pay_prewarm(tl)
         if not self.caps["token"]:
             for shop in self.shops.values():
                 shop.launch_bad = True    # 起跳页本身打不开（如验证页），不再为每个店铺等一遍
@@ -396,6 +427,62 @@ class Bot:
         if self.http_wrote and self.engine:
             await self.engine.push_cookies(self.ctx)
 
+    async def http_cookies_fresh(self, tl: Timeline | None = None) -> None:
+        """浏览器加购/结算后，HTTP 引擎要做需要登录状态的操作前，才把浏览器 Cookie 同步过来一次
+        （ctx.cookies() 实测要几百毫秒到 2 秒，不放在每次加购之后的关键路径上）。"""
+        if not (self.cookies_stale and self.engine and self.ctx):
+            return
+        t = time.perf_counter()
+        try:
+            await self.engine.refresh_cookies(self.ctx)
+        except Exception as e:
+            log(f"同步浏览器 Cookie 失败: {e!r}", tag="cookie")
+        self.cookies_stale = False
+        self.cookie_syncs.append(round((time.perf_counter() - t) * 1000))
+        if tl:
+            tl.mark("同步浏览器 Cookie → HTTP 引擎", f"第 {len(self.cookie_syncs)} 次", start=t, quiet=True)
+
+    def take_rolling_token(self) -> str | None:
+        """取一个 90 秒内生成的新鲜令牌（只用一次）。"""
+        r, self.rolling = self.rolling, None
+        if r and time.perf_counter() - r[1] < 90:
+            return r[0]
+        return None
+
+    async def rolling_token_loop(self) -> None:
+        """开售窗口内每 60 秒在起跳页用官方脚本生成一个令牌备用（令牌约 2 分钟有效）。
+        只有「跳过 step3」需要它：普通快速路线里令牌和确认页数据本来就是并行生成的，不在关键路径上。"""
+        while not self.all_done():
+            try:
+                if (self.hmon and self.hmon.fast and self.token_page and not self.token_page.is_closed()
+                        and self.caps["token"]):
+                    t = await recaptcha_token(self.token_page)
+                    if t.get("ok"):
+                        self.rolling = (t["token"], time.perf_counter())
+            except Exception:
+                pass
+            await asyncio.sleep(60)
+
+    async def open_pay_prewarm(self, tl: Timeline | None = None) -> None:
+        """预热 pixiv 支付确认页要用的资源和连接：在一个 pixiv.net 的标签页里（浏览器按顶级站点分区缓存和连接池，
+        必须是 pixiv.net 顶级页面才能被支付页复用）请求支付页会加载的脚本。只是普通的 GET，不涉及任何验证。"""
+        t = time.perf_counter()
+        try:
+            p = self.pay_page if self.pay_page and not self.pay_page.is_closed() else await self.ctx.new_page()
+            self.pay_page = p
+            for u in ("https://payment.pixiv.net/robots.txt", "https://www.pixiv.net/robots.txt"):
+                try:
+                    await p.goto(u, wait_until="domcontentloaded", timeout=15000)
+                    if urlparse(p.url).netloc.endswith("pixiv.net"):
+                        break
+                except Exception:
+                    continue
+            r = await p.evaluate(JS_PAY_PREWARM, PAY_PREWARM_URLS)
+            if tl:
+                tl.mark("浏览器：预热 pixiv 支付页资源", str(r)[:80], start=t)
+        except Exception as e:
+            log(f"预热支付页资源失败（不影响下单）: {e!r}", tag="preflight")
+
     async def check_egress(self, tl: Timeline) -> None:
         """对比浏览器和 HTTP 引擎的出口 IP（Cloudflare /cdn-cgi/trace）。
         不一致 = 两边走的网络不同（比如 Chrome 走系统代理、Python 直连）：Cloudflare 的放行凭证和 IP 绑定，
@@ -489,6 +576,8 @@ class Bot:
         if not dets:
             return
         shop.busy = True
+        if self.hmon:     # 正在购买的商品暂停轮询，把请求额度让给其它商品
+            self.hmon.pause({st.cfg.id for st, _ in picks})
         det = min(dets, key=lambda d: d.recv)
         log(f"🚀 发现可购买: {[(s.cfg.id, v['id']) for s, v in picks]}", tag="poll")
         if not self.drill:
@@ -505,6 +594,8 @@ class Bot:
         finally:
             for st, _ in picks:
                 st.pos, st.latest_pick = None, None   # 失败重试要等新的「有货」响应
+            if self.hmon:
+                self.hmon.resume({st.cfg.id for st, _ in picks})
             shop.busy = False
             if not self.all_done():
                 self.kick(shop)   # 同店铺在这期间又有别的商品上架
@@ -526,6 +617,11 @@ class Bot:
             if self.token_page and not self.token_page.is_closed():
                 try:
                     await self.token_page.evaluate(JS_KEEPALIVE_PAGE, RECAPTCHA_SRC)
+                except Exception:
+                    pass
+            if self.pay_page and not self.pay_page.is_closed():
+                try:
+                    await self.pay_page.evaluate(JS_PAY_PREWARM, PAY_PREWARM_URLS)
                 except Exception:
                     pass
 
@@ -560,9 +656,12 @@ class Bot:
             if not added:
                 tl.print_table()
                 return
+            t_cart = time.perf_counter()
             expected = {str(v["id"]): 1 for _, v in added}
             expected_total = sum(int(v.get("price") or 0) for _, v in added) or None
             names = ", ".join(str(s.cfg.id) for s, _ in added)
+            ships = {s.cfg.shipping for s, _ in added if s.cfg.shipping is not None}
+            shop.shipping = ships.pop() if len(ships) == 1 else None
             ensure_task = self.spawn(self.cart_ensure(shop, expected, tl))
             res = await self.checkout_once(shop, http_checkout, ensure_task, tok_task, expected, expected_total, tl)
             # 银行卡在锁单（点 pixiv 支付确认）之前商品一直在购物车里：网络错误 / 错误页 / 提交被拒绝 / 结果不明确
@@ -581,6 +680,7 @@ class Bot:
 
         log(f"结算结果 {res.status} 金额={res.amount} {res.detail}", tag=tag)
         self.results.append(res)
+        self.record_moments(tag, det.recv, t_cart, res)
         if self.drill and res.status == READY and not self.caps["cart"]:
             for _, v in added:   # 演练：浏览器加购的，用浏览器移出
                 try:
@@ -607,6 +707,22 @@ class Bot:
         await notify(cfg, f"{STATUS_MSG.get(res.status, res.status)} [{shop.sub}] 商品 {names} 金额 {res.amount}{extra}\n"
                           f"{res.detail}\n{res.url}", event=self.event_of(res.status),
                      title=f"{STATUS_MSG.get(res.status, res.status)[:20]} {names}")
+
+    def record_moments(self, tag: str, t_det: float, t_cart: float, res: CheckoutResult) -> None:
+        """5 个关键时间点（相对「收到有货响应」，单调时钟，毫秒）：
+        ① 有货响应 ② 加购完成 ③ 提交请求实际发出 ④ 提交的响应到达（commit / HTTP 响应） ⑤ 支付按钮可点 / 锁单。"""
+        T = res.timings or {}
+
+        def rel(k):
+            v = T.get(k)
+            return round((res.t0 + v / 1000 - t_det) * 1000) if (res.t0 and isinstance(v, (int, float))) else None
+        m = {"tag": tag, "status": res.status, "cart_done": round((t_cart - t_det) * 1000),
+             "create_call": rel("create_call"), "create_sent": rel("create_sent"),
+             "create_commit": rel("create_commit"), "pay_ready": rel("pay_ready"), "locked": rel("pay_locked"),
+             "skip_step3": bool(T.get("skip_step3")), "cookie_syncs": list(self.cookie_syncs)}
+        self.moments.append(m)
+        log("关键时间点（ms，从收到有货响应算起）：加购完成 {cart_done} → 提交发出 {create_sent} → "
+            "提交响应 {create_commit} → 支付按钮可点 {pay_ready} → 锁单 {locked}".format(**m), tag=tag)
 
     @staticmethod
     def event_of(status: str) -> str:
@@ -650,7 +766,9 @@ class Bot:
             t = time.perf_counter()
             ok = await self.add_to_cart(shop, vid, tl.name, verify=False)
             tl.mark(f"加入购物车（浏览器）vid={vid}", "✔" if ok else "✘", start=t)
-            await self.engine.refresh_cookies(self.ctx)
+            self.cookies_stale = True
+            if self.cfg.legacy_cookie_sync:     # 旧行为（对照测试用）：每件加购后都同步一次
+                await self.http_cookies_fresh(tl)
             return ok
         for attempt in range(2):
             t = time.perf_counter()
@@ -682,7 +800,7 @@ class Bot:
         res, err = None, ""
         for i in range(3):          # 网络错误时重试（只是读购物车 / 改数量，可以重复）
             try:
-                if not self.caps["cart"] and shop.page:
+                if (not self.caps["cart"] or self.engine is None) and shop.page:
                     res = await asyncio.wait_for(shop.page.evaluate(JS_CART_ENSURE, {"expected": expected}), 12)
                 else:
                     res = await self.engine.cart_ensure(shop.sub, expected, shop.csrf or "")
@@ -691,14 +809,18 @@ class Bot:
                 err = repr(e)[:100]
                 await asyncio.sleep(0.3 * (i + 1))
         if res is None:
-            tl.mark("购物车检查/清理", f"✘ 3 次都失败（{err}）→ 跳过检查，靠确认页金额校验兜底", start=t)
-            return {"error": err, "before": [], "after": [], "clean": True, "changed": False}
+            tl.mark("购物车检查/清理", f"✘ 3 次都读不到（{err}）→ 无法核对，不提交订单", start=t)
+            return {"error": err, "before": [], "after": [], "clean": False, "changed": False, "verified": False}
         tl.mark("购物车检查/清理", f"原有={[(i['vid'], i['qty']) for i in res['before']]} "
                 f"修正后={[(i['vid'], i['qty']) for i in res['after']]}", start=t)
         return res
 
     @staticmethod
     def _ensure_verdict(res: dict, expected: dict) -> str:
+        """ok / refresh = 购物车与预期一致（按购买项 ID + 数量核对，不是只看金额）；
+        abort = 不一致；unverified = 读不到购物车，无法确认 → 不提交。"""
+        if res.get("verified") is False:
+            return f"unverified: 购物车连续读取失败（{res.get('error', '')[:60]}），无法确认内容"
         if not res["clean"]:
             missing = [v for v in expected if v not in {str(i["vid"]) for i in res["after"]}]
             why = f"（{missing} 不在购物车：可能已被抢走）" if missing else ""
@@ -708,6 +830,7 @@ class Bot:
     async def checkout_http(self, shop: Shop, ensure_task, tok_task, expected, expected_total,
                             tl: Timeline) -> CheckoutResult:
         cfg, tag = self.cfg, tl.name
+        await self.http_cookies_fresh(tl)      # HTTP 结算要用到最新的登录/购物车 Cookie
 
         async def step3(label: str) -> tuple[dict, CheckoutResult | None, str | None]:
             t = time.perf_counter()
@@ -744,8 +867,9 @@ class Bot:
             return await self.checkout_browser(shop, ensure_task, expected, expected_total, tl, why)
         ens = await ensure_task
         verdict = self._ensure_verdict(ens, expected)
-        if verdict.startswith("abort"):
-            return CheckoutResult(ABORTED, "", verdict)
+        stop_r = verdict_stop(verdict, "", {})
+        if stop_r:
+            return stop_r
         if verdict == "refresh":
             s, res, why = await step3("确认页数据（购物车修正后刷新）")
             if res:
@@ -851,15 +975,21 @@ class Bot:
         route = None if urlparse(page.url).netloc == "checkout.booth.pm" else "skip_step2"
         t1 = time.perf_counter()
         try:
+            skip = skip_plan(self.cfg, shop.uuid, shop.shipping) if route is None else None
+            if skip and self.cfg.rolling_token:
+                skip["token"] = self.take_rolling_token()
             res = await run_checkout(page, shop.uuid, self.cfg, tag=tl.name, route=route, pre_create=pre_create,
-                                     expected_total=expected_total, token=shop.csrf)
+                                     expected_total=expected_total, token=shop.csrf, skip=skip)
         except Exception as e:
             await snapshot(page, "checkout-exception")
             res = CheckoutResult(FAILED, page.url, f"浏览器结算异常: {e!r}"[:200], retryable=_pre_lock(self.cfg))
         res.page = page
         names = {"fast_prepare": "确认页数据 ∥ 令牌（页面内并行）", "cart_check_wait": "等待购物车检查结论",
-                 "create": "提交订单 → 跳转", "direct_step3": "跳转到确认页", "launchpad": "打开起跳页",
-                 "pay_confirm_ms": None, "fast_step3_ms": None, "fast_token_ms": None}
+                 "create": None, "create_call": "调用提交订单", "create_sent": "提交请求实际发出（网络事件）",
+                 "create_commit": "收到提交的响应（commit，不代表已付款）", "create_dom": "新页面 DOM 加载完（旧行为）",
+                 "pay_ready": "pixiv 支付确认按钮可点", "pay_locked": "进入 3D 验证页 = 已锁单",
+                 "token": "生成令牌", "direct_step3": "跳转到确认页", "launchpad": "打开起跳页",
+                 "pay_confirm_ms": None, "fast_step3_ms": None, "fast_token_ms": None, "skip_step3": None}
         tm = res.timings or {}
         for k, ms in tm.items():
             label = names.get(k.rstrip("'"), k)
@@ -881,8 +1011,7 @@ class Bot:
                 await page.bring_to_front()
             except Exception:
                 pass
-        if self.engine:
-            await self.engine.refresh_cookies(self.ctx)
+        self.cookies_stale = True     # 下次 HTTP 引擎需要登录状态时再同步（不在关键路径上）
         return res
 
     async def open_in_browser(self, url: str, tl: Timeline, what: str):
@@ -928,6 +1057,7 @@ class Bot:
         self.hmon.fast = bool(self.drill) or not cfg.window_start
         self.hmon.start(targets)
         ka = asyncio.create_task(self.keepalive_http())
+        rt = asyncio.create_task(self.rolling_token_loop()) if (cfg.skip_step3 and cfg.rolling_token) else None
         announced = False
         try:
             while not self.all_done():
@@ -949,6 +1079,8 @@ class Bot:
                 await asyncio.sleep(0.2)
         finally:
             ka.cancel()
+            if rt:
+                rt.cancel()
             await self.hmon.stop()
         if self.tasks:
             await asyncio.gather(*self.tasks, return_exceptions=True)
@@ -1169,13 +1301,10 @@ class Bot:
             names = ", ".join(str(s.cfg.id) for s, _ in added)
 
             # 购物车检查与进入确认页并行进行
-            ensure_task = asyncio.create_task(shop.page.evaluate(JS_CART_ENSURE, {"expected": expected}))
+            ensure_task = asyncio.create_task(self.cart_ensure(shop, expected, tl))
 
             async def pre_create() -> str:
-                res = await ensure_task
-                log(f"购物车检查 {fmt_ms(res.get('ms'))} 原有={[(i['vid'], i['qty']) for i in res['before']]} "
-                    f"修正后={[(i['vid'], i['qty']) for i in res['after']]}", tag=tag)
-                return self._ensure_verdict(res, expected)
+                return self._ensure_verdict(await ensure_task, expected)
 
             token = None
             if self.warm_checkout and not self.warm_checkout.is_closed():
@@ -1217,12 +1346,21 @@ class Bot:
                                    f"金额 {res.amount}\n{res.detail}\n{res.url}")
 
     async def poll_once(self) -> None:
+        """按店铺分组：不同店铺互不等待（谁的结果先回来先处理）；同一店铺的商品等齐后一起处理，
+        合并成一次加购+结算（不会拆单，也不会重复下单）。"""
         pending = self.pending()
         ids = sorted({s.cfg.id for s in pending})   # 同一商品的多个购买项只请求一次
         sub_of = {s.cfg.id: s.shop_sub for s in pending}
-        rs = await asyncio.gather(*[self.fetch_item(i, sub_of.get(i)) for i in ids])
-        t_detect = time.perf_counter()
-        by_id = dict(zip(ids, rs))
+        groups: dict[str | None, list[int]] = defaultdict(list)
+        for i in ids:
+            groups[sub_of.get(i)].append(i)
+
+        async def one_shop(sub, sids):
+            rs = await asyncio.gather(*[self.fetch_item(i, sub) for i in sids])
+            self.handle_poll([st for st in pending if st.cfg.id in sids], dict(zip(sids, rs)), time.perf_counter())
+        await asyncio.gather(*[one_shop(sub, sids) for sub, sids in groups.items()])
+
+    def handle_poll(self, pending: list[ItemState], by_id: dict, t_detect: float) -> None:
         found: dict[str, list] = defaultdict(list)
         for st in pending:
             r = by_id[st.cfg.id]

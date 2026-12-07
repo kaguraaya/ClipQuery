@@ -390,6 +390,7 @@ async ({expected}) => {
   const get = async () => {
     const r = await fetch('/cart.json', {credentials: 'include', cache: 'no-store',
                                          headers: {'Accept': 'application/json'}});
+    if (!r.ok) throw new Error('读取购物车失败 status=' + r.status);   // 读不到 ≠ 购物车是空的
     const j = await r.json();
     return (j.carts || []).filter(c => !c.shop || c.shop.subdomain === sub)
       .flatMap(c => (c.cart_items || []).map(ci => ({

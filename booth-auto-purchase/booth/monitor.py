@@ -31,6 +31,8 @@ class HttpMonitor:
         self.max_inflight = max_inflight
         self.on_result = on_result
         self.targets: dict[int, str | None] = {}   # item_id → 店铺子域名
+        self.paused: set[int] = set()              # 正在购买的商品：暂停轮询，额度让给其它商品
+        self._limited_at = 0.0
         self.fast = False
         self.backoff_until = 0.0
         self.backoff_factor = 1.0
@@ -49,7 +51,7 @@ class HttpMonitor:
 
     # 当前每个商品的请求间隔
     def interval(self) -> float:
-        n = max(1, len(self.targets))
+        n = max(1, len([i for i in self.targets if i not in self.paused]))
         base = max(self.base_interval, n / self.max_rps) if self.fast else self.idle_interval
         if time.monotonic() < self.backoff_until:
             base *= self.backoff_factor
@@ -68,6 +70,12 @@ class HttpMonitor:
         t = asyncio.create_task(coro)
         self.reqs.add(t)
         t.add_done_callback(self.reqs.discard)
+
+    def pause(self, ids) -> None:
+        self.paused |= set(ids)
+
+    def resume(self, ids) -> None:
+        self.paused -= set(ids)
 
     def drop(self, item_id: int) -> None:
         self.targets.pop(item_id, None)
@@ -94,6 +102,9 @@ class HttpMonitor:
                 await asyncio.sleep(min(0.25, nxt - now))
             if self.stopped or iid not in self.targets:
                 break
+            if iid in self.paused:
+                nxt = time.perf_counter() + 0.05
+                continue
             lane = self.seq % 2
             self.seq += 1
             if self.inflight.get((iid, lane), 0) >= self.max_inflight:
@@ -168,10 +179,17 @@ class HttpMonitor:
                     log(f"商品 {iid} 返回 404（还没公开/已删除/链接填错）→ 继续监控，公开后立即处理", tag="monitor")
             elif code in (403, 429) or r.get("cf"):
                 st["limited"] += 1
-                self.backoff_factor = min(8.0, self.backoff_factor * 2)
-                self.backoff_until = time.monotonic() + 60
-                log(f"⚠ 轮询被限制 status={code} cf={r.get('cf')}：间隔临时放大到 {self.interval():.2f}s（60 秒）。"
-                    f"请调低 polling.max_rps / 调大 interval", tag="monitor")
+                now = time.monotonic()
+                if now - self._limited_at > 1.0:     # 同一波并发里的多个 429 只算一次，不叠加放大
+                    self._limited_at = now
+                    if code == 429 and not r.get("cf"):   # 单纯限流：温和放慢 1.5 倍、20 秒后恢复
+                        self.backoff_factor = min(4.0, self.backoff_factor * 1.5)
+                        self.backoff_until = now + 20
+                    else:                                 # Cloudflare 拦截 / 403：放慢 2 倍、60 秒
+                        self.backoff_factor = min(8.0, self.backoff_factor * 2)
+                        self.backoff_until = now + 60
+                    log(f"⚠ 轮询被限制 status={code} cf={r.get('cf')}：间隔临时放大到 {self.interval():.2f}s"
+                        f"（{self.backoff_until - now:.0f} 秒）。经常出现请调低 polling.max_rps", tag="monitor")
             elif time.monotonic() - self._last_err_log > 10:
                 self._last_err_log = time.monotonic()
                 log(f"轮询失败 商品 {iid} status={code} {r.get('error', '')[:120]}", tag="monitor")

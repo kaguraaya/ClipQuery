@@ -161,6 +161,32 @@ def describe_state(st: dict) -> str:
     return f"非预期页面「{st.get('title', '')}」{st.get('url', '')[:60]}"
 
 
+# 起跳页是 checkout.booth.pm/robots.txt（结算域名下最小的页面，开着它浏览器就和结算域名保持连接、
+# 同源提交订单）。在页面上标注一下，免得以为脚本卡在了一个奇怪的页面。
+JS_LAUNCHPAD_BANNER = """
+(msg) => {
+  try {
+    document.title = 'BOOTH bot 起跳页 - ' + msg;
+    let d = document.getElementById('booth-bot-banner');
+    if (!d) {
+      d = document.createElement('div'); d.id = 'booth-bot-banner';
+      d.style.cssText = 'font:14px/1.6 sans-serif;padding:10px 12px;margin:0 0 10px;background:#fff7d6;' +
+                        'border:1px solid #e0c060;border-radius:6px;color:#333;white-space:normal';
+      (document.body || document.documentElement).prepend(d);
+    }
+    d.textContent = 'BOOTH 抢购脚本的结算起跳页（这里显示 robots.txt 是正常的，请不要关闭）：' + msg;
+  } catch (e) {}
+}
+"""
+
+
+async def launchpad_banner(page, msg: str) -> None:
+    try:
+        await page.evaluate(JS_LAUNCHPAD_BANNER, msg)
+    except Exception:
+        pass
+
+
 async def open_launchpad_page(page, timeout: float = 20.0) -> bool:
     """打开起跳页并确认它是正常页面（不是 Cloudflare 验证页）。
     如果出现验证页，等浏览器自动/人工通过；超时返回 False。"""
@@ -178,6 +204,7 @@ async def open_launchpad_page(page, timeout: float = 20.0) -> bool:
             html = await page.content()
             if urlparse(page.url).netloc == "checkout.booth.pm" and not is_cf_challenge_html(html) \
                     and "Just a moment" not in html:
+                await launchpad_banner(page, "等待开售（发现有货后会在这里直接提交订单）")
                 return True
         except Exception:
             pass  # 验证通过后页面会刷新
@@ -459,7 +486,18 @@ async def _back_to_launchpad(page) -> None:
         pass
 
 
-PreCreateHook = Callable[[], Awaitable[str]]   # 返回 "ok" / "refresh" / "abort:原因"
+PreCreateHook = Callable[[], Awaitable[str]]   # 返回 "ok" / "refresh" / "abort:原因" / "unverified:原因"
+
+
+def verdict_stop(verdict: str, url: str, T: dict) -> CheckoutResult | None:
+    """购物车核对结论 → 是否必须在提交前停下。只有「核对一致」(ok/refresh) 才允许提交：
+    abort = 购物车与预期不符（可能被抢走 / 混入其它购买项）；
+    unverified = 购物车读不到、无法确认 → 不提交（还没提交任何东西，可以安全重试）。"""
+    if verdict.startswith("abort"):
+        return CheckoutResult(ABORTED, url, verdict, T)
+    if verdict.startswith("unverified"):
+        return CheckoutResult(FAILED, url, verdict + "（未提交）", T, retryable=True)
+    return None
 
 # ---------------------------------------------------------------- 快速下单（fast_create）
 # 普通路线：跳转到确认页（完整加载页面和 reCAPTCHA 脚本）→ 点击确认 → 页面 JS 生成令牌 → 提交。
@@ -789,8 +827,9 @@ async def _fast_path(page, shop_uuid, cfg, *, tag, T, t0, token, expected_total,
     if pre_create:
         verdict = await pre_create()
         mark("cart_check_wait")
-        if verdict.startswith("abort"):
-            return CheckoutResult(ABORTED, page.url, verdict, T)
+        stop_r = verdict_stop(verdict, page.url, T)
+        if stop_r:
+            return stop_r
         if verdict == "refresh":
             prep = await fast_prepare(page, shop_uuid, cfg.payment_type, token)
             mark("fast_prepare")
@@ -886,15 +925,18 @@ async def _skip_step3(page, shop_uuid, cfg, *, tag, T, mark, token, expected_tot
         return None
     meta_csrf = await page.evaluate("() => (document.querySelector('meta[name=csrf-token]') || {}).content || ''")
     csrf = token or meta_csrf
-    tok_t = asyncio.ensure_future(recaptcha_token(page))   # 令牌与购物车核对并行
+    # 令牌：有开售窗口里滚动生成的新鲜令牌就直接用，否则现生成（与购物车核对并行）
+    tok_t = asyncio.ensure_future(recaptcha_token(page)) if not skip.get("token") else None
     verdict = "ok"
     if pre_create:
         verdict = await pre_create()
         mark("cart_check_wait")
-    tok = await tok_t
-    mark("token")
-    if verdict.startswith("abort"):
-        return CheckoutResult(ABORTED, page.url, verdict, T)
+    tok = await tok_t if not skip.get("token") else {"ok": True, "token": skip["token"]}
+    if not skip.get("token"):
+        mark("token")
+    stop_r = verdict_stop(verdict, page.url, T)
+    if stop_r:
+        return stop_r
     if verdict == "refresh" or not tok.get("ok") or not csrf:
         return None
     amount = expected_total + skip["shipping"]
@@ -932,6 +974,7 @@ async def run_checkout(page, shop_uuid: str, cfg: Config, *, tag: str = "checkou
         return r
 
     if fast and route == "direct_step3" and urlparse(page.url).netloc == "checkout.booth.pm":
+        asyncio.ensure_future(launchpad_banner(page, "发现有货，正在结算…"))   # 不等它
         res = await _fast_path(page, shop_uuid, cfg, tag=tag, T=T, t0=t0, token=token,
                                expected_total=expected_total, pre_create=pre_create, stop=stop, skip=skip)
         if res is not None:
@@ -952,8 +995,9 @@ async def run_checkout(page, shop_uuid: str, cfg: Config, *, tag: str = "checkou
     if pre_create:
         verdict = await pre_create()
         T["cart_check_wait"] = round((time.perf_counter() - t0) * 1000)
-        if verdict.startswith("abort"):
-            return done(CheckoutResult(ABORTED, page.url, verdict, T))
+        stop_r = verdict_stop(verdict, page.url, T)
+        if stop_r:
+            return done(stop_r)
         if verdict == "refresh":  # 购物车被修正过，重新进入 step3 以刷新金额
             r = await goto_step3(page, shop_uuid, cfg, route, profile, T, t0, token)
             if r:
