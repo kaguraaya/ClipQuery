@@ -112,6 +112,13 @@ checkout:
   # 2026-12-07 实测（probe_drill，每组 5 次）：manual 5/5，加购 P50 140ms，就绪 P50 544 / P95 666ms，波动最小；
   # follow 呈双峰（约 120 或 390ms）。保留 follow 作对照，可再用 probe_drill.py --reps 10 复测。
   cart_add_redirect: manual
+  # （实验，默认关闭）提前取确认页：加购请求发出后第几毫秒各试一次取确认页，不等加购完成；取到的确认页里
+  # 已经是这件商品、金额相符就直接用，否则加购完成后照常取一次。只在单件抢购 + 快速下单 + 起跳页可用时生效。
+  # 2026-12-07 两轮 probe_drill（各 10 次）：可以提交 P50 580→434、563→458ms（快约 100~150ms），但 P95 两轮都更差
+  # （727→1069、1392→1533），两次 700ms 左右的慢加购都出现在提前取的那组——还不能确定是巧合还是提前请求拖慢了加购。
+  # 所以先不默认开启。要试：early_confirm_ms: [30, 90]，或运行时加 --early-confirm 30 90（off 关闭）。
+  # 比较几种时刻：probe_drill.py --variants manual-warm early-warm@30+90 early-warm@10+40+90 early-warm@60+120
+  early_confirm_ms: []
   # 预热 pixiv 支付确认页要加载的脚本和连接（payment.pixiv.net / recaptcha.net / paypal.com），
   # 让「提交订单 → 能点 pixiv 确认」更快。只是普通 GET，仅银行卡 + auto_confirm_payment 时生效。
   pay_prewarm: true

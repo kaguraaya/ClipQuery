@@ -212,7 +212,7 @@ async def main() -> None:
         rep["E3_method"] = f"热身 1 轮不计入 + {a.repeat} 轮随机交替顺序"
 
         def total(r):
-            vals = [v for k, v in (r.get("timings") or {}).items() if isinstance(v, (int, float)) and not k.endswith("_ms")]
+            vals = [v for k, v in (r.get("timings") or {}).items() if isinstance(v, (int, float)) and not k.endswith(("_ms", "_perf"))]
             return max(vals) if vals else 10 ** 9
         viable = {k: statistics.median([total(r) for r in v]) for k, v in e3.items()
                   if v and all(r["status"] == READY for r in v)}

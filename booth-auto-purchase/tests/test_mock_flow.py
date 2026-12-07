@@ -36,8 +36,10 @@ class MockBooth:
                  two_vars=False, lp_challenge=False, create_reject=0, create_500=False,
                  http_write_cf=False, card=False, pay_error_loads=0, create_500_n=0, step3_500_n=0,
                  cart_abort_n=0, mon_503=False, unpublished_polls=0, cart_read_fail_n=0, cart_swap=False,
-                 cart_double=False, check_amount=False, cart_302=False):
+                 cart_double=False, check_amount=False, cart_302=False, add_resp_delay=0.0, add_commit_delay=0.0):
         self.cart_302 = cart_302                    # 加购成功后像真实网站一样 302 跳到购物车页
+        self.add_resp_delay = add_resp_delay        # 加购：立刻写进购物车，但响应晚这么多秒才回来
+        self.add_commit_delay = add_commit_delay    # 加购：这么多秒之后才写进购物车（并返回响应）
         self.cart_read_fail_n = cart_read_fail_n    # 读购物车前 N 次返回 503（读不到）
         self.cart_swap = cart_swap                  # 加购时实际进购物车的是另一个同价购买项
         self.cart_double = cart_double              # 加购时数量变成 2
@@ -132,9 +134,14 @@ class MockBooth:
                 if form.get("authenticity_token") != "CSRF" and "cf_passed" not in form:
                     return await route.fulfill(status=422, body="bad token")
                 v = int(form["cart_item[variation_id]"])
+                if self.add_commit_delay:
+                    await asyncio.sleep(self.add_commit_delay)
                 if self.cart_swap and v == VID:
                     v = VID_SAME_PRICE
                 self.cart[v] = self.cart.get(v, 0) + (2 if self.cart_double else 1)
+                self.add_commit_at = time.perf_counter()
+                if self.add_resp_delay:
+                    await asyncio.sleep(self.add_resp_delay)
                 if self.cart_302:
                     self.log.append("CART-302")
                     return await redirect(f"https://{SHOP}.booth.pm/cart")
@@ -714,6 +721,45 @@ async def main() -> None:
     st = await run_case("[旧行为] 每件加购后同步 Cookie", m, legacy_cookie_sync=True, **D)
     checks.append(("[对照] legacy_cookie_sync：每件加购后同步一次（计次）", st == NEED_COBAN
                    and len(m.bot.cookie_syncs) == 1))
+
+    # ------------------------------------------------------------ 提前取确认页（early_confirm_ms，默认关闭）
+    m = MockBooth(http_write_cf=True, add_resp_delay=0.25)
+    st = await run_case("[提前取确认页] 加购已生效、响应慢 → 命中", m, early_confirm_ms=[30.0, 90.0], **D)
+    r = m.bot.results[-1] if m.bot.results else None
+    checks.append(("提前取确认页：加购响应慢时提前取到的确认页直接用（命中@30ms，确认页只取 2 次 = 两次提前请求，"
+                   "不再补取），正常下单一次",
+                   st == NEED_COBAN and m.created == 1 and m.create_requests == 1
+                   and "命中@30" in str((r.timings or {}).get("early")) and m.step3_requests == 2))
+
+    m = MockBooth(http_write_cf=True, add_commit_delay=0.25)
+    st = await run_case("[提前取确认页] 加购还没生效 → 未命中，加购后正常取", m, early_confirm_ms=[30.0, 90.0], **D)
+    r = m.bot.results[-1] if m.bot.results else None
+    checks.append(("提前取确认页：加购还没生效时（确认页跳回购物车）不当作售罄，加购完成后正常取确认页并下单一次",
+                   st == NEED_COBAN and m.created == 1 and m.create_requests == 1
+                   and "未命中" in str((r.timings or {}).get("early"))))
+
+    m = MockBooth(http_write_cf=True)
+    st = await run_case("[提前取确认页] 加购很快 → 一次都不发", m, early_confirm_ms=[30.0, 90.0], **D)
+    checks.append(("提前取确认页：加购在 30ms 内完成时一次提前请求都不发（不增加请求）",
+                   st == NEED_COBAN and m.created == 1 and m.step3_requests == 1))
+
+    m = MockBooth(http_write_cf=True, add_resp_delay=0.25)
+    st = await run_case("[提前取确认页] 默认关闭", m, **D)
+    r = m.bot.results[-1] if m.bot.results else None
+    checks.append(("提前取确认页：配置为空（默认）时完全不启用", st == NEED_COBAN and m.step3_requests == 1
+                   and not (r.timings or {}).get("early")))
+
+    from booth.checkout import early_hit_ok
+    c = make_cfg()
+    checks.append(("提前取到的确认页金额与本次商品不符（看到的是购物车旧内容）→ 当作未命中，不中止",
+                   early_hit_ok({"ok": True, "amount": PRICE + SHIPPING, "pairs": [["a", "b"]]}, PRICE, c)
+                   and not early_hit_ok({"ok": True, "amount": PRICE + 5000, "pairs": [["a", "b"]]}, PRICE, c)
+                   and not early_hit_ok({"ok": True, "amount": 100, "pairs": [["a", "b"]]}, PRICE, c)
+                   and not early_hit_ok({"ok": True, "amount": None, "pairs": []}, PRICE, c)
+                   and not early_hit_ok(None, PRICE, c)))
+    checks.append(("early_confirm_ms 解析：列表 / 逗号 / off",
+                   common.parse_ms_list([30, 90]) == [30.0, 90.0] and common.parse_ms_list("90,30 30") == [30.0, 90.0]
+                   and common.parse_ms_list("off") == [] and common.parse_ms_list(None) == []))
 
     m = MockBooth(http_write_cf=True, cart_swap=True)
     st = await run_case("购物车里是同价的另一个购买项", m, settle=2.0, **D)

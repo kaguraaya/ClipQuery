@@ -580,6 +580,7 @@ async ({uuid, payment, csrf, siteKey, action, maxTries, tokenMode}) => {
           .filter(x => x.name.includes('/checkout/step3') && x.startTime >= since - 1).pop();
         if (!e) return {};
         return {sent: e.requestStart ? e.requestStart - t0 : null, head: e.responseStart ? e.responseStart - t0 : null,
+                netEnd: e.responseEnd ? e.responseEnd - t0 : null,
                 newConn: e.connectEnd > e.connectStart, proto: e.nextHopProtocol || '',
                 dns: e.domainLookupEnd > e.domainLookupStart};
       } catch (e) { return {}; }
@@ -713,12 +714,23 @@ async def recaptcha_token(page) -> dict:
 
 async def fast_prepare(page, uuid: str, payment_type: str, csrf: str | None, max_tries: int = 3,
                        token_mode: str = "new") -> dict:
+    t_call = time.perf_counter()
     try:
-        return await page.evaluate(JS_FAST_PREPARE, {"uuid": uuid, "payment": payment_type, "csrf": csrf,
-                                                     "siteKey": RECAPTCHA_SITE_KEY, "action": RECAPTCHA_ACTION,
-                                                     "maxTries": max_tries, "tokenMode": token_mode})
+        r = await page.evaluate(JS_FAST_PREPARE, {"uuid": uuid, "payment": payment_type, "csrf": csrf,
+                                                  "siteKey": RECAPTCHA_SITE_KEY, "action": RECAPTCHA_ACTION,
+                                                  "maxTries": max_tries, "tokenMode": token_mode})
     except Exception as e:      # 页面崩溃/被跳走：退回普通路线
-        return {"ok": False, "err": f"页面异常 {e!r}"[:200]}
+        r = {"ok": False, "err": f"页面异常 {e!r}"[:200]}
+    if isinstance(r, dict):
+        r["t_call"], r["t_done"] = t_call, time.perf_counter()     # 本机时钟（换算页面内计时用）
+    return r
+
+
+def early_hit_ok(prep: dict | None, expected_total, cfg) -> bool:
+    """提前取到的确认页能不能直接用：取到了订单字段和金额，且金额与这次要买的商品相符。
+    金额不符（比如加购还没生效时看到了购物车里的旧内容）不当作「中止」，只当作没命中、加购后再正常取一次。"""
+    return bool(prep and prep.get("ok") and prep.get("amount") is not None and prep.get("pairs")
+                and not _amount_bad(prep.get("amount"), expected_total, cfg))
 
 
 PIXIV_CARD_CONFIRM = "payment.pixiv.net/paypal/advancedCheckout/v2/confirm"
@@ -928,11 +940,27 @@ def _amount_bad(amount, expected_total, cfg) -> str | None:
 
 
 async def _fast_path(page, shop_uuid, cfg, *, tag, T, t0, token, expected_total, pre_create, stop,
-                     ):
-    """返回 CheckoutResult；返回 None 表示快速路线走不通，需要退回普通路线（此时尚未下单）。"""
+                     early=None):
+    """返回 CheckoutResult；返回 None 表示快速路线走不通，需要退回普通路线（此时尚未下单）。
+    early：加购请求发出后就开始的「提前取确认页」任务（结果是 fast_prepare 的返回值，或 None）。
+    命中（取到的确认页里已经是这次的商品、金额相符）就直接用；没命中再正常取一次（共用它已经开始生成的令牌）。"""
     mark = make_marker(T, t0)
 
-    prep_t = asyncio.ensure_future(fast_prepare(page, shop_uuid, cfg.payment_type, token))
+    async def prepare() -> dict:
+        if early is not None:
+            try:
+                p = await early
+            except (Exception, asyncio.CancelledError):
+                p = None
+            if early_hit_ok(p, expected_total, cfg):
+                T["early"] = f"命中@{p.get('early_at')}ms（第 {p.get('early_tries')} 次）"
+                return p
+            T["early"] = f"未命中（试了 {(p or {}).get('early_tries', 0)} 次）"
+            return await fast_prepare(page, shop_uuid, cfg.payment_type, token,
+                                      token_mode="share" if (p or {}).get("early_tries") else "new")
+        return await fast_prepare(page, shop_uuid, cfg.payment_type, token)
+
+    prep_t = asyncio.ensure_future(prepare())
     if pre_create:
         # 购物车核对通常比确认页数据先出结论：如果它已经确定「商品不在购物车 / 购物车不对」，
         # 不必再等确认页（售罄时确认页请求可能要失败重试好几秒）——立刻结束，尽早回到监控。
@@ -955,6 +983,7 @@ async def _fast_path(page, shop_uuid, cfg, *, tag, T, t0, token, expected_total,
         return None
     T["fast_step3_ms"], T["fast_token_ms"] = prep.get("step3Ms"), prep.get("tokenMs")
     T["fast_st3"], T["fast_total_ms"] = prep.get("st3"), prep.get("totalMs")   # 确认页请求拆分时刻（相对页面内起点）
+    T["fast_js0_perf"] = prep.get("t_call")      # 本机时钟：这次确认页请求在页面内的计时起点
     if pre_create:
         verdict = await pre_create()
         mark("cart_check_wait")
@@ -966,6 +995,7 @@ async def _fast_path(page, shop_uuid, cfg, *, tag, T, t0, token, expected_total,
             mark("fast_prepare")
             if not prep.get("ok"):
                 return None
+            T["fast_st3"], T["fast_total_ms"], T["fast_js0_perf"] = prep.get("st3"), prep.get("totalMs"), prep.get("t_call")
     amount = prep.get("amount")
     stop_r = amount_stop(amount, expected_total, cfg, page.url, T)
     if stop_r:
@@ -1011,7 +1041,7 @@ async def run_checkout(page, shop_uuid: str, cfg: Config, *, tag: str = "checkou
                        route: str | None = None, profile: dict | None = None,
                        expected_total: int | None = None, pre_create: PreCreateHook | None = None,
                        stop_before_create: bool | None = None, token: str | None = None,
-                       fast: bool | None = None) -> CheckoutResult:
+                       fast: bool | None = None, early=None) -> CheckoutResult:
     stop = cfg.dry_run if stop_before_create is None else stop_before_create
     route = route or cfg.route
     fast = cfg.fast_create if fast is None else fast
@@ -1028,7 +1058,7 @@ async def run_checkout(page, shop_uuid: str, cfg: Config, *, tag: str = "checkou
     if fast and route == "direct_step3" and urlparse(page.url).netloc == "checkout.booth.pm":
         asyncio.ensure_future(launchpad_banner(page, "发现有货，正在结算…"))   # 不等它
         res = await _fast_path(page, shop_uuid, cfg, tag=tag, T=T, t0=t0, token=token,
-                               expected_total=expected_total, pre_create=pre_create, stop=stop)
+                               expected_total=expected_total, pre_create=pre_create, stop=stop, early=early)
         if res is not None and res.status == FAILED and "未成交" in res.detail:
             # 服务器明确拒绝（回到结算步骤 / 仍是确认页）= 没有成交，可以安全地再试一次。
             # 先在同一页面里重新取确认页 + 新令牌（约 0.2s）：如果此时已被跳回购物车（刚售罄）马上就知道，

@@ -14,6 +14,8 @@
   early-warm    （实验）不跟随跳转 + 加购请求发出后 --early-delays 毫秒（可以给几个，如 30 90）各试一次取确认页，
                 不等加购完成；第一个拿到订单表单和金额的就用（命中）。加购完成时还没命中就不再试，
                 改为加购完成后正常取一次。所有尝试共用一个 reCAPTCHA 令牌（第一次尝试时开始生成）。
+                可以在同一次运行里交替比较几种时刻：early-warm@10+40+90  early-warm@30+90  early-warm@60+120
+                （@ 后面用 + 分隔毫秒数；不写 @ 就用 --early-delays）。正式流程里对应 checkout.early_confirm_ms。
 先跑一轮热身（不计入），之后每轮按随机顺序把各做法各跑一次，共 --reps 轮。
 
 报告：每种做法的成功数、P50、P95、P95−P50、失败/超时，以及并行三项里最后完成的是谁、比倒数第二晚多少；
@@ -65,6 +67,19 @@ PING = ("() => fetch('/robots.txt', {method: 'HEAD', cache: 'no-store', credenti
         ".then(r => r.status).catch(() => 0)")
 
 
+def parse_variant(v: str) -> tuple[str, list[float] | None]:
+    """early-warm@30+90 → ("early-warm", [30.0, 90.0])；其它 → (v, None)。"""
+    base, _, sched = v.partition("@")
+    if not sched:
+        return base, None
+    if not base.startswith("early"):
+        raise ValueError(f"只有 early-warm 可以带 @时刻：{v}")
+    ds = sorted({float(x) for x in sched.replace(",", "+").split("+") if x.strip()})
+    if not ds or any(d <= 0 or d > 2000 for d in ds):
+        raise ValueError(f"@ 后面要写 0~2000 的毫秒数，用 + 分隔：{v}")
+    return base, ds
+
+
 def sign_test_p(wins: int, n: int) -> float:
     """双侧符号检验：n 轮里一方快 wins 次，若两者其实一样快，出现这么偏的结果的概率。"""
     if n == 0:
@@ -81,10 +96,12 @@ def pct(xs, q):
 
 async def one(shop, lp, cfg, uuid, vid, price, csrf, variant: str, idle: float,
               early_delays: list[float] | None = None) -> dict:
-    manual = variant.startswith(("manual", "early"))
-    early = variant.startswith("early")
+    base, sched_ds = parse_variant(variant)
+    early_delays = sched_ds or early_delays
+    manual = base.startswith(("manual", "early"))
+    early = base.startswith("early")
     r: dict = {"variant": variant}
-    if variant.endswith("cold"):
+    if base.endswith("cold"):
         await asyncio.sleep(idle)                     # 不发任何请求，让浏览器的连接闲置
     else:
         await asyncio.gather(shop.evaluate(PING), lp.evaluate(PING))   # 相当于开售前的保活
@@ -194,18 +211,26 @@ async def one(shop, lp, cfg, uuid, vid, price, csrf, variant: str, idle: float,
     if st3:
         # 确认页请求拆分：换算成「距收到有货响应」的毫秒数，另算各段耗时
         rel = {k: round((t_prep0 + v / 1000 - t0) * 1000) for k, v in st3.items()
-               if k in ("call", "sent", "head", "headJs", "body", "parse", "ready") and isinstance(v, (int, float))}
+               if k in ("call", "sent", "head", "headJs", "netEnd", "body", "parse", "ready")
+               and isinstance(v, (int, float)) and not isinstance(v, bool)}
         seg = {}
-        if "sent" in st3 and "call" in st3:
-            seg["排队"] = st3["sent"] - st3["call"]
-        if "head" in st3 and "sent" in st3:
-            seg["等响应头"] = st3["head"] - st3["sent"]
-        if "body" in st3:
-            seg["读正文"] = st3["body"] - st3.get("head", st3.get("headJs", st3["body"]))
-        if "parse" in st3 and "body" in st3:
-            seg["解析"] = st3["parse"] - st3["body"]
-        if "ready" in st3 and "parse" in st3:
-            seg["等令牌"] = st3["ready"] - st3["parse"]      # 确认页解析完以后还在等令牌的时间（0 = 确认页是最后一项）
+        n = {k: v for k, v in st3.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+        if "sent" in n and "call" in n:
+            seg["排队"] = n["sent"] - n["call"]
+        if "head" in n and "sent" in n:
+            seg["等响应头"] = n["head"] - n["sent"]
+        if "body" in n:
+            seg["读正文"] = n["body"] - n.get("head", n.get("headJs", n["body"]))
+        # 读正文再拆两段（需要 responseEnd）：网络把正文收完用了多久 / 收完之后页面（主线程）过了多久才拿到
+        # 后者大 = 页面忙（比如 reCAPTCHA 脚本占着主线程），不是网络慢
+        if "netEnd" in n and "head" in n:
+            seg["网络收正文"] = n["netEnd"] - n["head"]
+        if "netEnd" in n and "body" in n:
+            seg["页面晚拿到"] = max(0, n["body"] - n["netEnd"])
+        if "parse" in n and "body" in n:
+            seg["解析"] = n["parse"] - n["body"]
+        if "ready" in n and "parse" in n:
+            seg["等令牌"] = n["ready"] - n["parse"]      # 确认页解析完以后还在等令牌的时间（0 = 确认页是最后一项）
         r["st3"] = {"at": rel, "seg": seg, "newConn": st3.get("newConn"), "proto": st3.get("proto"),
                     "bytes": st3.get("bytes")}
     # 就绪判定与正式流程相同：购买项和数量核对一致、确认页有金额且在范围内
@@ -247,9 +272,15 @@ async def main() -> None:
     if a.payment:
         cfg.payment_type = a.payment
     asked = [v.strip() for x in a.variants for v in x.split(",") if v.strip()]
-    bad = [v for v in asked if v not in ALL]
+    bad = []
+    for v in asked:
+        try:
+            if parse_variant(v)[0] not in ALL:
+                bad.append(v)
+        except ValueError as e:
+            ap.error(str(e))
     if bad:
-        ap.error(f"不认识的做法 {bad}，可选：{' '.join(ALL)}")
+        ap.error(f"不认识的做法 {bad}，可选：{' '.join(ALL)}（early-warm 可以写成 early-warm@30+90）")
     variants = list(dict.fromkeys(asked))
     try:
         early_delays = sorted({float(v) for x in a.early_delays for v in str(x).split(",") if v.strip()})
@@ -294,7 +325,7 @@ async def main() -> None:
             vs = list(variants)
             random.shuffle(vs)
             plan += [(i + 1, v) for v in vs]
-        est = sum(a.idle for _, v in plan if v.endswith("cold")) + 4 * len(plan)
+        est = sum(a.idle for _, v in plan if parse_variant(v)[0].endswith("cold")) + 4 * len(plan)
         log(f"共 {len(plan)} 次演练（含 1 次热身），预计约 {est / 60:.0f} 分钟；不会提交订单", tag="drill")
         for rnd, v in plan:
             try:
@@ -332,6 +363,8 @@ async def main() -> None:
                 if xs:
                     row[k] = {"p50": round(statistics.median(xs)), "p95": pct(xs, 0.95),
                               "spread": pct(xs, 0.95) - round(statistics.median(xs))}
+            adds = [r["add_done"] for r in rs if r.get("add_done") is not None]
+            row["slow_add"] = sum(x > 400 for x in adds)          # 加购超过 400ms 的次数（看提前请求会不会拖慢加购）
             lasts = {}
             for r in ok:
                 if r.get("last"):
@@ -370,7 +403,8 @@ async def main() -> None:
             fmt = lambda x: f"{x['p50']:5} / {x['p95']:5} / ±{x['spread']:<4}" if x else "-"   # noqa: E731
             log(f"{v:12} 就绪 {row['ok']}/{row['n']}（重试后就绪 {row['retry']}，失败 {row['fail']}，超时 {row['timeout']}，"
                 f"遇到验证 {row['cf']}）"
-                f"  加购完成 P50/P95/差 {fmt(row.get('add_done'))}  可以提交 {fmt(row.get('ready'))}"
+                f"  加购完成 P50/P95/差 {fmt(row.get('add_done'))}（>400ms {row['slow_add']} 次）"
+                f"  可以提交 {fmt(row.get('ready'))}"
                 f"  最后完成 {row['last']}", tag="drill")
             if row["step3_seg"]:
                 log(f"{'':12} 确认页请求各段 P50/P95：" + "  ".join(f"{k} {x['p50']}/{x['p95']}" for k, x in row["step3_seg"].items())
@@ -392,22 +426,29 @@ async def main() -> None:
             log(f"成功率相同时 P95 最低的做法：{best}（只是描述；差别是否可信看下面的逐轮对比）", tag="drill")
         # 逐轮配对比较（同一轮里两种做法相邻运行，网络状况接近）+ 符号检验：差别是否超出随机波动
         out["paired"] = {}
-        for i, va in enumerate(variants):
-            for vb in variants[i + 1:]:
-                ra = {r["round"]: r.get("ready") for r in out["runs"] if r["variant"] == va and r.get("ready")}
-                rb = {r["round"]: r.get("ready") for r in out["runs"] if r["variant"] == vb and r.get("ready")}
-                common = sorted(set(ra) & set(rb))
-                wa = sum(ra[k] < rb[k] for k in common)
-                wb = sum(rb[k] < ra[k] for k in common)
-                n = wa + wb
-                p = sign_test_p(wa, n)
-                diffs = [rb[k] - ra[k] for k in common]
-                med = round(statistics.median(diffs)) if diffs else 0
-                verdict = (f"{va if wa > wb else vb} 更快（p={p:.2f}）" if n and p < 0.1
-                           else f"差别不显著（p={p:.2f}），不足以据此切换默认")
-                out["paired"][f"{va} vs {vb}"] = {"rounds": len(common), "wins": [wa, wb], "median_diff": med, "p": round(p, 3)}
-                log(f"逐轮对比 {va} vs {vb}：{len(common)} 轮，各快 {wa} / {wb} 次，"
-                    f"中位差 {med:+}ms（正数 = {va} 快）→ {verdict}", tag="drill")
+        for metric, mname in (("ready", "可以提交"), ("add_done", "加购完成")):
+            for i, va in enumerate(variants):
+                for vb in variants[i + 1:]:
+                    if metric == "add_done" and not (parse_variant(va)[0].startswith("early")
+                                                     or parse_variant(vb)[0].startswith("early")):
+                        continue        # 加购耗时只在「有没有提前请求」之间比较（看提前请求会不会拖慢加购）
+                    ra = {r["round"]: r.get(metric) for r in out["runs"] if r["variant"] == va and r.get(metric)
+                          and r["result"].startswith("ready")}
+                    rb = {r["round"]: r.get(metric) for r in out["runs"] if r["variant"] == vb and r.get(metric)
+                          and r["result"].startswith("ready")}
+                    common = sorted(set(ra) & set(rb))
+                    wa = sum(ra[k] < rb[k] for k in common)
+                    wb = sum(rb[k] < ra[k] for k in common)
+                    n = wa + wb
+                    p = sign_test_p(wa, n)
+                    diffs = [rb[k] - ra[k] for k in common]
+                    med = round(statistics.median(diffs)) if diffs else 0
+                    verdict = (f"{va if wa > wb else vb} 更快（p={p:.2f}）" if n and p < 0.1
+                               else f"差别不显著（p={p:.2f}），不足以据此切换默认")
+                    out["paired"][f"{mname} {va} vs {vb}"] = {"rounds": len(common), "wins": [wa, wb], "median_diff": med,
+                                                              "p": round(p, 3)}
+                    log(f"逐轮对比（{mname}）{va} vs {vb}：{len(common)} 轮，各快 {wa} / {wb} 次，"
+                        f"中位差 {med:+}ms（正数 = {va} 快）→ {verdict}", tag="drill")
     finally:
         p = LOG_DIR / f"drill-{datetime.now():%Y%m%d-%H%M%S}.json"
         p.write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")

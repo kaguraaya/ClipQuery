@@ -30,11 +30,11 @@ from urllib.parse import urlparse
 from booth.checkout import (ABORTED, CART_EMPTY, CHECKOUT, FAILED, LAUNCHPAD, LOCKED, NEED_3DS, NEED_COBAN, NEED_HUMAN,
                             NEED_LOGIN, PIXIV_CARD_CONFIRM, READY, RECAPTCHA_ACTION, RECAPTCHA_SITE_KEY,
                             RECAPTCHA_SRC, SUCCESS, CheckoutResult, _pre_lock, amount_stop, capture_profile, cart_verdict, classify,
-                            confirm_pixiv_payment, is_locked_url, open_launchpad_page, post_nav, recaptcha_token, run_checkout,
+                            confirm_pixiv_payment, fast_prepare, is_locked_url, open_launchpad_page, post_nav, recaptcha_token, run_checkout,
                             step3_fields, verdict_stop, warm_recaptcha)
 from booth.common import (JS_CART_ADD, JS_CART_ADD_FORM, JS_CART_ENSURE, JS_CART_REMOVE, LOG_DIR,
                           Config, ItemCfg, beep, connect, dump, fetch_json, fmt_ms,
-                          flush_notify, is_cf_challenge_html, load_config, log, notify, pick_variations,
+                          flush_notify, is_cf_challenge_html, load_config, log, notify, parse_ms_list, pick_variations,
                           resolve_proxy, snapshot)
 from booth.http_engine import HttpEngine, parse_trace
 from booth.monitor import HttpMonitor
@@ -693,13 +693,18 @@ class Bot:
             tok_task = self.spawn(self.get_token()) if http_checkout else None   # 令牌与加购/确认页并行
 
             added: list[tuple[ItemState, dict]] = []
-            for st, v in picks:
-                if st.done:
-                    continue
+            todo = [(st, v) for st, v in picks if not st.done]
+            early = None
+            for st, v in todo:
                 st.attempts += 1
-                if await self.cart_add(shop, v["id"], st.cfg.id, tl):
+                add_t = self.spawn(self.cart_add(shop, v["id"], st.cfg.id, tl))
+                if len(todo) == 1 and not http_checkout:
+                    early = self.start_early_confirm(shop, add_t, tl)
+                if await add_t:
                     added.append((st, v))
             if not added:
+                if early is not None:
+                    early.add_done_callback(lambda f: f.cancelled() or f.exception())
                 tl.print_table()
                 return
             t_cart = time.perf_counter()
@@ -707,7 +712,8 @@ class Bot:
             expected_total = sum(int(v.get("price") or 0) for _, v in added) or None
             names = ", ".join(str(s.cfg.id) for s, _ in added)
             ensure_task = self.spawn(self.cart_ensure(shop, expected, tl))
-            res = await self.checkout_once(shop, http_checkout, ensure_task, tok_task, expected, expected_total, tl)
+            res = await self.checkout_once(shop, http_checkout, ensure_task, tok_task, expected, expected_total, tl,
+                                           early=early)
             # 银行卡在锁单（点 pixiv 支付确认）之前商品一直在购物车里：网络错误 / 错误页 / 提交被拒绝 / 结果不明确
             # 都可以安全地重走结算。重试前重新检查购物车（商品不在了 = 被买走 → 中止）。
             tries = 1
@@ -875,12 +881,49 @@ class Bot:
         return {LOCKED: "locked", SUCCESS: "paid", NEED_HUMAN: "need_human", NEED_LOGIN: "need_human",
                 NEED_3DS: "need_human", NEED_COBAN: "need_human"}.get(status, "result")
 
+    def start_early_confirm(self, shop: Shop, add_t: asyncio.Task, tl: Timeline):
+        """提前取确认页（checkout.early_confirm_ms，默认关闭）：加购请求发出后按设定的毫秒数，在起跳页上各试一次
+        取确认页（只试一次、不跟随跳转、第一次开始生成令牌，之后的共用）。加购完成后不再发新的。
+        和 probe_drill.py 的 early-warm 是同一套逻辑。返回任务：结果是第一个取到订单字段的那次（附 early_at /
+        early_tries），都没取到返回 {"early_tries": n}；条件不满足时返回 None（不启用）。"""
+        cfg = self.cfg
+        page = shop.launch
+        if not (cfg.early_confirm_ms and cfg.fast_create and cfg.route == "direct_step3" and not shop.launch_bad
+                and page is not None and not page.is_closed() and urlparse(page.url).netloc == "checkout.booth.pm"):
+            return None
+        t0 = time.perf_counter()
+
+        async def run() -> dict:
+            probes: list = []
+            for i, d in enumerate(cfg.early_confirm_ms):
+                wait = t0 + d / 1000 - time.perf_counter()
+                if wait > 0 and not add_t.done():
+                    await asyncio.wait({add_t}, timeout=wait)
+                if add_t.done():
+                    break                      # 加购已经完成：交给正常流程
+                probes.append((d, asyncio.ensure_future(fast_prepare(
+                    page, shop.uuid, cfg.payment_type, shop.csrf, max_tries=1,
+                    token_mode="share-new" if i == 0 else "share"))))
+            for n, (d, p) in enumerate(probes, 1):
+                r = await p
+                if r.get("ok") and r.get("amount") is not None:
+                    for _, rest in probes[n:]:  # 后面的结果不再需要
+                        rest.add_done_callback(lambda f: f.cancelled() or f.exception())
+                    return {**r, "early_at": d, "early_tries": n}
+            return {"early_tries": len(probes)}
+        task = self.spawn(run())
+        task.page = page                       # 只在同一个起跳页上结算时才用（令牌和页面状态都在这个页面里）
+        return task
+
     async def checkout_once(self, shop: Shop, http_checkout: bool, ensure_task, tok_task, expected, expected_total,
-                            tl: Timeline) -> CheckoutResult:
+                            tl: Timeline, early=None) -> CheckoutResult:
         try:
             if http_checkout:
+                if early is not None:
+                    early.add_done_callback(lambda f: f.cancelled() or f.exception())
                 return await self.checkout_http(shop, ensure_task, tok_task, expected, expected_total, tl)
-            return await self.checkout_browser(shop, ensure_task, expected, expected_total, tl, "配置/预检决定")
+            return await self.checkout_browser(shop, ensure_task, expected, expected_total, tl, "配置/预检决定",
+                                               early=early)
         except Exception as e:
             log(f"结算异常: {e!r}", tag=tl.name)
             return CheckoutResult(FAILED, "", f"结算异常 {e!r}"[:200], retryable=_pre_lock(self.cfg))
@@ -1101,7 +1144,7 @@ class Bot:
                                                f"请在订单列表确认是否成交（不会自动重试）", amount=amount)
 
     async def checkout_browser(self, shop: Shop, ensure_task, expected, expected_total, tl: Timeline,
-                               reason: str) -> CheckoutResult:
+                               reason: str, early=None) -> CheckoutResult:
         """浏览器结算：用预先打开、已预热 reCAPTCHA 的起跳页。fast_create 时不加载确认页：
         页面内「取确认页数据 ∥ 生成令牌」→ 一次表单提交；否则跳转到确认页再点击确认。"""
         log(f"浏览器结算：{reason}", tag=tl.name)
@@ -1120,6 +1163,9 @@ class Bot:
             if await open_launchpad_page(page, timeout=5) and self.cfg.fast_create:
                 await warm_recaptcha(page)
         tl.mark(f"取得结算页面（{src}）", start=t, quiet=True)
+        if early is not None and getattr(early, "page", None) is not page:
+            early.add_done_callback(lambda f: f.cancelled() or f.exception())   # 提前取的确认页不在这个页面上：不用
+            early = None
 
         async def pre_create() -> str:
             return self._ensure_verdict(await ensure_task, expected)
@@ -1127,7 +1173,7 @@ class Bot:
         t1 = time.perf_counter()
         try:
             res = await run_checkout(page, shop.uuid, self.cfg, tag=tl.name, route=route, pre_create=pre_create,
-                                     expected_total=expected_total, token=shop.csrf)
+                                     expected_total=expected_total, token=shop.csrf, early=early)
         except Exception as e:
             await snapshot(page, "checkout-exception")
             res = CheckoutResult(FAILED, page.url, f"浏览器结算异常: {e!r}"[:200], retryable=_pre_lock(self.cfg))
@@ -1137,7 +1183,8 @@ class Bot:
                  "create_commit": "收到提交的响应（commit，不代表已付款）", "create_dom": "新页面 DOM 加载完（旧行为）",
                  "pay_ready": "pixiv 支付确认按钮可点", "pay_locked": "进入 3D 验证页 = 已锁单",
                  "token": "生成令牌", "direct_step3": "跳转到确认页", "launchpad": "打开起跳页",
-                 "pay_confirm_ms": None, "fast_step3_ms": None, "fast_token_ms": None, "fast_total_ms": None}
+                 "pay_confirm_ms": None, "fast_step3_ms": None, "fast_token_ms": None, "fast_total_ms": None,
+                 "fast_js0_perf": None}
         tm = res.timings or {}
         for k, ms in tm.items():
             label = names.get(k.rstrip("'"), k)
@@ -1146,16 +1193,23 @@ class Bot:
             if label and isinstance(ms, (int, float)):
                 note = ""
                 if k == "fast_prepare":
-                    note = f"确认页 {tm.get('fast_step3_ms')}ms ∥ 令牌 {tm.get('fast_token_ms')}ms"
+                    note = f"确认页 {tm.get('fast_step3_ms')}ms ∥ 令牌 {tm.get('fast_token_ms')}ms" + \
+                        ("（用的是提前取到的：确认页请求在加购完成之前就发出了）" if str(tm.get("early", "")).startswith("命中")
+                         else "")
                 tl.mark(f"浏览器：{label}", note, at=t1 + ms / 1000, quiet=True)
         # 确认页请求拆开：调用 → 实际发出 → 响应头 → 正文读完 → 解析完成（看慢在网络/服务器还是本地）
         try:
+            if tm.get("early"):
+                tl.mark("提前取确认页（加购发出后就试）", tm["early"], at=t1, quiet=True)
             st3, tot = tm.get("fast_st3") or {}, tm.get("fast_total_ms")
-            if st3 and tot is not None and tm.get("fast_prepare") is not None:
-                js0 = t1 + (tm["fast_prepare"] - tot) / 1000      # 页面内计时的起点（换算到本机时钟）
+            js0 = tm.get("fast_js0_perf")          # 页面内计时的起点（本机时钟）；提前取的确认页早于 t1
+            if js0 is None and tot is not None and tm.get("fast_prepare") is not None:
+                js0 = t1 + (tm["fast_prepare"] - tot) / 1000
+            if st3 and js0 is not None:
                 conn = f"{st3.get('proto') or '?'}{'，新建连接' if st3.get('newConn') else '，复用连接'}"
                 for k, label in (("call", "确认页请求：调用 fetch"), ("sent", "确认页请求：实际发出"),
-                                 ("head", "确认页请求：收到响应头"), ("body", "确认页请求：正文读完"),
+                                 ("head", "确认页请求：收到响应头"), ("netEnd", "确认页请求：网络收完正文"),
+                                 ("body", "确认页请求：页面读完正文"),
                                  ("parse", "确认页请求：解析完成"), ("ready", "确认页数据 + 令牌都就绪")):
                     if st3.get(k) is not None:
                         note = conn if k == "sent" else (f"{st3.get('bytes', 0) // 1024}KB" if k == "body" else "")
@@ -1166,10 +1220,11 @@ class Bot:
         try:
             ens = ensure_task.result() if ensure_task.done() else {}
             ends = {"购物车核对": ens.get("t_end")}
+            p0 = tm.get("fast_js0_perf") or t1
             if tm.get("fast_step3_ms") is not None:
-                ends["确认页数据"] = t1 + tm["fast_step3_ms"] / 1000
+                ends["确认页数据"] = p0 + tm["fast_step3_ms"] / 1000
             if tm.get("fast_token_ms") is not None:
-                ends["令牌"] = t1 + tm["fast_token_ms"] / 1000
+                ends["令牌"] = p0 + tm["fast_token_ms"] / 1000
             ends = {k: v for k, v in ends.items() if v}
             if len(ends) >= 2:
                 order = sorted(ends.items(), key=lambda kv: kv[1])
@@ -1542,7 +1597,7 @@ class Bot:
                 await notify(self.cfg, f"✘ [{shop.sub}] 商品 {names} 结算异常，请人工检查: {e!r}")
                 return
             for k, ms in (res.timings or {}).items():
-                if isinstance(ms, (int, float)) and not k.endswith("_ms"):
+                if isinstance(ms, (int, float)) and not k.endswith(("_ms", "_perf")):
                     tl.mark(f"结算：{k}", at=t + ms / 1000, quiet=True)
             tl.mark("结算结束", res.status, start=t, quiet=True)
             log(f"结算结果 {res.status} 金额={res.amount} 耗时={res.timings} {res.detail}", tag=tag)
@@ -1667,7 +1722,8 @@ class Bot:
     async def run(self, assume_yes: bool = False) -> None:
         cfg = self.cfg
         t_start = time.perf_counter()
-        log(f"启动：引擎={cfg.engine} dry_run={cfg.dry_run}{' 演练=' + str(self.drill) + 's' if self.drill else ''}",
+        log(f"启动：引擎={cfg.engine} dry_run={cfg.dry_run}{' 演练=' + str(self.drill) + 's' if self.drill else ''}"
+            f"{' 提前取确认页@' + '/'.join(f'{d:g}' for d in cfg.early_confirm_ms) + 'ms（实验）' if cfg.early_confirm_ms else ''}",
             tag="main")
         pw, browser, self.ctx = await connect(cfg.cdp_url)
         log(f"已连接 Chrome（{(time.perf_counter() - t_start) * 1000:.0f}ms）", tag="main")
@@ -1715,12 +1771,19 @@ def main() -> None:
     ap.add_argument("--config", default="config.yaml")
     ap.add_argument("--live", action="store_true", help="真实下单（覆盖配置中的 dry_run）")
     ap.add_argument("--engine", choices=["http", "browser"], help="覆盖配置中的 engine")
+    ap.add_argument("--early-confirm", metavar="毫秒", nargs="+",
+                    help="覆盖 checkout.early_confirm_ms：加购发出后第几毫秒各试一次取确认页，如 30 90；off = 关闭")
     ap.add_argument("--drill", type=float, default=0.0, metavar="秒",
                     help="演练：前 N 秒当作未开售，之后当作开售，测全链路耗时（强制 dry-run，商品需当前有货）")
     a = ap.parse_args()
     cfg = load_config(a.config)
     if a.engine:
         cfg.engine = a.engine
+    if a.early_confirm:
+        try:
+            cfg.early_confirm_ms = parse_ms_list(" ".join(a.early_confirm))
+        except ValueError as e:
+            ap.error(str(e))
     if a.live and not a.drill:
         cfg.dry_run = False
     if a.drill:

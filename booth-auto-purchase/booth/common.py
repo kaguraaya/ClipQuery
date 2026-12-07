@@ -80,9 +80,26 @@ class Config:
     tab_keepalive: bool = True         # 定时在预开的店铺页 / 起跳页里发极小请求，保持浏览器到这些域名的连接是热的
     cart_via: str = "browser"      # 加购走哪里：browser（默认，实测 HTTP 加购总被 Cloudflare 拦截）/ auto（先探测）
     pay_prewarm: bool = True       # 银行卡：预先建立到 pixiv 支付页 / PayPal / reCAPTCHA 的连接、缓存脚本
+    early_confirm_ms: list = field(default_factory=list)   # 加购发出后第几毫秒各试一次取确认页（空 = 关闭，默认）
     # 对照测试用（bench）：恢复旧行为
     legacy_dom_wait: bool = False      # 提交后总是等页面 DOMContentLoaded 再继续
     legacy_cookie_sync: bool = False   # 浏览器每加购一件都把 Cookie 同步回 HTTP 引擎
+
+
+def parse_ms_list(v: Any) -> list[float]:
+    """[30, 90] / "30,90" / "30 90" / 30 → [30.0, 90.0]；空、off、false、0 → []（关闭）。只保留 0~2000ms，去重排序。"""
+    if v is None or v is False or (isinstance(v, str) and v.strip().lower() in ("", "off", "none", "false", "no")):
+        return []
+    items = v if isinstance(v, (list, tuple)) else str(v).replace(",", " ").split()
+    out = set()
+    for x in items:
+        try:
+            f = float(x)
+        except (TypeError, ValueError):
+            raise ValueError(f"early_confirm_ms 要写毫秒数字，如 [30, 90]，收到 {v!r}")
+        if 0 < f <= 2000:
+            out.add(f)
+    return sorted(out)
 
 
 def _dt(v: Any) -> datetime | None:
@@ -165,6 +182,7 @@ def load_config(path: str | os.PathLike) -> Config:
         cart_add_redirect=str(co.get("cart_add_redirect", "manual") or "manual").lower(),
         tab_keepalive=bool(poll.get("tab_keepalive", True)),
         pay_prewarm=bool(co.get("pay_prewarm", True)),
+        early_confirm_ms=parse_ms_list(co.get("early_confirm_ms")),
         legacy_dom_wait=bool(co.get("legacy_dom_wait", False)),
         legacy_cookie_sync=bool(co.get("legacy_cookie_sync", False)),
         discord_webhook=nt.get("discord_webhook", "") or "",
