@@ -138,12 +138,18 @@ async def main() -> None:
     ap.add_argument("--payment", default="")
     ap.add_argument("--reps", type=int, default=5, help="每种做法计入结果的次数")
     ap.add_argument("--idle", type=float, default=25, help="cold 做法开始前闲置的秒数")
-    ap.add_argument("--variants", default=",".join(ALL))
+    # nargs="+"：Windows 的 cmd 会把逗号当成参数分隔符，「a,b」到 Python 这里可能变成两个参数，两种写法都接受
+    ap.add_argument("--variants", nargs="+", default=list(ALL),
+                    help=f"要对比的做法，空格或逗号分隔，可选：{' '.join(ALL)}")
     a = ap.parse_args()
     cfg = load_config(a.config)
     if a.payment:
         cfg.payment_type = a.payment
-    variants = [v.strip() for v in a.variants.split(",") if v.strip() in ALL]
+    asked = [v.strip() for x in a.variants for v in x.split(",") if v.strip()]
+    bad = [v for v in asked if v not in ALL]
+    if bad:
+        ap.error(f"不认识的做法 {bad}，可选：{' '.join(ALL)}")
+    variants = list(dict.fromkeys(asked))
     pw, browser, ctx = await connect(cfg.cdp_url)
     shop = lp = None
     vid = None

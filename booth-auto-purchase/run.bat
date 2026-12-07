@@ -15,13 +15,9 @@ if not exist "%VENV%\Scripts\python.exe" (
 )
 set SCRIPT=%~1
 if /i not "%SCRIPT:~-3%"==".py" set SCRIPT=%SCRIPT%.py
-shift
-set ARGS=
-:collect
-if "%~1"=="" goto go
-set ARGS=%ARGS% %1
-shift
-goto collect
-:go
+REM 原样转发脚本名后面的全部参数（逐个 shift 会把逗号、等号、分号当成分隔符吃掉，
+REM 例如 --variants a,b 会变成 --variants a b）
+set "ARGS=%*"
+call set "ARGS=%%ARGS:*%1=%%"
 set PYTHONIOENCODING=utf-8
 "%VENV%\Scripts\python.exe" "%~dp0%SCRIPT%" %ARGS%
