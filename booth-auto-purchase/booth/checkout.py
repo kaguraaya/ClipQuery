@@ -681,6 +681,37 @@ def is_locked_url(url: str) -> bool:
     return not (host.endswith("pixiv.net") or host.endswith("booth.pm") or host in ("about:blank",))
 
 
+PAY_BTN = "#payment-confirm button:not([disabled]), #payment-confirm [type=submit]:not([disabled])"
+JS_PAY_BTN_READY = """
+(sel) => {
+  const b = document.querySelector(sel);
+  if (!b) return false;
+  const r = b.getBoundingClientRect(), cs = getComputedStyle(b);
+  return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+}
+"""
+
+
+async def wait_pay_button(page, timeout_s: float) -> bool:
+    """每 30ms 查一次按钮是否可点。Playwright 的 wait_for 等得越久重试间隔越大（最后 500ms 一次），
+    提交后立刻开始等时反而发现得晚；这里通过 CDP 直接查询，后台标签页也不受定时器节流影响。"""
+    end = time.perf_counter() + timeout_s
+    n = 0
+    while time.perf_counter() < end:
+        try:
+            if await page.evaluate(JS_PAY_BTN_READY, PAY_BTN):
+                return True
+            n += 1
+            if n % 30 == 0:     # 约每秒看一次是不是错误页（纸片人等）：是就不必等满超时，直接去刷新
+                st = await page_state(page)
+                if st.get("error"):
+                    return False
+        except Exception:
+            pass        # 页面正在切换文档：下一轮再查
+        await asyncio.sleep(0.03)
+    return False
+
+
 async def confirm_pixiv_payment(page, timeout: float = 20.0, max_clicks: int = 2,
                                 max_reloads: int = 3, mark=None) -> tuple[str, str]:
     """银行卡（ucc）：BOOTH 提交订单后会跳到 pixiv 自己的支付确认页（payment.pixiv.net），
@@ -690,7 +721,7 @@ async def confirm_pixiv_payment(page, timeout: float = 20.0, max_clicks: int = 2
     - 点击后没有跳转、仍停在确认页且按钮可用：再点一次（还没锁单，安全），最多 max_clicks 次。"""
     deadline = time.time() + 90
     clicks = reloads = 0
-    btn = page.locator("#payment-confirm button:not([disabled]), #payment-confirm [type=submit]:not([disabled])")
+    btn = page.locator(PAY_BTN)
     while time.time() < deadline:
         if is_locked_url(page.url):
             return "locked", f"已进入 3D 验证页（{urlparse(page.url).netloc}）"
@@ -700,9 +731,7 @@ async def confirm_pixiv_payment(page, timeout: float = 20.0, max_clicks: int = 2
                 p = await snapshot(page, "pixiv-confirm-after")
                 return "unknown", f"点击 pixiv 支付确认后到了{describe_state(st)}，请查看浏览器；快照 {p.name}"
             return "failed", f"不在 pixiv 支付确认页：{describe_state(st)}"
-        try:
-            await btn.first.wait_for(state="visible", timeout=(timeout if not reloads else 10) * 1000)
-        except Exception:
+        if not await wait_pay_button(page, timeout if not reloads else 10):
             st = await page_state(page)
             if reloads >= max_reloads:
                 p = await snapshot(page, "pixiv-confirm-nobutton")

@@ -168,6 +168,8 @@ def load_config(path: str | os.PathLike) -> Config:
         skip_step3=bool(co.get("skip_step3", False)),
         pay_prewarm=bool(co.get("pay_prewarm", True)),
         rolling_token=bool(co.get("rolling_token", True)),
+        legacy_dom_wait=bool(co.get("legacy_dom_wait", False)),
+        legacy_cookie_sync=bool(co.get("legacy_cookie_sync", False)),
         discord_webhook=nt.get("discord_webhook", "") or "",
         telegram_bot_token=nt.get("telegram_bot_token", "") or "",
         telegram_chat_id=str(nt.get("telegram_chat_id", "") or ""),
