@@ -33,6 +33,9 @@ class HttpMonitor:
         self.targets: dict[int, str | None] = {}   # item_id → 店铺子域名
         self.paused: set[int] = set()              # 正在购买的商品：暂停轮询，额度让给其它商品
         self._limited_at = 0.0
+        self.pause_until = 0.0                     # 服务器用 Retry-After 要求等待：到这个时刻前不发轮询
+        self.retry_after_cap = 10.0                # 最多遵从多少秒（开售窗口里停太久等于放弃）
+        self._backups: list[float] = []            # 最近 1 秒内的补发时刻（补发也受总请求预算限制）
         self.fast = False
         self.backoff_until = 0.0
         self.backoff_factor = 1.0
@@ -105,6 +108,9 @@ class HttpMonitor:
             if iid in self.paused:
                 nxt = time.perf_counter() + 0.05
                 continue
+            if time.monotonic() < self.pause_until:      # 遵从 Retry-After
+                nxt = time.perf_counter() + min(0.25, self.pause_until - time.monotonic())
+                continue
             lane = self.seq % 2
             self.seq += 1
             if self.inflight.get((iid, lane), 0) >= self.max_inflight:
@@ -126,6 +132,14 @@ class HttpMonitor:
         log(f"连接 {lane + 1} 网络错误（{why[:60]}）→ 单独重建这条连接，另一条继续轮询", tag="monitor")
         await self.engine.reset(lane)
 
+    def _backup_ok(self, iid: int, lane: int) -> bool:
+        now = time.perf_counter()
+        self._backups = [t for t in self._backups if now - t < 1.0]
+        if len(self._backups) >= max(1, int(self.max_rps / 4)) or self.inflight.get((iid, lane), 0) >= self.max_inflight:
+            return False
+        self._backups.append(now)
+        return True
+
     async def _one(self, iid: int, lane: int = 0) -> None:
         sent = time.perf_counter()
         try:
@@ -133,15 +147,22 @@ class HttpMonitor:
             if r.get("status") == 0:
                 self.lane_stats[lane]["err"] += 1
                 self._spawn(self._reset_lane(lane, r.get("error", "")))
-                # 立即在另一条连接上补发一次（不必等下一个节拍）
-                r2 = await self.engine.item(iid, self.targets.get(iid), timeout=self.timeout, lane=1 - lane)
-                if r2.get("status"):
-                    r = r2
+                # 立即在另一条连接上补发一次（不必等下一个节拍）。补发也计入在途上限和总请求预算：
+                # 服务器越慢越不该堆积请求
+                if self._backup_ok(iid, 1 - lane):
+                    self.inflight[(iid, 1 - lane)] = self.inflight.get((iid, 1 - lane), 0) + 1
+                    try:
+                        r2 = await self.engine.item(iid, self.targets.get(iid), timeout=self.timeout, lane=1 - lane)
+                    finally:
+                        self.inflight[(iid, 1 - lane)] = max(0, self.inflight.get((iid, 1 - lane), 1) - 1)
+                    if r2.get("status"):
+                        r = r2
             elif r.get("status") not in (200, 403, 404, 429) and not r.get("cf") and self.targets.get(iid):
                 # 店铺子域名 5xx 时用 booth.pm 再试一次（被限流时不重试，免得加重）
-                r2 = await self.engine.item(iid, None, timeout=self.timeout, lane=1 - lane)
-                if r2.get("status") == 200:
-                    r = r2
+                if self._backup_ok(iid, 1 - lane):
+                    r2 = await self.engine.item(iid, None, timeout=self.timeout, lane=1 - lane)
+                    if r2.get("status") == 200:
+                        r = r2
         except Exception as e:
             r = {"status": 0, "error": repr(e)}
         finally:
@@ -182,9 +203,12 @@ class HttpMonitor:
                 now = time.monotonic()
                 if now - self._limited_at > 1.0:     # 同一波并发里的多个 429 只算一次，不叠加放大
                     self._limited_at = now
-                    if code == 429 and not r.get("cf"):   # 单纯限流：温和放慢 1.5 倍、20 秒后恢复
+                    if code == 429 and not r.get("cf"):   # 单纯限流：遵从 Retry-After，之后温和放慢 1.5 倍 20 秒
+                        ra = _retry_after(r.get("retry_after"))
+                        if ra:
+                            self.pause_until = now + min(ra, self.retry_after_cap)
                         self.backoff_factor = min(4.0, self.backoff_factor * 1.5)
-                        self.backoff_until = now + 20
+                        self.backoff_until = now + 20 + (ra or 0)
                     else:                                 # Cloudflare 拦截 / 403：放慢 2 倍、60 秒
                         self.backoff_factor = min(8.0, self.backoff_factor * 2)
                         self.backoff_until = now + 60
@@ -213,3 +237,11 @@ class HttpMonitor:
                 f"状态码 {st['codes']}"
                 f"{'，CDN缓存 ' + str(st['cache']) if st['cache'] else ''}", tag="monitor")
             last_n, last_t = st["n"], now
+
+
+def _retry_after(v) -> float:
+    """Retry-After 头：秒数，或 HTTP 日期（日期形式忽略，按普通 429 处理）。"""
+    try:
+        return max(0.0, float(v))
+    except (TypeError, ValueError):
+        return 0.0

@@ -19,7 +19,7 @@ import booth.common as common  # noqa: E402
 import bot as botmod  # noqa: E402
 import httpx  # noqa: E402
 
-from booth.checkout import ABORTED, LOCKED, NEED_COBAN, NEED_HUMAN, READY  # noqa: E402
+from booth.checkout import ABORTED, FAILED, LOCKED, NEED_COBAN, NEED_HUMAN, READY  # noqa: E402
 
 SHOP, UUID = "testshop", "00000000-0000-0000-0000-000000000001"
 ITEM, VID, PRICE = 111, 999, 1000
@@ -308,7 +308,8 @@ def make_cfg(**over) -> common.Config:
     return cfg
 
 
-async def run_case(name: str, mock: MockBooth, drill: float = 0.0, **over) -> str:
+async def run_case(name: str, mock: MockBooth, drill: float = 0.0, settle: float | None = None, **over) -> str:
+    """settle：拿到第一个结算结果后再观察这么多秒就停止（用于售罄后机器人会继续监控的场景）。"""
     from playwright.async_api import async_playwright
     pw = await async_playwright().start()
     kw = {}
@@ -336,7 +337,23 @@ async def run_case(name: str, mock: MockBooth, drill: float = 0.0, **over) -> st
     bot = botmod.Bot(make_cfg(**over), drill=drill)
     bot.watch_seconds = 1.5
     t0 = time.perf_counter()
-    await asyncio.wait_for(bot.run(assume_yes=True), timeout=60)
+    if settle is None:
+        await asyncio.wait_for(bot.run(assume_yes=True), timeout=60)
+    else:
+        task = asyncio.create_task(bot.run(assume_yes=True))
+        t_first = None
+        while not task.done() and time.perf_counter() - t0 < 60:
+            await asyncio.sleep(0.05)
+            if t_first is None and (bot.results or results):
+                t_first = time.perf_counter()
+            if t_first is not None and time.perf_counter() - t_first >= settle:
+                break
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
     mock.elapsed = time.perf_counter() - t0
     botmod.run_checkout = orig
     mock.bot = bot
@@ -699,8 +716,9 @@ async def main() -> None:
                    and len(m.bot.cookie_syncs) == 1))
 
     m = MockBooth(http_write_cf=True, cart_swap=True)
-    st = await run_case("购物车里是同价的另一个购买项", m, **D)
-    checks.append(("购物车核对：同价不同购买项 → 中止，不提交", st == ABORTED and m.create_requests == 0))
+    st = await run_case("购物车里是同价的另一个购买项", m, settle=2.0, **D)
+    checks.append(("购物车核对：同价不同购买项（目标不在购物车）→ 当作已被抢走，不提交",
+                   st in (ABORTED, FAILED) and m.create_requests == 0))
 
     m = MockBooth(http_write_cf=True, cart_double=True)
     st = await run_case("购物车数量变成 2", m, **D)

@@ -107,9 +107,11 @@ checkout:
   #   总被 Cloudflare 要求验证，而且失败的 HTTP 请求之后浏览器加购也会被要求验证，白白多花几秒。
   #   auto = 启动时先探测（探测结果不一定代表真实加购），可用就走 HTTP。
   cart_via: browser
-  # 浏览器加购后是否跟随 302 跳转到购物车页：follow（默认，和手点一样）/ manual（不跟随，少一个往返 + 一次购物车页渲染）。
-  # 加购在服务器处理 POST 时就完成了，购物车内容由之后的核对确认。先用 probe_drill.py 实测两者再决定。
-  cart_add_redirect: follow
+  # 浏览器加购后是否跟随跳转到购物车页：manual（默认，不跟随：少一个往返 + 一次购物车页渲染）/ follow（和手点一样）。
+  # 加购在服务器处理 POST 时就完成了，购物车内容由之后的核对确认（不靠跳转判断成功）。
+  # 2026-12-07 实测（probe_drill，每组 5 次）：manual 5/5，加购 P50 140ms，就绪 P50 544 / P95 666ms，波动最小；
+  # follow 呈双峰（约 120 或 390ms）。保留 follow 作对照，可再用 probe_drill.py --reps 10 复测。
+  cart_add_redirect: manual
   # 预热 pixiv 支付确认页要加载的脚本和连接（payment.pixiv.net / recaptcha.net / paypal.com），
   # 让「提交订单 → 能点 pixiv 确认」更快。只是普通 GET，仅银行卡 + auto_confirm_payment 时生效。
   pay_prewarm: true

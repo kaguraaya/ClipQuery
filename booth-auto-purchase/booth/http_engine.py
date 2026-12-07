@@ -288,7 +288,7 @@ class HttpEngine:
         return {"status": r.status_code, "ms": ms, "resp": r, "cf": _cf(r),
                 "location": r.headers.get("location"), "http": r.http_version,
                 "cache": r.headers.get("cf-cache-status"), "age": r.headers.get("age"),
-                "date": r.headers.get("date")}
+                "date": r.headers.get("date"), "retry_after": r.headers.get("retry-after")}
 
     # ---------------- 监控
     async def item(self, item_id: int, sub: str | None = None, timeout: float | None = None,

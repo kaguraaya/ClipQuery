@@ -7,8 +7,8 @@
 然后把测试商品移出购物车。不会提交订单。
 
 对比的做法（--variants 可选，默认全部）：
-  follow-warm   加购后跟随跳转（现在的默认），浏览器连接是热的（开售前持续保活）
-  manual-warm   加购后不跟随跳转（少一个往返），连接是热的
+  follow-warm   加购后跟随跳转，浏览器连接是热的（开售前持续保活）
+  manual-warm   加购后不跟随跳转（现在的默认），连接是热的
   follow-cold   跟随跳转，开始前浏览器到店铺/结算域名闲置 --idle 秒（没有保活时的情况）
   manual-cold   不跟随跳转 + 闲置
 先跑一轮热身（不计入），之后每轮按随机顺序把各做法各跑一次，共 --reps 轮。
@@ -27,9 +27,9 @@ import statistics
 import time
 from datetime import datetime
 
-from booth.checkout import _amount_bad, fast_prepare, open_launchpad_page, warm_recaptcha
-from booth.common import (JS_CART_ADD, JS_CART_ENSURE, JS_CART_REMOVE, LOG_DIR, connect, fetch_json, load_config,
-                          log, pick_variations)
+from booth.checkout import amount_stop, cart_verdict, fast_prepare, open_launchpad_page, warm_recaptcha
+from booth.common import (JS_CART_ADD, JS_CART_ADD_FORM, JS_CART_ENSURE, JS_CART_REMOVE, LOG_DIR, connect, fetch_json,
+                          is_cf_challenge_html, load_config, log, pick_variations)
 
 ALL = ["follow-warm", "manual-warm", "follow-cold", "manual-cold"]
 PING = ("() => fetch('/robots.txt', {method: 'HEAD', cache: 'no-store', credentials: 'include'})"
@@ -58,8 +58,34 @@ async def one(shop, lp, cfg, uuid, vid, price, csrf, variant: str, idle: float) 
     r["add_sent"] = round((t_add - t0) * 1000 - (add.get("ms") or 0))
     r["add_done"] = round((t_add - t0) * 1000)
     r["add_status"] = add.get("status")
-    if not (200 <= (add.get("status") or 0) < 400) or add.get("cf"):
-        return {**r, "result": "fail", "err": f"加购 {add.get('status')} cf={add.get('cf')}"}
+    r["add_redirected"] = add.get("redirected")
+    if add.get("status") == 403 or add.get("cf"):
+        # 和正式流程一样：用真实表单提交加购（页面跳转），让浏览器在正常的页面加载里完成 Cloudflare 检查
+        t_cf = time.perf_counter()
+        ok = False
+        try:
+            async with shop.expect_navigation(wait_until="domcontentloaded", timeout=15000):
+                await shop.evaluate(JS_CART_ADD_FORM, {"vid": vid})
+        except Exception:
+            pass
+        end = time.time() + 60
+        while time.time() < end:
+            try:
+                if "/cart" in shop.url and not is_cf_challenge_html(await shop.content()):
+                    ok = True
+                    break
+            except Exception:
+                pass
+            await asyncio.sleep(0.3)
+        r["cf_recover_ms"] = round((time.perf_counter() - t_cf) * 1000)
+        try:   # 回到商品页，供后面的演练使用
+            await shop.go_back(wait_until="domcontentloaded", timeout=15000)
+        except Exception:
+            pass
+        return {**r, "result": "cf_challenge", "err": f"加购遇到 Cloudflare 验证 → 页面跳转方式{'通过' if ok else '未通过'}，"
+                                                      f"用时 {r['cf_recover_ms']}ms（不计入耗时统计）"}
+    if not (200 <= (add.get("status") or 0) < 400):
+        return {**r, "result": "fail", "err": f"加购 {add.get('status')} {add.get('error', '')}"}
 
     async def cart():
         res = await shop.evaluate(JS_CART_ENSURE, {"expected": {str(vid): 1}})
@@ -82,17 +108,25 @@ async def one(shop, lp, cfg, uuid, vid, price, csrf, variant: str, idle: float) 
     r["branches"] = {k: round((v - t0) * 1000) for k, v in order}
     if len(order) >= 2:
         r["last"], r["last_margin"] = order[-1][0], round((order[-1][1] - order[-2][1]) * 1000)
-    r["step3_tries"] = p.get("stTries")
-    if not ens.get("clean"):
-        return {**r, "result": "fail", "err": f"购物车核对不一致 {ens.get('after')}"}
+    r["step3_tries"], r["token_tries"], r["step3_errs"] = p.get("stTries"), p.get("tokTries"), p.get("stErrs")
+    # 就绪判定与正式流程相同：购买项和数量核对一致、确认页有金额且在范围内
+    verdict = cart_verdict(ens, {str(vid): 1})
+    if not verdict.startswith(("ok", "refresh")):
+        return {**r, "result": "fail", "err": verdict}
     if not p.get("ok"):
         return {**r, "result": "fail", "err": f"确认页数据 {p.get('err')}"}
-    bad = _amount_bad(p.get("amount"), price or None, cfg)
-    if bad:
-        return {**r, "result": "fail", "err": bad}
+    if verdict == "refresh":       # 购物车被修正过：和正式流程一样重新取确认页
+        p, t_prep = await prep()
+        r["refetched"] = True
+        if not p.get("ok"):
+            return {**r, "result": "fail", "err": f"刷新确认页 {p.get('err')}"}
+    stop_r = amount_stop(p.get("amount"), price or None, cfg, "", {})
+    if stop_r:
+        return {**r, "result": "fail", "err": stop_r.detail}
     r["ready"] = round((max(t_cart, t_prep) - t0) * 1000)
     r["amount"] = p.get("amount")
-    r["result"] = "ready" if (r.get("step3_tries") or 1) == 1 else "ready_after_retry"
+    r["result"] = "ready" if (r.get("step3_tries") or 1) == 1 and (r.get("token_tries") or 1) == 1 \
+        and not r.get("refetched") else "ready_after_retry"
     return r
 
 
@@ -136,6 +170,13 @@ async def main() -> None:
         w = await warm_recaptcha(lp)
         log(f"准备完成：店铺 {sub}，购买项 {vid}（{price}円），reCAPTCHA 首个令牌 {w.get('first_token_ms')}ms", tag="drill")
         await shop.evaluate(JS_CART_REMOVE, {"vid": vid})
+        cj = (await fetch_json(shop, "/cart.json")).get("data") or {}
+        others = [ci.get("variation", {}).get("id") for cc in cj.get("carts", [])
+                  if (cc.get("shop") or {}).get("subdomain") == sub for ci in cc.get("cart_items", [])]
+        if others:
+            log(f"这家店的购物车里还有其它商品 {others}：演练会核对并清理同店购物车，结果会受影响。"
+                f"请先在浏览器里清空这家店的购物车再运行", tag="drill")
+            return
 
         plan = [("warmup", "follow-warm")]
         for i in range(a.reps):
@@ -170,7 +211,8 @@ async def main() -> None:
             ok = [r for r in rs if r["result"].startswith("ready")]
             row = {"n": len(rs), "ok": len(ok),
                    "retry": sum(r["result"] == "ready_after_retry" for r in rs),
-                   "fail": sum(r["result"] == "fail" for r in rs), "timeout": sum(r["result"] == "timeout" for r in rs)}
+                   "fail": sum(r["result"] == "fail" for r in rs), "timeout": sum(r["result"] == "timeout" for r in rs),
+                   "cf": sum(r["result"] == "cf_challenge" for r in rs)}
             for k in ("add_done", "ready"):
                 xs = [r[k] for r in ok if r.get(k) is not None]
                 if xs:
@@ -183,7 +225,8 @@ async def main() -> None:
             row["last"] = {k: {"count": len(m), "median_margin": round(statistics.median(m))} for k, m in lasts.items()}
             summ[v] = row
             fmt = lambda x: f"{x['p50']:5} / {x['p95']:5} / ±{x['spread']:<4}" if x else "-"   # noqa: E731
-            log(f"{v:12} 就绪 {row['ok']}/{row['n']}（页面内重试后就绪 {row['retry']}，失败 {row['fail']}，超时 {row['timeout']}）"
+            log(f"{v:12} 就绪 {row['ok']}/{row['n']}（重试后就绪 {row['retry']}，失败 {row['fail']}，超时 {row['timeout']}，"
+                f"遇到验证 {row['cf']}）"
                 f"  加购完成 P50/P95/差 {fmt(row.get('add_done'))}  可以提交 {fmt(row.get('ready'))}"
                 f"  最后完成 {row['last']}", tag="drill")
         out["summary"] = summ

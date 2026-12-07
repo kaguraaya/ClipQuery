@@ -46,6 +46,7 @@ class CheckoutResult:
     retryable: bool = False   # 可以安全重试（确定没有锁单）：例如网络错误、错误页、提交被拒绝
     page: object = field(default=None, repr=False)   # 结果所在的浏览器标签页（锁单后用来观察支付是否完成）
     t0: float = 0.0           # 本次结算开始的 perf_counter（timings 都是相对它的毫秒数）
+    submitted: bool = False   # 已经发出过订单提交（之后的 NEED_HUMAN = 结果不明确，服务器可能已受理）
 
 
 def make_marker(T: dict, t0: float):
@@ -468,7 +469,8 @@ async def _goto_step3_once(page, uuid, cfg, route, profile, mark, token) -> tupl
     c = classify(page.url)
     if c:
         return CheckoutResult(c, page.url, f"{route} 被重定向", {}), ""
-    ok, why = await _confirm_ready(page)
+    # 4xx/5xx 的页面不会自己变成确认页：看一眼就判定，不要等满 6 秒（503 页面不一定有可识别的标题）
+    ok, why = await _confirm_ready(page, wait_s=0.0 if (status or 0) >= 400 else 6.0)
     if ok:
         return None, ""
     if status and status >= 500:
@@ -493,6 +495,8 @@ def verdict_stop(verdict: str, url: str, T: dict) -> CheckoutResult | None:
     """购物车核对结论 → 是否必须在提交前停下。只有「核对一致」(ok/refresh) 才允许提交：
     abort = 购物车与预期不符（可能被抢走 / 混入其它购买项）；
     unverified = 购物车读不到、无法确认 → 不提交（还没提交任何东西，可以安全重试）。"""
+    if verdict.startswith("soldout"):      # 预期的商品不在购物车：被别人买走 / 售罄 → 本次结束，不重试
+        return CheckoutResult(FAILED, url, verdict, T, retryable=False)
     if verdict.startswith("abort"):
         return CheckoutResult(ABORTED, url, verdict, T)
     if verdict.startswith("unverified"):
@@ -529,13 +533,13 @@ async ({src}) => {
 JS_FAST_PREPARE = """
 async ({uuid, payment, csrf, siteKey, action}) => {
   const t0 = performance.now();
+  let stTries = 0, tokTries = 1, stErrs = [];   // 放在 try 外面：出错时也能报告原始错误和尝试次数
   try {
     const g = window.grecaptcha && window.grecaptcha.enterprise;
     if (!g) return {ok: false, err: 'recaptcha 未加载'};
     const tokOnce = () => Promise.race([
         new Promise((res, rej) => g.ready(() => g.execute(siteKey, {action}).then(res, rej))),
         new Promise((_, rej) => setTimeout(() => rej(new Error('reCAPTCHA 令牌超时 8s')), 8000))]);
-    let tokTries = 1;
     const tokP = tokOnce().catch(() => { tokTries++; return tokOnce(); })   // 失败/超时再生成一次
       .then(t => ({t, ms: performance.now() - t0}));
     const meta = document.querySelector('meta[name="csrf-token"]');
@@ -543,25 +547,36 @@ async ({uuid, payment, csrf, siteKey, action}) => {
                                       uuid, 'order[payment_type]': payment});
     // 取确认页：每次 6 秒超时；网络错误 / 5xx / 429 / 页面里没有订单表单时重试，最多 3 次
     // （只是读取确认页，不会下单，可以放心重试）
+    // 正常情况下 step3 直接返回确认页（200）。售罄 / 购物车被清空时服务器会跳转到购物车（另一个域名），
+    // 浏览器的 fetch 跟随跨域跳转会报 "Failed to fetch"——这时下一次改成不跟随跳转，直接确认「被跳走了」，
+    // 不再白白重试几秒。
+    let manual = false;
     const post = () => {
       const ac = new AbortController(); const tm = setTimeout(() => ac.abort(), 6000);
-      return fetch('/checkout/step3', {method: 'POST', body, credentials: 'include', signal: ac.signal})
-        .then(async r => ({url: r.url, status: r.status, html: await r.text(), ms: performance.now() - t0}))
+      return fetch('/checkout/step3', {method: 'POST', body, credentials: 'include', signal: ac.signal,
+                                       redirect: manual ? 'manual' : 'follow'})
+        .then(async r => r.type === 'opaqueredirect'
+              ? {url: '(跳转)', status: 302, html: '', redirected: true, ms: performance.now() - t0}
+              : {url: r.url, status: r.status, html: await r.text(), ms: performance.now() - t0})
         .finally(() => clearTimeout(tm));
     };
-    let stTries = 0;
     const stP = (async () => {
       let last = null;
       for (let i = 0; i < 3; i++) {
         stTries = i + 1;
         try {
           const r = await post();
+          if (r.redirected) return r;
           const bad = r.status >= 500 || r.status === 429 ||
                       (r.status === 200 && !r.html.includes('recaptcha-form') && !(r.url.includes('/cart') || r.url.includes('sign_in')));
           if (!bad) return r;
           last = r;
-        } catch (e) { last = e; }
-        await new Promise(res => setTimeout(res, 250 * (i + 1)));
+          stErrs.push(`status ${r.status}`);
+        } catch (e) {
+          last = e; stErrs.push(String(e).slice(0, 80));
+          if (e && e.name === 'TypeError' && !manual) { manual = true; continue; }   // 可能是跨域跳转：马上用不跟随方式再问一次
+        }
+        if (i < 2) await new Promise(res => setTimeout(res, 250 * (i + 1)));   // 最后一次失败后不再空等
       }
       if (last instanceof Error) throw last;
       return last;
@@ -570,7 +585,8 @@ async ({uuid, payment, csrf, siteKey, action}) => {
     const doc = new DOMParser().parseFromString(st.html, 'text/html');
     const f = doc.querySelector('form.recaptcha-form');
     if (!f) return {ok: false, err: `确认页没有订单表单（status ${st.status}，试了 ${stTries} 次）`, url: st.url,
-                    status: st.status, step3Ms: Math.round(st.ms), tokenMs: Math.round(tok.ms)};
+                    status: st.status, step3Ms: Math.round(st.ms), tokenMs: Math.round(tok.ms), stTries, stErrs,
+                    toCart: st.url.includes('/cart') || !!st.redirected};
     if ((f.dataset.siteKey && f.dataset.siteKey !== siteKey) || (f.dataset.action && f.dataset.action !== action))
       return {ok: false, err: `reCAPTCHA 参数已变化 ${f.dataset.siteKey} ${f.dataset.action}`};
     const pairs = [];
@@ -589,7 +605,7 @@ async ({uuid, payment, csrf, siteKey, action}) => {
             amount: amt ? Number(amt[1]) : null, step3Ms: Math.round(st.ms), tokenMs: Math.round(tok.ms),
             stTries, tokTries, totalMs: Math.round(performance.now() - t0)};
   } catch (e) {
-    return {ok: false, err: String(e), stTries, totalMs: Math.round(performance.now() - t0)};
+    return {ok: false, err: String(e), stTries, tokTries, stErrs, totalMs: Math.round(performance.now() - t0)};
   }
 }
 """
@@ -817,6 +833,30 @@ async def _after_create(page, T: dict, amount: int | None, cfg: Config | None = 
     return CheckoutResult(SUCCESS if ok else NEED_HUMAN, page.url, f"确认后的页面已保存为 {p.name}", T, amount)
 
 
+def cart_verdict(res: dict, expected: dict) -> str:
+    """购物车核对结论（正式流程和演练共用）：按购买项 ID + 数量核对，不是只看金额。
+    ok = 一致；refresh = 修正后一致（需要重新取确认页刷新金额）；soldout = 预期的商品不在了；
+    abort = 有移除不掉的其它商品等；unverified = 读不到。"""
+    if res.get("verified") is False:
+        return f"unverified: 购物车连续读取失败（{str(res.get('error', ''))[:60]}），无法确认内容"
+    if not res.get("clean"):
+        missing = [v for v in expected if v not in {str(i["vid"]) for i in res.get("after", [])}]
+        if missing:
+            return f"soldout: {missing} 不在购物车（已被别人买走或售罄）"
+        return f"abort: 购物车与预期不符 {res.get('after')}（预期 {expected}）"
+    return "refresh" if res.get("changed") else "ok"
+
+
+def amount_stop(amount, expected_total, cfg, url: str, T: dict) -> CheckoutResult | None:
+    """金额核对（正式流程和演练共用）：读不到金额 = 无法核对 → 不提交（可重试）；超出范围 = 中止。"""
+    if amount is None:
+        return CheckoutResult(FAILED, url, "确认页金额读取失败，无法核对（未提交）", T, None, retryable=True)
+    bad = _amount_bad(amount, expected_total, cfg)
+    if bad:
+        return CheckoutResult(ABORTED, url, bad, T, amount)
+    return None
+
+
 def _pre_lock(cfg: Config | None) -> bool:
     """银行卡（ucc）在点 pixiv 支付确认之前不会锁单，商品还在购物车里：提交结果不明确时可以安全地重走结算。"""
     return bool(cfg and cfg.payment_type == "ucc" and cfg.checkout_retries > 0)
@@ -835,13 +875,28 @@ async def _fast_path(page, shop_uuid, cfg, *, tag, T, t0, token, expected_total,
     """返回 CheckoutResult；返回 None 表示快速路线走不通，需要退回普通路线（此时尚未下单）。"""
     mark = make_marker(T, t0)
 
-    prep = await fast_prepare(page, shop_uuid, cfg.payment_type, token)
+    prep_t = asyncio.ensure_future(fast_prepare(page, shop_uuid, cfg.payment_type, token))
+    if pre_create:
+        # 购物车核对通常比确认页数据先出结论：如果它已经确定「商品不在购物车 / 购物车不对」，
+        # 不必再等确认页（售罄时确认页请求可能要失败重试好几秒）——立刻结束，尽早回到监控。
+        ver_t = asyncio.ensure_future(pre_create())
+        await asyncio.wait({prep_t, ver_t}, return_when=asyncio.FIRST_COMPLETED)
+        if ver_t.done() and not prep_t.done() and not ver_t.exception():
+            v = ver_t.result()
+            if v.startswith(("soldout", "abort")):
+                mark("cart_check_wait")
+                prep_t.add_done_callback(lambda t: t.cancelled() or t.exception())   # 后台读确认页，结果不再需要
+                return verdict_stop(v, page.url, T)
+    prep = await prep_t
     mark("fast_prepare")
+    T["fast_tries"] = f"{prep.get('stTries', 1)}/{prep.get('tokTries', 1)}"
+    if not prep.get("ok") and prep.get("toCart"):     # 确认页跳回购物车：多半是刚售罄，退回普通路线也没用
+        return CheckoutResult(FAILED, page.url, f"确认页被跳转走（回购物车，可能刚售罄）{prep.get('stErrs') or ''}", T,
+                              retryable=True)
     if not prep.get("ok"):
-        log(f"快速路线准备失败：{prep.get('err')}，退回普通路线", tag=tag)
+        log(f"快速路线准备失败：{prep.get('err')} {prep.get('stErrs') or ''}，退回普通路线", tag=tag)
         return None
     T["fast_step3_ms"], T["fast_token_ms"] = prep.get("step3Ms"), prep.get("tokenMs")
-    T["fast_tries"] = f"{prep.get('stTries', 1)}/{prep.get('tokTries', 1)}"
     if pre_create:
         verdict = await pre_create()
         mark("cart_check_wait")
@@ -854,16 +909,16 @@ async def _fast_path(page, shop_uuid, cfg, *, tag, T, t0, token, expected_total,
             if not prep.get("ok"):
                 return None
     amount = prep.get("amount")
-    bad = _amount_bad(amount, expected_total, cfg)
-    if bad:
-        return CheckoutResult(ABORTED, page.url, bad, T, amount)
+    stop_r = amount_stop(amount, expected_total, cfg, page.url, T)
+    if stop_r:
+        return stop_r
     if stop:
         return CheckoutResult(READY, page.url,
                               f"dry-run（快速路线）：订单字段 {len(prep['pairs'])} 个与令牌已就绪，未提交", T, amount)
     if not cfg.auto_click_create:
         return None   # 需要人工点击：退回普通路线显示确认页
     log(f"快速提交订单（金额 {amount} 円；只提交一次）", tag=tag)
-    res = await _submit_create(page, cfg, T, mark, prep["action"], prep["pairs"], amount, "fast-create-timeout")
+    res = await _submit_create_flag(page, cfg, T, mark, prep["action"], prep["pairs"], amount, "fast-create-timeout")
     res.detail = "[快速路线] " + res.detail
     return res
 
@@ -880,6 +935,12 @@ async def _submit_create(page, cfg, T, mark, action, pairs, amount, snap_name) -
                               retryable=_pre_lock(cfg))
     mark("create")
     return await _after_create(page, T, amount, cfg, status, mark=mark)
+
+
+async def _submit_create_flag(*a, **k) -> CheckoutResult:
+    r = await _submit_create(*a, **k)
+    r.submitted = True
+    return r
 
 
 async def run_checkout(page, shop_uuid: str, cfg: Config, *, tag: str = "checkout",
@@ -904,15 +965,17 @@ async def run_checkout(page, shop_uuid: str, cfg: Config, *, tag: str = "checkou
         asyncio.ensure_future(launchpad_banner(page, "发现有货，正在结算…"))   # 不等它
         res = await _fast_path(page, shop_uuid, cfg, tag=tag, T=T, t0=t0, token=token,
                                expected_total=expected_total, pre_create=pre_create, stop=stop)
+        if res is not None and res.status == FAILED and "未成交" in res.detail:
+            # 服务器明确拒绝（回到结算步骤 / 仍是确认页）= 没有成交，可以安全地再试一次。
+            # 先在同一页面里重新取确认页 + 新令牌（约 0.2s）：如果此时已被跳回购物车（刚售罄）马上就知道，
+            # 不必整页跳转（约 1.3s）才发现。取不到时才退回普通路线。
+            log("快速提交被服务器拒绝（未成交），重新取确认页再试一次", tag=tag)
+            res = await _fast_path(page, shop_uuid, cfg, tag=tag, T=T, t0=t0, token=None,
+                                   expected_total=expected_total, pre_create=None, stop=stop)
+            pre_create = None
         if res is not None:
-            # 服务器明确拒绝（回到结算步骤 / 仍是确认页）时没有成交，可以安全地用普通路线再试一次
-            if res.status == FAILED and "未成交" in res.detail:
-                log("快速提交被服务器拒绝（未成交），改用普通路线再试一次", tag=tag)
-                pre_create = None
-            else:
-                return done(res)
-        else:
-            pre_create = None if "cart_check_wait" in T else pre_create
+            return done(res)
+        pre_create = None if "cart_check_wait" in T else pre_create
 
     r = await goto_step3(page, shop_uuid, cfg, route, profile, T, t0, token)
     if r:
@@ -931,9 +994,9 @@ async def run_checkout(page, shop_uuid: str, cfg: Config, *, tag: str = "checkou
                 return done(r)
 
     amount = await read_amount(page)
-    bad = _amount_bad(amount, expected_total, cfg)
-    if bad:
-        return done(CheckoutResult(ABORTED, page.url, bad, T, amount))
+    stop_r = amount_stop(amount, expected_total, cfg, page.url, T)
+    if stop_r:
+        return done(stop_r)
 
     if stop:
         return done(CheckoutResult(READY, page.url, "dry-run：已停在最终确认页，未点击确认订单", T, amount))
@@ -963,8 +1026,12 @@ async def run_checkout(page, shop_uuid: str, cfg: Config, *, tag: str = "checkou
     except Exception as e:
         mark("create")
         p = await snapshot(page, "create-timeout")
-        return done(CheckoutResult(NEED_HUMAN, page.url,
-                                   f"提交后未检测到跳转（{type(e).__name__}），快照 {p.name}", T, amount,
-                                   retryable=_pre_lock(cfg)))
+        r = done(CheckoutResult(NEED_HUMAN, page.url,
+                                f"提交后未检测到跳转（{type(e).__name__}），快照 {p.name}", T, amount,
+                                retryable=_pre_lock(cfg)))
+        r.submitted = True
+        return r
     mark("create")
-    return done(await _after_create(page, T, amount, cfg, status, mark=mark))
+    r = done(await _after_create(page, T, amount, cfg, status, mark=mark))
+    r.submitted = True
+    return r
