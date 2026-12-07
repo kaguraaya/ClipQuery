@@ -159,6 +159,7 @@ class Bot:
         self.pay_page = None              # 预热 pixiv 支付页资源用的标签页
         self.moments: list[dict] = []     # 每次下单的 5 个关键时间点
         self.last_add: dict = {}           # 最近一次浏览器加购的结果（用来打「加购请求发出」的点）
+        self.sale_lags: list[dict] = []    # 发现有货的时刻相对计划开售时刻（ms）
 
     def spawn(self, coro) -> asyncio.Task:
         t = asyncio.create_task(coro)
@@ -668,6 +669,24 @@ class Bot:
                 f"最坏检测延迟 ≤ {(det.recv - det.neg_sent) * 1000:.0f}ms", tag=tag)
         if self.drill_until:
             log(f"（演练）模拟开售 → 发现有货：{(det.recv - self.drill_until) * 1000:.0f}ms", tag=tag)
+        if cfg.window_start and not self.drill:
+            # 和计划开售时刻对比（NTP 校准后的时间）：如果开售之后的轮询仍显示无货，说明商品接口/开售切换本身有延迟，
+            # 这段时间靠提高轮询频率也追不回来——用来判断要不要做「到点直接加购」
+            sale = cfg.window_start.timestamp()
+            now_perf, now_wall = time.perf_counter(), self.clock.now()
+
+            def rel_sale(perf: float) -> float:
+                return (now_wall - (now_perf - perf) - sale) * 1000
+            parts = []
+            if det.neg_sent:
+                parts.append(f"上一次「无货」轮询发出 {rel_sale(det.neg_sent):+.0f}ms")
+            parts.append(f"「有货」轮询发出 {rel_sale(det.sent):+.0f}ms，收到 {rel_sale(det.recv):+.0f}ms")
+            msg = "距计划开售时刻：" + "，".join(parts)
+            log(msg, tag=tag)
+            tl.mark("对照计划开售时刻", msg[8:], at=det.recv, quiet=True)
+            self.sale_lags.append({"item": [s.cfg.id for s, _ in picks],
+                                   "neg_sent": round(rel_sale(det.neg_sent)) if det.neg_sent else None,
+                                   "pos_sent": round(rel_sale(det.sent)), "pos_recv": round(rel_sale(det.recv))})
 
         async with shop.lock:
             http_checkout = self.caps["checkout"] and self.caps["token"]

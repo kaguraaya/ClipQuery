@@ -533,7 +533,7 @@ async ({src}) => {
 """
 
 JS_FAST_PREPARE = """
-async ({uuid, payment, csrf, siteKey, action, maxTries}) => {
+async ({uuid, payment, csrf, siteKey, action, maxTries, tokenMode}) => {
   const t0 = performance.now();
   const MAX = maxTries || 3;      // 取确认页最多尝试几次（提前取确认页的实验只试 1 次：没取到就等加购完成再取）
   let stTries = 0, tokTries = 1, stErrs = [];   // 放在 try 外面：出错时也能报告原始错误和尝试次数
@@ -543,8 +543,23 @@ async ({uuid, payment, csrf, siteKey, action, maxTries}) => {
     const tokOnce = () => Promise.race([
         new Promise((res, rej) => g.ready(() => g.execute(siteKey, {action}).then(res, rej))),
         new Promise((_, rej) => setTimeout(() => rej(new Error('reCAPTCHA 令牌超时 8s')), 8000))]);
-    const tokP = tokOnce().catch(() => { tokTries++; return tokOnce(); })   // 失败/超时再生成一次
-      .then(t => ({t, ms: performance.now() - t0}));
+    // tokenMode：new = 本次自己生成一个令牌（默认）；share-new = 生成并存起来；share = 用存起来的那个（没有就生成）。
+    // 同一次下单尝试里的多次「提前取确认页」共用一个令牌，避免短时间内反复调用 reCAPTCHA。令牌只能用一次，
+    // 每次下单尝试的第一次调用必须用 new / share-new。
+    const mk = () => tokOnce().catch(() => { tokTries++; return tokOnce(); })   // 失败/超时再生成一次
+      .then(t => ({t, done: performance.now()}));
+    let tokRaw = null, tokShared = false;
+    if (tokenMode === 'share' && window.__bpTok && performance.now() - window.__bpTok.at < 90000) {
+      tokRaw = window.__bpTok.p; tokShared = true;
+    } else {
+      tokRaw = mk();
+      if (tokenMode === 'share' || tokenMode === 'share-new') {
+        const rec = {p: tokRaw, at: performance.now()};
+        window.__bpTok = rec;
+        tokRaw.catch(() => { if (window.__bpTok === rec) window.__bpTok = null; });
+      }
+    }
+    const tokP = tokRaw.then(x => ({t: x.t, ms: Math.max(0, x.done - t0)}));
     const meta = document.querySelector('meta[name="csrf-token"]');
     const body = new URLSearchParams({authenticity_token: csrf || (meta ? meta.content : ''),
                                       uuid, 'order[payment_type]': payment});
@@ -641,7 +656,7 @@ async ({uuid, payment, csrf, siteKey, action, maxTries}) => {
       st3[k2] = typeof v === 'number' ? Math.round(v) : v;
     return {ok: true, pairs, action: pr.action,
             amount: amt ? Number(amt[1]) : null, step3Ms: Math.round(st.ms), tokenMs: Math.round(tok.ms),
-            stTries, tokTries, st3, totalMs: Math.round(performance.now() - t0)};
+            stTries, tokTries, tokShared, st3, totalMs: Math.round(performance.now() - t0)};
   } catch (e) {
     return {ok: false, err: String(e), stTries, tokTries, stErrs, totalMs: Math.round(performance.now() - t0)};
   }
@@ -696,11 +711,12 @@ async def recaptcha_token(page) -> dict:
         return {"ok": False, "err": repr(e)}
 
 
-async def fast_prepare(page, uuid: str, payment_type: str, csrf: str | None, max_tries: int = 3) -> dict:
+async def fast_prepare(page, uuid: str, payment_type: str, csrf: str | None, max_tries: int = 3,
+                       token_mode: str = "new") -> dict:
     try:
         return await page.evaluate(JS_FAST_PREPARE, {"uuid": uuid, "payment": payment_type, "csrf": csrf,
                                                      "siteKey": RECAPTCHA_SITE_KEY, "action": RECAPTCHA_ACTION,
-                                                     "maxTries": max_tries})
+                                                     "maxTries": max_tries, "tokenMode": token_mode})
     except Exception as e:      # 页面崩溃/被跳走：退回普通路线
         return {"ok": False, "err": f"页面异常 {e!r}"[:200]}
 

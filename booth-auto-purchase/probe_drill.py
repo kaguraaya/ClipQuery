@@ -11,9 +11,9 @@
   manual-warm   加购后不跟随跳转（现在的默认），连接是热的
   follow-cold   跟随跳转，开始前浏览器到店铺/结算域名闲置 --idle 秒（没有保活时的情况）
   manual-cold   不跟随跳转 + 闲置
-  early-warm    （实验）不跟随跳转 + 加购请求发出 --early-delay 毫秒后就开始取确认页和令牌，不等加购完成；
-                如果服务器处理确认页时商品还没进购物车（拿不到订单表单/金额），退回加购完成后再取一次。
-                记录命中率：命中 = 省掉「等加购完成」那一段
+  early-warm    （实验）不跟随跳转 + 加购请求发出后 --early-delays 毫秒（可以给几个，如 30 90）各试一次取确认页，
+                不等加购完成；第一个拿到订单表单和金额的就用（命中）。加购完成时还没命中就不再试，
+                改为加购完成后正常取一次。所有尝试共用一个 reCAPTCHA 令牌（第一次尝试时开始生成）。
 先跑一轮热身（不计入），之后每轮按随机顺序把各做法各跑一次，共 --reps 轮。
 
 报告：每种做法的成功数、P50、P95、P95−P50、失败/超时，以及并行三项里最后完成的是谁、比倒数第二晚多少；
@@ -79,7 +79,8 @@ def pct(xs, q):
     return xs[min(len(xs) - 1, int(round(q * (len(xs) - 1))))]
 
 
-async def one(shop, lp, cfg, uuid, vid, price, csrf, variant: str, idle: float, early_delay: float = 60) -> dict:
+async def one(shop, lp, cfg, uuid, vid, price, csrf, variant: str, idle: float,
+              early_delays: list[float] | None = None) -> dict:
     manual = variant.startswith(("manual", "early"))
     early = variant.startswith("early")
     r: dict = {"variant": variant}
@@ -93,22 +94,36 @@ async def one(shop, lp, cfg, uuid, vid, price, csrf, variant: str, idle: float, 
             pass
         await asyncio.sleep(0.5)
 
-    async def prep(max_tries: int = 3):
-        p = await fast_prepare(lp, uuid, cfg.payment_type, csrf, max_tries=max_tries)
+    async def prep(max_tries: int = 3, token_mode: str = "new"):
+        p = await fast_prepare(lp, uuid, cfg.payment_type, csrf, max_tries=max_tries, token_mode=token_mode)
         return p, time.perf_counter()
 
     t0 = time.perf_counter()                          # = 收到「有货」响应
     add_task = asyncio.ensure_future(asyncio.wait_for(shop.evaluate(JS_CART_ADD, {"vid": vid, "manual": manual}), 15))
-    early_task = None
+    early_tasks: list = []
+    sched = None
     if early:
-        await asyncio.sleep(early_delay / 1000)
-        early_task = asyncio.ensure_future(prep(max_tries=1))     # 只试一次：没取到就等加购完成再取
-        r["early_delay"] = early_delay
+        delays = sorted(early_delays or [60])
+        r["early_delays"] = delays
+
+        async def scheduler():
+            for i, d in enumerate(delays):
+                wait = t0 + d / 1000 - time.perf_counter()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                if add_task.done():
+                    break                             # 加购已经完成：不再提前试，交给正常流程
+                # 只试一次、不跟随跳转：没取到就算了；第一次尝试开始生成令牌，之后的共用它
+                early_tasks.append((d, asyncio.ensure_future(prep(max_tries=1,
+                                                                  token_mode="share-new" if i == 0 else "share"))))
+        sched = asyncio.ensure_future(scheduler())
     try:
         add = await add_task
     except Exception as e:
-        if early_task:
-            early_task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        if sched:
+            sched.cancel()
+        for _, t in early_tasks:
+            t.add_done_callback(lambda t: t.cancelled() or t.exception())
         return {**r, "result": "timeout" if isinstance(e, asyncio.TimeoutError) else "fail", "err": repr(e)[:100]}
     t_add = time.perf_counter()
     r["add_sent"] = round((t_add - t0) * 1000 - (add.get("ms") or 0))
@@ -148,15 +163,18 @@ async def one(shop, lp, cfg, uuid, vid, price, csrf, variant: str, idle: float, 
         return res, time.perf_counter()
 
     async def prep_main():
-        if not early_task:
+        if not early:
             return await prep()
-        p, t = await early_task
-        if p.get("ok") and p.get("amount") is not None:
-            r["early"] = "hit"                       # 提前取到的确认页里已经有这件商品
-            return p, t
-        r["early"] = "miss"                          # 服务器处理时商品还没进购物车：加购完成后再取一次
-        r["early_miss"] = (p.get("err") or "")[:60]
-        return await prep()
+        await sched
+        misses = []
+        for d, task in early_tasks:
+            p, t = await task
+            if p.get("ok") and p.get("amount") is not None:
+                r["early"], r["early_hit_at"], r["early_tries"] = "hit", d, len(misses) + 1   # 提前取到的确认页里已经有这件商品
+                return p, t
+            misses.append(d)
+        r["early"], r["early_tries"] = "miss", len(misses)   # 都没命中（或加购太快、没来得及试）：加购完成后再取一次
+        return await prep(token_mode="share" if early_tasks else "new")
     try:
         (ens, t_cart), (p, t_prep) = await asyncio.wait_for(asyncio.gather(cart(), prep_main()), 20)
     except Exception as e:
@@ -220,7 +238,8 @@ async def main() -> None:
     ap.add_argument("--reps", type=int, default=5, help="每种做法计入结果的次数")
     ap.add_argument("--idle", type=float, default=25, help="cold 做法开始前闲置的秒数")
     # nargs="+"：Windows 的 cmd 会把逗号当成参数分隔符，「a,b」到 Python 这里可能变成两个参数，两种写法都接受
-    ap.add_argument("--early-delay", type=float, default=60, help="early-warm：加购发出后多少毫秒开始取确认页")
+    ap.add_argument("--early-delays", "--early-delay", nargs="+", default=["30", "90"],
+                    help="early-warm：加购发出后第几毫秒各试一次取确认页，空格或逗号分隔，如 30 90")
     ap.add_argument("--variants", nargs="+", default=list(DEFAULT_VARIANTS),
                     help=f"要对比的做法，空格或逗号分隔，可选：{' '.join(ALL)}")
     a = ap.parse_args()
@@ -232,6 +251,10 @@ async def main() -> None:
     if bad:
         ap.error(f"不认识的做法 {bad}，可选：{' '.join(ALL)}")
     variants = list(dict.fromkeys(asked))
+    try:
+        early_delays = sorted({float(v) for x in a.early_delays for v in str(x).split(",") if v.strip()})
+    except ValueError:
+        ap.error("--early-delays 要写数字（毫秒），如 30 90")
     pw, browser, ctx = await connect(cfg.cdp_url)
     shop = lp = None
     vid = None
@@ -275,7 +298,7 @@ async def main() -> None:
         log(f"共 {len(plan)} 次演练（含 1 次热身），预计约 {est / 60:.0f} 分钟；不会提交订单", tag="drill")
         for rnd, v in plan:
             try:
-                r = await one(shop, lp, cfg, uuid, vid, price, csrf, v, a.idle, a.early_delay)
+                r = await one(shop, lp, cfg, uuid, vid, price, csrf, v, a.idle, early_delays)
             except Exception as e:
                 r = {"variant": v, "result": "fail", "err": repr(e)[:120]}
             try:
@@ -288,7 +311,7 @@ async def main() -> None:
                 f"可以提交 {r.get('ready')}ms  {r.get('branches', '')}"
                 f"{'  最后：' + r['last'] + ' +' + str(r['last_margin']) + 'ms' if r.get('last') else ''}"
                 f"{'  确认页 ' + str(r['st3']['seg']) + (' 新连接' if r['st3'].get('newConn') else '') if r.get('st3') else ''}"
-                f"{'  提前取确认页：' + ('命中' if r['early'] == 'hit' else '未命中') if r.get('early') else ''}"
+                f"{'  提前取确认页：' + ('命中@' + str(r.get('early_hit_at')) + 'ms' if r['early'] == 'hit' else '未命中') if r.get('early') else ''}"
                 f"{'  往返(到服务器) ' + str(r['rtt']['origin'].get('ttfb')) + 'ms' if (r.get('rtt') or {}).get('origin') else ''}"
                 f"{'  ' + r['err'] if r.get('err') else ''}", tag="drill")
             if rnd != "warmup":
@@ -335,8 +358,14 @@ async def main() -> None:
             if srv:
                 row["server_est"] = {"p50": round(statistics.median(srv)), "p95": pct(srv, 0.95)}
             if any(r.get("early") for r in rs):
+                hits_at: dict = {}
+                for r in rs:
+                    if r.get("early") == "hit":
+                        hits_at[r["early_hit_at"]] = hits_at.get(r["early_hit_at"], 0) + 1
                 row["early"] = {"hit": sum(r.get("early") == "hit" for r in rs),
-                                "miss": sum(r.get("early") == "miss" for r in rs), "delay": rs[0].get("early_delay")}
+                                "miss": sum(r.get("early") == "miss" for r in rs),
+                                "delays": rs[0].get("early_delays"), "hit_at": hits_at,
+                                "extra_requests": sum(r.get("early_tries", 0) - (r.get("early") == "hit") for r in rs)}
             summ[v] = row
             fmt = lambda x: f"{x['p50']:5} / {x['p95']:5} / ±{x['spread']:<4}" if x else "-"   # noqa: E731
             log(f"{v:12} 就绪 {row['ok']}/{row['n']}（重试后就绪 {row['retry']}，失败 {row['fail']}，超时 {row['timeout']}，"
@@ -354,7 +383,8 @@ async def main() -> None:
                        if row.get("server_est") else ""), tag="drill")
             if row.get("early"):
                 e = row["early"]
-                log(f"{'':12} 提前取确认页（加购发出后 {e['delay']}ms）：命中 {e['hit']} 次，未命中 {e['miss']} 次", tag="drill")
+                log(f"{'':12} 提前取确认页（加购发出后 {e['delays']}ms 各试一次）：命中 {e['hit']} 次 {e['hit_at']}，"
+                    f"未命中 {e['miss']} 次；没用上的额外确认页请求共 {e['extra_requests']} 个", tag="drill")
         out["summary"] = summ
         best = min((v for v in summ if summ[v].get("ready")),
                    key=lambda v: (-summ[v]["ok"], summ[v]["ready"]["p95"], summ[v]["ready"]["spread"]), default=None)

@@ -125,6 +125,12 @@ cross_origin 852~937 < skip_step2 1.5~1.66s < standard ≈2.05s。程序用的�
      没命中（商品还没进去）只试一次、不跟随跳转，立刻改为加购完成后再取，几乎不多花时间。
      本地模拟：命中时「可以提交」从约 440ms 降到约 280ms；未命中与原来相同。
 
+   第四轮实测（每组 10 次）：到 BOOTH 服务器的往返只有约 78ms，**服务器生成确认页约 270~340ms**（P95 550~650ms），
+   换线路省不掉。提前取确认页：等 30ms 命中 6/10（没命中的正好是加购慢的那几次），命中时就绪中位约 410ms，对照约 510ms；
+   等 80ms 命中 10/10，但只提前了约 40ms，收益小。两轮合计 early 逐轮快 14/20（p≈0.12），有希望但还不算证实。
+   下一轮改成**分档提前**：例如第 30ms、90ms 各试一次（只试一次、不跟随跳转），第一个命中的就用；
+   加购完成时还没命中就不再试。所有尝试共用一个 reCAPTCHA 令牌（第一次尝试时开始生成，令牌也因此更早就绪）。
+
    三组各有 1 次 403 验证，集中在第 4~5 轮（连续写操作后的风控），不计入计时。
    并行三项里**确认页数据 17 次中 16 次最后完成**（中位领先令牌 160ms），所以下一步提速点在确认页这一支，而不是令牌。
 3. **预热 pixiv 支付页**（`pay_prewarm`，默认开）：提前建好到 payment.pixiv.net / recaptcha.net / paypal.com 的连接、
@@ -269,7 +275,7 @@ run.bat probe_checkout --item <测试商品ID> --payment ucc --reps 3
 #    做法：加购后跟随/不跟随跳转 × 浏览器连接热/闲置 --idle 秒。约 5~6 分钟
 run.bat probe_drill --item <测试商品ID> --payment ucc --reps 5 --idle 25
 #    只比其中几种：--variants manual-warm follow-warm（空格或逗号分隔都行）
-#    （实验）提前取确认页：--variants manual-warm early-warm --early-delay 60
+#    （实验）提前取确认页：--variants manual-warm early-warm --early-delays 30 90
 #    warm 做法每轮开始前还会测一次「往返基线」（到 Cloudflare 边缘 / 到 BOOTH 服务器），
 #    用来估算「确认页等响应头」里有多少是服务器生成页面的时间（换网络线路省不掉这部分）
 
