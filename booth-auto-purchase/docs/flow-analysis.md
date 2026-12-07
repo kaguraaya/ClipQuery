@@ -110,6 +110,26 @@ pixiv 支付确认页（`#payment-confirm` 的 `data-props`）：按钮提交 `c
 预计（发现 → 订单已提交）：加购 ≈150~300ms → 确认页数据∥令牌 ≈350~900ms → 提交 → 跳转 commit ≈300~600ms，
 合计约 0.9~1.8s（之前 drill 到就绪 2.0~2.5s 且未提交）。以新的 `--drill` 链路表为准。
 
+## 4.4 下一步提速：能不能不取确认页（step3）直接提交？
+
+现在关键路径上最慢的是「取确认页数据」（你的实测 340~881ms，比令牌 235ms 慢）。抓包里 create 提交的字段：
+
+| 字段 | 来源 | 能否提前知道 |
+|---|---|---|
+| `authenticity_token` | 会话 CSRF（页面 meta） | ✔ 起跳页就有 |
+| `uuid` | 店铺 uuid（商品 JSON） | ✔ |
+| `order[payment_type]`、`order[warehouse_shipping_method]`、`order[save_address]` | 固定 | ✔ |
+| `shipping_address[...]` | 已保存地址（step2 表单） | ✔ 预检时读一次 |
+| `follow_shop`、`commit` | 固定 | ✔ |
+| `g-recaptcha-response` | 官方脚本生成 | ✔ 起跳页预热 |
+| **`amount_of_customer_payment`** | **商品价 + 运费** | ⚠ 运费只在确认页上：抓包里 1000→1770（あんしんBOOTHパック），2800→3000 |
+
+也就是说，只要知道运费，就可以跳过 step3，发现有货后「加购 → 令牌（已预热，约 0.2s）→ 提交」，预计再省 0.3~0.8s。
+需要先实测两件事（银行卡在点 pixiv 确认前不锁单，测试没有风险）：
+1. 金额填错时服务器怎么处理（应该是退回确认页、不成交）→ 决定猜错时的代价；
+2. 用预先读取的字段 + 正确金额直接提交是否被接受。
+运费可以由你在配置里写（商品页上能看到），或者从同店铺的一次预检中学到。这一步打算下一轮做成 `probe_checkout` 的 E7 测试。
+
 ## 5. 待确认
 
 - coban 确认支付页面的完整流程（抓一份从 `coban.pixiv.net/clearance` 到支付完成的包）。

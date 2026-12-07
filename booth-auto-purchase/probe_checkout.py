@@ -295,11 +295,11 @@ async def main() -> None:
                                     "amount": res.amount, "landing": res.url.split("?")[0],
                                     "detail": res.detail[:200]}
                 log(f"E5 {res.status} {res.timings} → {res.url.split('?')[0]}", tag="probe")
-                if res.timings.get("pay_confirm_ms"):
-                    log(f"已自动点击 pixiv 支付确认（{res.timings['pay_confirm_ms']}ms），请看手机发卡行 App："
-                        "确认 = 付款；不想付款就拒绝（不会扣款，订单会自动失效）", tag="probe")
+                if res.status == "LOCKED_PAY_IN_APP":
+                    log(f"🔒 已锁单（点 pixiv 支付确认用了 {res.timings.get('pay_confirm_ms')}ms）：5 分钟内在手机发卡行 App "
+                        "确认 = 付款；不想付款就拒绝或等它超时（不会扣款）", tag="probe")
                 elif cfg.payment_type == "ucc":
-                    log(f"银行卡：{res.detail[:120]}", tag="probe")
+                    log(f"银行卡：{res.status} {res.detail[:160]}", tag="probe")
                 await page.bring_to_front()
                 vid = None  # 已下单，不再移出购物车
     finally:

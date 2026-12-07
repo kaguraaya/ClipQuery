@@ -187,6 +187,10 @@ def _cf(resp: httpx.Response | None) -> str | None:
     return None
 
 
+def parse_trace(txt: str) -> dict:
+    return dict(line.split("=", 1) for line in (txt or "").splitlines() if "=" in line)
+
+
 class HttpEngine:
     def __init__(self, user_agent: str, accept_language: str = "ja,en-US;q=0.9,en;q=0.8",
                  cookies: list[dict] | None = None, proxy: str | None = None, transport=None):
@@ -195,21 +199,42 @@ class HttpEngine:
         self.store = CookieStore()
         if cookies:
             self.store.load_playwright(cookies)
-        self._mk = dict(http2=transport is None, follow_redirects=False, proxy=proxy, transport=transport,
-                        timeout=httpx.Timeout(10.0, connect=5.0),
-                        limits=httpx.Limits(max_connections=50, max_keepalive_connections=20, keepalive_expiry=300),
-                        headers={"User-Agent": user_agent, "Accept-Language": accept_language})
-        self.client = httpx.AsyncClient(**self._mk)
+        self.proxy = proxy
+        self._transport = transport
+        self._headers = {"User-Agent": user_agent, "Accept-Language": accept_language}
+        self.client = self._new_client(keepalive=60)
+        # 监控专用的两条独立连接，轮流使用：一条连接卡住（丢包/节点断流时 HTTP/2 的所有请求会一起卡住）
+        # 时另一条照常工作，卡住的那条单独重建。
+        self.mon = [self._new_client(keepalive=20), self._new_client(keepalive=20)]
         self.resets = 0
 
-    async def reset(self) -> None:
-        """连续网络错误时重建连接池（旧连接可能已被中间网络/节点悄悄断开，复用只会继续超时）。"""
-        old, self.client = self.client, httpx.AsyncClient(**self._mk)
+    def _new_client(self, keepalive: float) -> httpx.AsyncClient:
+        # retries=1：只在「建立连接」失败时重试（请求还没发出去，POST 也安全）
+        # keepalive_expiry 不设太长：代理/NAT 会悄悄断开空闲连接，复用这种连接的第一个请求会一直卡到超时
+        tr = self._transport or httpx.AsyncHTTPTransport(
+            http2=True, retries=1, proxy=self.proxy,
+            limits=httpx.Limits(max_connections=50, max_keepalive_connections=20, keepalive_expiry=keepalive))
+        return httpx.AsyncClient(transport=tr, follow_redirects=False, timeout=httpx.Timeout(10.0, connect=5.0),
+                                 headers=self._headers)
+
+    async def reset(self, lane: int | None = None) -> None:
+        """重建连接（旧连接可能已被中间网络/节点悄悄断开，复用只会继续超时）。lane=None 时全部重建。"""
+        olds = []
+        if lane is None:
+            olds = [self.client, *self.mon]
+            self.client = self._new_client(keepalive=60)
+            self.mon = [self._new_client(keepalive=20), self._new_client(keepalive=20)]
+        else:
+            olds = [self.mon[lane]]
+            self.mon[lane] = self._new_client(keepalive=20)
         self.resets += 1
-        try:
-            await old.aclose()
-        except Exception:
-            pass
+        for old in olds:
+            if self._transport is not None:     # 测试用的模拟 transport 是共用的，不能关
+                continue
+            try:
+                await asyncio.wait_for(old.aclose(), 2)
+            except Exception:
+                pass
 
     @classmethod
     async def from_browser(cls, ctx, page, proxy: str | None = None, transport=None) -> "HttpEngine":
@@ -239,16 +264,21 @@ class HttpEngine:
                     pass
 
     async def close(self) -> None:
-        await self.client.aclose()
+        for c in (self.client, *self.mon):
+            try:
+                await c.aclose()
+            except Exception:
+                pass
 
-    async def request(self, method: str, url: str, *, headers: dict | None = None, auth: bool = True, **kw) -> dict:
+    async def request(self, method: str, url: str, *, headers: dict | None = None, auth: bool = True,
+                      client: httpx.AsyncClient | None = None, **kw) -> dict:
         h = dict(headers or {})
         ck = self.store.header_for(url) if auth else ""
         if ck:
             h["Cookie"] = ck
         t0 = time.perf_counter()
         try:
-            r = await self.client.request(method, url, headers=h, **kw)
+            r = await (client or self.client).request(method, url, headers=h, **kw)
         except Exception as e:
             return {"status": 0, "ms": (time.perf_counter() - t0) * 1000, "error": repr(e), "resp": None}
         ms = (time.perf_counter() - t0) * 1000
@@ -261,12 +291,13 @@ class HttpEngine:
                 "date": r.headers.get("date")}
 
     # ---------------- 监控
-    async def item(self, item_id: int, sub: str | None = None, timeout: float | None = None) -> dict:
+    async def item(self, item_id: int, sub: str | None = None, timeout: float | None = None,
+                   lane: int | None = None) -> dict:
         url = f"https://{sub}.booth.pm/items/{item_id}.json" if sub else f"https://booth.pm/ja/items/{item_id}.json"
         kw = {"timeout": timeout} if timeout else {}
         # 公开接口：不带登录 Cookie（不需要，也避免和浏览器的会话互相影响）
         r = await self.request("GET", url, headers={"Accept": "application/json", "Cache-Control": "no-cache"},
-                               auth=False, **kw)
+                               auth=False, client=self.mon[lane % 2] if lane is not None else None, **kw)
         data = None
         if r["status"] == 200:
             try:
@@ -275,6 +306,12 @@ class HttpEngine:
                 data = None
         r["data"] = data
         return r
+
+    async def trace(self) -> dict:
+        """Cloudflare 的 /cdn-cgi/trace：返回这个客户端的出口 IP、所在地、协议（用来和浏览器对比）。"""
+        r = await self.request("GET", "https://booth.pm/cdn-cgi/trace", auth=False, timeout=8.0)
+        txt = r["resp"].text if r.get("resp") is not None and r["status"] == 200 else ""
+        return parse_trace(txt) | {"status": r["status"], "error": r.get("error", "")}
 
     async def ping(self, url: str) -> dict:
         return await self.request("HEAD", url, headers={"Cache-Control": "no-cache"}, timeout=5.0)
@@ -338,11 +375,17 @@ class HttpEngine:
 
     async def cart_ensure(self, sub: str, expected: dict[str, int], csrf: str) -> dict:
         t0 = time.perf_counter()
-        before, _ = await self.cart_items(sub)
+        before, r0 = await self.cart_items(sub)
+        if r0["status"] != 200:      # 读不到购物车 ≠ 购物车是空的：抛出，让调用方重试
+            raise RuntimeError(f"读取购物车失败 status={r0['status']} {r0.get('error', '')[:60]}")
         fixes = [it for it in before if expected.get(str(it["vid"]), 0) != it["qty"]]
         statuses = await asyncio.gather(*[self.cart_set(sub, it["vid"], expected.get(str(it["vid"]), 0), csrf)
                                           for it in fixes]) if fixes else []
-        after = (await self.cart_items(sub))[0] if fixes else before
+        after = before
+        if fixes:
+            after, r1 = await self.cart_items(sub)
+            if r1["status"] != 200:
+                raise RuntimeError(f"读取购物车失败 status={r1['status']}")
         clean = len(after) == len(expected) and all(expected.get(str(it["vid"]), 0) == it["qty"] for it in after)
         return {"before": before, "after": after, "changed": bool(fixes), "statuses": list(statuses),
                 "clean": clean, "ms": (time.perf_counter() - t0) * 1000}

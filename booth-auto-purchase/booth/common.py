@@ -40,6 +40,7 @@ class ItemCfg:
     id: int
     variation_ids: list[int] = field(default_factory=list)  # 空 = 任意可购买规格
     label: str = ""
+    shop: str = ""        # 可选：店铺子域名。商品还没公开（404）时，用它预先打开店铺页、建好连接
 
 
 @dataclass
@@ -70,6 +71,11 @@ class Config:
     time_sync: bool = True         # 启动时用 NTP 校准时间
     auto_confirm_payment: bool = True   # 银行卡：自动点击 pixiv 支付确认页上的按钮（之后的 3D 验证仍由你在手机上确认）
     config_path: str = ""
+    checkout_retries: int = 3      # 银行卡：锁单（点 pixiv 确认）之前的失败可以安全重试的次数
+    retry_seconds: float = 90.0    # 从发现有货算起，超过这个时间不再重试
+    http_proxy: str = "auto"       # HTTP 引擎的代理：auto = 跟随系统代理（和 Chrome 一样）；none = 直连；或 http://host:port
+    serverchan_sendkey: str = ""   # Server酱（³ 或 Turbo）的 SendKey，留空 = 不用
+    notify_events: list = field(default_factory=lambda: ["all"])   # 哪些事件推送到手机（见 config.example.yaml）
 
 
 def _dt(v: Any) -> datetime | None:
@@ -113,6 +119,9 @@ def load_config(path: str | os.PathLike) -> Config:
                 items += [ItemCfg(id=int(it["id"]), variation_ids=[v], label=f"{label}#{v}") for v in vids]
             else:
                 items.append(ItemCfg(id=int(it["id"]), variation_ids=vids, label=label))
+            for x in items:
+                if x.id == int(it["id"]):
+                    x.shop = str(it.get("shop", "") or "").strip()
     w = raw.get("window", {}) or {}
     poll = raw.get("polling", {}) or {}
     co = raw.get("checkout", {}) or {}
@@ -140,6 +149,11 @@ def load_config(path: str | os.PathLike) -> Config:
         time_sync=bool(raw.get("time_sync", True)),
         auto_confirm_payment=bool(co.get("auto_confirm_payment", True)),
         config_path=str(path),
+        checkout_retries=max(0, int(co.get("retries", 3))),
+        retry_seconds=float(co.get("retry_seconds", 90)),
+        http_proxy=str(raw.get("http_proxy", "auto") or "auto").strip(),
+        serverchan_sendkey=str(nt.get("serverchan_sendkey", "") or "").strip(),
+        notify_events=[str(x) for x in (nt.get("events") or ["all"])],
         discord_webhook=nt.get("discord_webhook", "") or "",
         telegram_bot_token=nt.get("telegram_bot_token", "") or "",
         telegram_chat_id=str(nt.get("telegram_chat_id", "") or ""),
@@ -149,20 +163,85 @@ def load_config(path: str | os.PathLike) -> Config:
 
 # --------------------------------------------------------------------------- notify
 
-async def notify(cfg: Config | None, msg: str) -> None:
-    log(f"NOTIFY: {msg}", tag="notify")
-    if cfg is None:
-        return
+# 事件：started / detected（发现有货）/ locked（已锁单，5 分钟内去 App 确认）/ paid（支付完成）/
+#       result（其它下单结果）/ need_human（需要人工：验证、登录、结果不明确）/ error / info
+_NOTIFY_TASKS: set = set()
+
+
+def serverchan_url(key: str) -> str:
+    """Server酱³ 的 SendKey 形如 sctp<数字>t...，接口是 https://<数字>.push.ft07.com/send/<key>.send；
+    其它（Turbo 版）用 https://sctapi.ftqq.com/<key>.send。"""
+    import re
+    m = re.match(r"^sctp(\d+)t", key)
+    return f"https://{m.group(1)}.push.ft07.com/send/{key}.send" if m else f"https://sctapi.ftqq.com/{key}.send"
+
+
+def _want(cfg: Config, event: str) -> bool:
+    ev = cfg.notify_events or ["all"]
+    return "all" in ev or event in ev
+
+
+async def _send(cfg: Config, msg: str, event: str, title: str) -> None:
     try:
         import httpx
-        async with httpx.AsyncClient(timeout=5) as c:
+        async with httpx.AsyncClient(timeout=8, proxy=resolve_proxy(cfg)) as c:
+            jobs = []
             if cfg.discord_webhook:
-                await c.post(cfg.discord_webhook, json={"content": msg[:1900]})
+                jobs.append(c.post(cfg.discord_webhook, json={"content": msg[:1900]}))
             if cfg.telegram_bot_token and cfg.telegram_chat_id:
-                await c.post(f"https://api.telegram.org/bot{cfg.telegram_bot_token}/sendMessage",
-                             json={"chat_id": cfg.telegram_chat_id, "text": msg[:3900]})
+                jobs.append(c.post(f"https://api.telegram.org/bot{cfg.telegram_bot_token}/sendMessage",
+                                   json={"chat_id": cfg.telegram_chat_id, "text": msg[:3900]}))
+            if cfg.serverchan_sendkey:
+                jobs.append(c.post(serverchan_url(cfg.serverchan_sendkey),
+                                   json={"title": title[:32], "desp": msg, "tags": "BOOTH"}))
+            for r in await asyncio.gather(*jobs, return_exceptions=True):
+                if isinstance(r, Exception):
+                    log(f"通知发送失败（{event}）: {r!r}", tag="notify")
+                elif r.status_code >= 400:
+                    log(f"通知发送失败（{event}）: HTTP {r.status_code} {r.text[:100]}", tag="notify")
     except Exception as e:  # 通知失败不能影响下单
         log(f"通知发送失败: {e!r}", tag="notify")
+
+
+async def notify(cfg: Config | None, msg: str, event: str = "info", title: str = "") -> None:
+    """记录日志并在后台推送（不阻塞下单流程）。程序结束前调用 flush_notify() 等待发送完成。"""
+    log(f"NOTIFY[{event}]: {msg}", tag="notify")
+    if cfg is None or not _want(cfg, event):
+        return
+    if not (cfg.discord_webhook or (cfg.telegram_bot_token and cfg.telegram_chat_id) or cfg.serverchan_sendkey):
+        return
+    t = asyncio.create_task(_send(cfg, msg, event, title or msg.split("\n")[0]))
+    _NOTIFY_TASKS.add(t)
+    t.add_done_callback(_NOTIFY_TASKS.discard)
+
+
+async def flush_notify(timeout: float = 10.0) -> None:
+    if _NOTIFY_TASKS:
+        await asyncio.wait(list(_NOTIFY_TASKS), timeout=timeout)
+
+
+def system_proxy() -> str | None:
+    """系统代理（Windows 读注册表里的「代理服务器」设置，macOS 读系统设置，其它读环境变量）。
+    Chrome 默认走系统代理；HTTP 引擎也走同一个，出口 IP 才一致（Cloudflare 的放行凭证和 IP 绑定）。"""
+    try:
+        import urllib.request
+        px = urllib.request.getproxies()
+    except Exception:
+        return None
+    for k in ("https", "http", "all"):
+        v = px.get(k)
+        if v and v.split("://", 1)[0] in ("http", "https"):
+            return v
+    return None
+
+
+def resolve_proxy(cfg: Config | None) -> str | None:
+    v = (cfg.http_proxy if cfg else "auto") or "auto"
+    if v.lower() in ("none", "direct", "off", "false"):
+        return None
+    if v.lower() == "auto":
+        return system_proxy()
+    return v
 
 
 def beep() -> None:

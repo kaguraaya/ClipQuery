@@ -19,7 +19,7 @@ import booth.common as common  # noqa: E402
 import bot as botmod  # noqa: E402
 import httpx  # noqa: E402
 
-from booth.checkout import ABORTED, NEED_3DS, NEED_COBAN, NEED_HUMAN, READY  # noqa: E402
+from booth.checkout import ABORTED, LOCKED, NEED_COBAN, NEED_HUMAN, READY  # noqa: E402
 
 SHOP, UUID = "testshop", "00000000-0000-0000-0000-000000000001"
 ITEM, VID, PRICE = 111, 999, 1000
@@ -33,7 +33,14 @@ RC_KEY = "6LfF1dcZAAAAAOHQX8v16MX5SktDwmQINVD_6mBF"
 class MockBooth:
     def __init__(self, *, available_after=3, cf_once=False, leftover=False, sticky_leftover=False,
                  two_vars=False, lp_challenge=False, create_reject=0, create_500=False,
-                 http_write_cf=False, card=False):
+                 http_write_cf=False, card=False, pay_error_loads=0, create_500_n=0, step3_500_n=0,
+                 cart_abort_n=0, mon_503=False, unpublished_polls=0):
+        self.pay_error_loads = pay_error_loads      # pixiv 支付确认页前 N 次加载是错误页（没有按钮）
+        self.create_500_n = create_500_n            # create 前 N 次返回 500（网络/服务器错误，未成交）
+        self.step3_500_n = step3_500_n              # step3 前 N 次返回 500 错误页
+        self.cart_abort_n = cart_abort_n            # 浏览器加购前 N 次网络中断（Failed to fetch）
+        self.mon_503 = mon_503                      # 监控：每隔一次返回 503
+        self.unpublished_polls = unpublished_polls  # 前 N 次商品 JSON 返回 404（还没公开）
         self.http_write_cf = http_write_cf
         self.card = card
         self.pay_clicks = 0
@@ -81,6 +88,9 @@ class MockBooth:
             return route.fulfill(status=302, headers={"Location": loc}, body="")
 
         form = dict(parse_qsl(request.post_data or "")) if m == "POST" else {}
+        if path.endswith(".json") and "/items/" in path and self.unpublished_polls > 0:
+            self.unpublished_polls -= 1
+            return await route.fulfill(status=404, content_type="text/html", body="not found")
         if host == "booth.pm" and path.endswith(".json"):
             iid = int(path.split("/")[-1].split(".")[0])
             return await route.fulfill(status=200, content_type="application/json",
@@ -90,9 +100,15 @@ class MockBooth:
         if host == f"{SHOP}.booth.pm":
             if path.startswith("/items/") and path.endswith(".json"):
                 self.shop_polls = getattr(self, "shop_polls", 0) + 1
+                if self.mon_503 and self.shop_polls % 2:
+                    return await route.fulfill(status=503, content_type="text/html", body="busy")
                 iid = int(path.split("/")[-1].split(".")[0])
                 return await route.fulfill(status=200, content_type="application/json",
                                            body=json.dumps(self.item_json(iid)))
+            if path == "/cart" and m == "POST" and self.cart_abort_n > 0:
+                self.cart_abort_n -= 1
+                self.log.append("CART-ABORT")
+                return await route.abort("connectionreset")
             if path == "/cart" and m == "POST":
                 if "cf_passed" in form:
                     self.cf_pending = False
@@ -158,6 +174,17 @@ class MockBooth:
                 self.create_requests += 1
                 if self.create_500:
                     return await route.fulfill(status=500, body="error")
+                if self.create_500_n > 0:
+                    self.create_500_n -= 1
+                    return await route.fulfill(status=500, content_type="text/html",
+                                               body="<html><head><title>エラー</title></head><body>"
+                                                    "<img src='/paper.png'>エラーが発生しました</body></html>")
+            if path == "/checkout/step3" and self.step3_500_n > 0:
+                self.step3_500_n -= 1
+                self.log.append("STEP3-500")
+                return await route.fulfill(status=500, content_type="text/html",
+                                           body="<html><head><title>エラー</title></head><body>"
+                                                "<img src='/paper.png'>エラーが発生しました</body></html>")
             if path == "/checkout/step3" or (path == "/checkout/create" and self.create_reject > 0):
                 if path == "/checkout/create":
                     self.create_reject -= 1          # 服务器拒绝：重新显示确认页，不成交
@@ -183,6 +210,9 @@ class MockBooth:
                 if self.card:
                     return await redirect("https://payment.pixiv.net/paypal/advancedCheckout/v2/confirm?token=T")
                 return await redirect("https://coban.pixiv.net/clearance?token=T")
+        if host == "payment.pixiv.net" and path == "/paypal/advancedCheckout/v2/confirm" and self.pay_error_loads > 0:
+            self.pay_error_loads -= 1
+            return await html("<img src='/paper.png'><p>エラーが発生しました</p>")
         if host == "payment.pixiv.net" and path == "/paypal/advancedCheckout/v2/confirm":
             # pixiv 自己的银行卡支付确认页：按钮在页面脚本就绪后才可点击
             return await html("<div id=payment-confirm><button type=button id=b disabled>確認する</button></div>"
@@ -192,8 +222,8 @@ class MockBooth:
                               "document.body.appendChild(f);f.submit();};</script>")
         if host == "payment.pixiv.net" and path == "/paypal/advancedCheckout/authorization3d" and m == "POST":
             self.pay_clicks += 1
-            return await route.fulfill(status=303, headers={"Location": "https://www.paypal.com/heliosnext/threeDS"},
-                                       body="")
+            # 真实是 303 跳到 PayPal；Playwright 的 route 不拦截重定向后的请求，这里用页面脚本跳转模拟
+            return await html("<script>location.replace('https://www.paypal.com/heliosnext/threeDS')</script>")
         if host == "www.paypal.com":
             return await html("3DS: 请在发卡行 App 中确认")
         if host == "www.google.com" and path.startswith("/recaptcha/enterprise.js"):
@@ -223,6 +253,9 @@ class _Route:
         if content_type:
             h["content-type"] = content_type
         self.resp = httpx.Response(status, headers=h, content=body.encode() if isinstance(body, str) else body)
+
+    async def abort(self, *_):
+        raise httpx.ReadError("mock connection reset")
 
 
 def transport_for(mock: "MockBooth") -> httpx.MockTransport:
@@ -289,10 +322,10 @@ async def run_case(name: str, mock: MockBooth, drill: float = 0.0, **over) -> st
     return r.status if r else "NONE"
 
 
-async def pay_confirm_unit() -> bool:
+async def pay_confirm_unit(error_loads: int = 0) -> bool:
     from playwright.async_api import async_playwright
     from booth.checkout import confirm_pixiv_payment
-    m = MockBooth()
+    m = MockBooth(pay_error_loads=error_loads)
     pw = await async_playwright().start()
     kw = {}
     cands = sorted(Path("/opt/pw-browsers").glob("chromium-*/chrome-linux*/chrome"))
@@ -303,11 +336,11 @@ async def pay_confirm_unit() -> bool:
     await ctx.route("**/*", m.handle)
     p = await ctx.new_page()
     await p.goto("https://payment.pixiv.net/paypal/advancedCheckout/v2/confirm?token=T")
-    clicked, msg = await confirm_pixiv_payment(p, timeout=5)
-    print("[pay_confirm_unit]", clicked, msg, p.url)
+    state, msg = await confirm_pixiv_payment(p, timeout=3)
+    print(f"[pay_confirm_unit error_loads={error_loads}]", state, msg, p.url)
     await browser.close()
     await pw.stop()
-    return clicked and m.pay_clicks == 1
+    return state == "locked" and m.pay_clicks == 1 and "paypal.com" in p.url
 
 
 async def main() -> None:
@@ -459,14 +492,59 @@ async def main() -> None:
                    and not any("checkout/step1" in x for x in m.log) and "确认页数据 ∥ 令牌" in rep
                    and not any(x.startswith("HTTP-CF") and "/cart" in x and "PUT" not in x for x in m.log)))
 
-    m = MockBooth(http_write_cf=True, card=True)
-    st = await run_case("[混合] 银行卡：自动点击 pixiv 支付确认", m, dry_run=False, payment_type="ucc",
-                        fast_create=True, **H)
-    r = m.bot.results[-1] if m.bot.results else None
-    # Playwright 的 route 不拦截重定向后的请求，所以这里只验证「提交后尝试了自动确认」，点击本身在下面单独测
-    checks.append(("[混合] 银行卡：提交订单后进入 pixiv 支付确认并尝试自动点击",
-                   st == NEED_3DS and m.created == 1 and r and "pay_confirm_ms" in (r.timings or {})))
-    checks.append(("pixiv 支付确认页：等按钮可用后只点一次 → 跳到 3D 验证", await pay_confirm_unit()))
+    # Playwright 的 route 不拦截重定向后的请求（create 302 → payment.pixiv.net），所以流程测试里把
+    # 「点 pixiv 支付确认」换成桩，只验证调用和锁单后的处理；点击本身在下面的单元测试里用模拟页面测
+    import booth.checkout as ck
+    real_confirm = ck.confirm_pixiv_payment
+    calls = []
+
+    async def stub_confirm(page, *a, **k):
+        calls.append(page.url)
+        return "locked", "（测试桩）已进入 3D 验证页"
+    ck.confirm_pixiv_payment = stub_confirm
+    try:
+        m = MockBooth(http_write_cf=True, card=True)
+        st = await run_case("[混合] 银行卡：自动点击 pixiv 支付确认 → 锁单", m, dry_run=False, payment_type="ucc",
+                            fast_create=True, **H)
+        r = m.bot.results[-1] if m.bot.results else None
+        checks.append(("[混合] 银行卡：提交订单 → 自动点 pixiv 支付确认 → 已锁单（LOCKED）",
+                       st == LOCKED and m.created == 1 and len(calls) == 1 and r and "pay_confirm_ms" in (r.timings or {})))
+
+        calls.clear()
+        m = MockBooth(http_write_cf=True, card=True, create_500_n=1)
+        st = await run_case("[混合] 银行卡：提交后错误页（纸片人）→ 未锁单可重试", m, dry_run=False, payment_type="ucc",
+                            fast_create=True, **H)
+        rep = "\n".join(m.bot.reports)
+        checks.append(("[混合] 银行卡：提交后遇到错误页 → 自动重走结算 → 锁单",
+                       st == LOCKED and m.create_requests == 2 and m.created == 1 and "重试结算" in rep))
+
+        m = MockBooth(http_write_cf=True, create_500_n=1)
+        st = await run_case("[混合] coban：提交后错误页 → 不重试", m, dry_run=False, fast_create=True, **H)
+        checks.append(("[混合] coban：提交后结果不明确 → 不自动重试（交给人工）",
+                       st == NEED_HUMAN and m.create_requests == 1))
+    finally:
+        ck.confirm_pixiv_payment = real_confirm
+    checks.append(("pixiv 支付确认页：等按钮可用后只点一次 → 进入 3D 验证 = 锁单", await pay_confirm_unit()))
+    checks.append(("pixiv 支付确认页：第一次是错误页（按钮没出来）→ 刷新 → 点一次 → 锁单", await pay_confirm_unit(1)))
+
+    m = MockBooth(http_write_cf=True, step3_500_n=2)
+    st = await run_case("[混合] 确认页两次 500 → 页面内重试", m, dry_run=False, fast_create=True, **H)
+    checks.append(("[混合] 确认页数据两次 500（错误页）→ 页面内自动重试 → 下单",
+                   st == NEED_COBAN and m.created == 1 and m.log.count("STEP3-500") == 2))
+
+    m = MockBooth(http_write_cf=True, cart_abort_n=3)
+    st = await run_case("[混合] 加购网络中断 3 次 → 重试", m, dry_run=False, fast_create=True, **H)
+    checks.append(("[混合] 浏览器加购网络中断 3 次 → 自动重试 → 下单",
+                   st == NEED_COBAN and m.created == 1 and m.log.count("CART-ABORT") == 3))
+
+    m = MockBooth(mon_503=True)
+    st = await run_case("[http] 监控遇到 503 → 不降频", m, dry_run=False, **H)
+    checks.append(("[http] 监控遇到 503（服务器繁忙）→ 不当作限流、不降频，照常发现并下单",
+                   st == NEED_COBAN and m.created == 1 and m.bot.hmon.stats["limited"] == 0))
+
+    m = MockBooth(unpublished_polls=4, available_after=0)
+    st = await run_case("[http] 预检时商品 404（未公开）→ 公开后下单", m, dry_run=False, **H)
+    checks.append(("[http] 预检时商品还没公开（404）→ 继续监控 → 公开后立即下单", st == NEED_COBAN and m.created == 1))
 
     m = MockBooth()
     items = [common.ItemCfg(id=ITEM, variation_ids=[VID]), common.ItemCfg(id=ITEM, variation_ids=[424242])]

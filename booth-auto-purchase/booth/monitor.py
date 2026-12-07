@@ -3,7 +3,10 @@
 - 每个商品一个调度循环，按固定节拍发请求，**不等上一次返回**（同一条 HTTP/2 连接上多路复用），
   在途请求数有上限；多个商品的节拍错开，整体请求均匀分布。
 - 节拍 = max(配置的 interval, 商品数 / max_rps)，保证总频率不超过 max_rps。
+- 两条独立连接轮流发请求：网络丢包/节点断流时一条连接上的 HTTP/2 请求会一起卡住，另一条照常工作；
+  超时/网络错误的那条立即单独重建（不等连续 3 次）。
 - 遇到 429 / 403 / Cloudflare 拦截：自动把间隔加倍并保持 60 秒（尊重限流），同时报警。
+  503/5xx（开售瞬间服务器繁忙）不算限流，照常轮询。404 = 商品未公开/已删除，继续等待。
 - 每个响应都带「请求发出时刻、收到时刻」，交给回调判断有货/无货，用来计算检测延迟。
 """
 from __future__ import annotations
@@ -31,7 +34,11 @@ class HttpMonitor:
         self.fast = False
         self.backoff_until = 0.0
         self.backoff_factor = 1.0
-        self.inflight: dict[int, int] = {}
+        self.inflight: dict[tuple[int, int], int] = {}    # (商品, 连接) → 在途请求数
+        self.seq = 0
+        self.lane_stats = [{"n": 0, "err": 0, "reset": 0}, {"n": 0, "err": 0, "reset": 0}]
+        self._lane_reset_at = [0.0, 0.0]
+        self._seen_404: set[int] = set()
         self.stats = {"n": 0, "err": 0, "limited": 0, "lat": [], "codes": {}, "cache": {}}
         self.tasks: list[asyncio.Task] = []
         self.reqs: set[asyncio.Task] = set()      # 在途请求（保留引用，防止被回收）
@@ -87,39 +94,61 @@ class HttpMonitor:
                 await asyncio.sleep(min(0.25, nxt - now))
             if self.stopped or iid not in self.targets:
                 break
-            if self.inflight.get(iid, 0) < self.max_inflight:
-                self.inflight[iid] = self.inflight.get(iid, 0) + 1
-                self._spawn(self._one(iid))
+            lane = self.seq % 2
+            self.seq += 1
+            if self.inflight.get((iid, lane), 0) >= self.max_inflight:
+                lane = 1 - lane          # 这条连接上积压了（可能卡住），用另一条
+            if self.inflight.get((iid, lane), 0) < self.max_inflight:
+                self.inflight[(iid, lane)] = self.inflight.get((iid, lane), 0) + 1
+                self._spawn(self._one(iid, lane))
             iv = self.interval()
             nxt += iv * random.uniform(0.9, 1.1)
             if nxt < time.perf_counter() - iv:     # 落后太多（比如电脑休眠过）就不追了
                 nxt = time.perf_counter()
 
-    async def _one(self, iid: int) -> None:
+    async def _reset_lane(self, lane: int, why: str) -> None:
+        now = time.monotonic()
+        if now - self._lane_reset_at[lane] < 2.0:      # 刚重建过，不要反复重建
+            return
+        self._lane_reset_at[lane] = now
+        self.lane_stats[lane]["reset"] += 1
+        log(f"连接 {lane + 1} 网络错误（{why[:60]}）→ 单独重建这条连接，另一条继续轮询", tag="monitor")
+        await self.engine.reset(lane)
+
+    async def _one(self, iid: int, lane: int = 0) -> None:
         sent = time.perf_counter()
         try:
-            r = await self.engine.item(iid, self.targets.get(iid), timeout=self.timeout)
-            if r.get("status") not in (200, 403, 429) and not r.get("cf") and self.targets.get(iid):
-                # 店铺子域名网络异常/5xx 时用 booth.pm 再试一次（被限流时不重试，免得加重）
-                r2 = await self.engine.item(iid, None, timeout=self.timeout)
+            r = await self.engine.item(iid, self.targets.get(iid), timeout=self.timeout, lane=lane)
+            if r.get("status") == 0:
+                self.lane_stats[lane]["err"] += 1
+                self._spawn(self._reset_lane(lane, r.get("error", "")))
+                # 立即在另一条连接上补发一次（不必等下一个节拍）
+                r2 = await self.engine.item(iid, self.targets.get(iid), timeout=self.timeout, lane=1 - lane)
+                if r2.get("status"):
+                    r = r2
+            elif r.get("status") not in (200, 403, 404, 429) and not r.get("cf") and self.targets.get(iid):
+                # 店铺子域名 5xx 时用 booth.pm 再试一次（被限流时不重试，免得加重）
+                r2 = await self.engine.item(iid, None, timeout=self.timeout, lane=1 - lane)
                 if r2.get("status") == 200:
                     r = r2
         except Exception as e:
             r = {"status": 0, "error": repr(e)}
         finally:
-            self.inflight[iid] = max(0, self.inflight.get(iid, 1) - 1)
+            self.inflight[(iid, lane)] = max(0, self.inflight.get((iid, lane), 1) - 1)
         recv = time.perf_counter()
         st = self.stats
         st["n"] += 1
+        self.lane_stats[lane]["n"] += 1
         code = r.get("status")
         st["codes"][code] = st["codes"].get(code, 0) + 1
         if r.get("cache"):
             st["cache"][r["cache"]] = st["cache"].get(r["cache"], 0) + 1
         if code == 0:
             self.consec_net_err += 1
-            if self.consec_net_err >= 3 and not self._resetting:
+            if self.consec_net_err >= 6 and not self._resetting:   # 两条连接都在出错：整体重建
                 self._resetting = True
-                log(f"连续 {self.consec_net_err} 次网络错误（{r.get('error', '')[:60]}）→ 重建连接", tag="monitor")
+                log(f"两条连接连续 {self.consec_net_err} 次网络错误（{r.get('error', '')[:60]}）→ 全部重建；"
+                    f"请检查网络/代理节点", tag="monitor")
                 try:
                     await self.engine.reset()
                 finally:
@@ -133,7 +162,11 @@ class HttpMonitor:
                 del st["lat"][:1000]
         else:
             st["err"] += 1
-            if code in (403, 429, 503) or r.get("cf"):
+            if code == 404:
+                if iid not in self._seen_404:
+                    self._seen_404.add(iid)
+                    log(f"商品 {iid} 返回 404（还没公开/已删除/链接填错）→ 继续监控，公开后立即处理", tag="monitor")
+            elif code in (403, 429) or r.get("cf"):
                 st["limited"] += 1
                 self.backoff_factor = min(8.0, self.backoff_factor * 2)
                 self.backoff_until = time.monotonic() + 60
@@ -157,7 +190,8 @@ class HttpMonitor:
             p90 = lat[int(len(lat) * 0.9) - 1] if len(lat) >= 10 else (lat[-1] if lat else 0)
             rps = (st["n"] - last_n) / (now - last_t)
             log(f"监控心跳：{len(self.targets)} 个商品 {list(self.targets)}，{rps:.1f} 次/秒，延迟 p50={p50:.0f}ms p90={p90:.0f}ms，"
-                f"累计 {st['n']} 次，错误 {st['err']}，被限制 {st['limited']}，重建连接 {self.engine.resets} 次，"
+                f"累计 {st['n']} 次，错误 {st['err']}，被限制 {st['limited']}，重建连接 {self.engine.resets} 次"
+                f"（连接1 {self.lane_stats[0]}，连接2 {self.lane_stats[1]}），"
                 f"状态码 {st['codes']}"
                 f"{'，CDN缓存 ' + str(st['cache']) if st['cache'] else ''}", tag="monitor")
             last_n, last_t = st["n"], now

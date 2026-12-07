@@ -29,8 +29,8 @@ from datetime import datetime
 from booth.checkout import (CHECKOUT, JS_CONFIRM_FIELDS, LAUNCHPAD, RECAPTCHA_ACTION, RECAPTCHA_SITE_KEY,
                             classify, open_launchpad_page, post_nav, preload_recaptcha, recaptcha_token,
                             step3_fields)
-from booth.common import LOG_DIR, connect, log, pick_variations
-from booth.http_engine import HttpEngine
+from booth.common import LOG_DIR, connect, log, pick_variations, system_proxy
+from booth.http_engine import HttpEngine, parse_trace
 from booth.timeline import Timeline
 from booth.timesync import describe, ntp_offset
 
@@ -48,6 +48,7 @@ async def main() -> None:
     ap.add_argument("--repeat", type=int, default=3)
     ap.add_argument("--cdp", default="http://127.0.0.1:9222")
     ap.add_argument("--create", action="store_true", help="H8：真实提交订单（会产生订单）")
+    ap.add_argument("--proxy", default="auto", help="HTTP 引擎代理：auto = 跟随系统代理（默认）；none = 直连；或 http://127.0.0.1:7890")
     a = ap.parse_args()
     rep: dict = {"time": datetime.now().isoformat(), "item": a.item, "payment": a.payment}
 
@@ -69,7 +70,17 @@ async def main() -> None:
         rc = await preload_recaptcha(lp) if lp_ok else {"ok": False}
         log(f"起跳页 {'✔' if lp_ok else '✘'} reCAPTCHA {'✔' if rc.get('ok') else '✘'} "
             f"{(time.perf_counter() - t) * 1000:.0f}ms", tag="probe")
-        eng = await HttpEngine.from_browser(ctx, lp)
+        proxy = None if a.proxy == "none" else (system_proxy() if a.proxy == "auto" else a.proxy)
+        eng = await HttpEngine.from_browser(ctx, lp, proxy=proxy)
+        log(f"HTTP 引擎代理：{proxy or '直连'}", tag="probe")
+        js = "() => fetch('/cdn-cgi/trace', {cache: 'no-store'}).then(r => r.text()).catch(e => 'ERR ' + e)"
+        br = parse_trace(await lp.evaluate(js)) if lp_ok else {}
+        ht = await eng.trace()
+        same = bool(br.get("ip")) and br.get("ip") == ht.get("ip")
+        rep["H0_egress"] = {"same_ip": same, "browser_loc": br.get("loc"), "http_loc": ht.get("loc"),
+                            "browser_http": br.get("http"), "http_http": ht.get("http"), "proxy": bool(proxy)}
+        log(f"出口 IP：浏览器与 HTTP 引擎{'一致 ✔' if same else '不一致 ⚠（两边走的网络不同，HTTP 写请求会被 Cloudflare 拦截）'}"
+            f"（浏览器 {br.get('loc')} / HTTP {ht.get('loc')}）", tag="probe")
         log(f"已从 Chrome 导出 {len(eng.store.items)} 个 Cookie，UA={eng.ua[:60]}…", tag="probe")
 
         # ---- H1 公开 JSON

@@ -22,7 +22,7 @@ from datetime import datetime
 
 import httpx
 
-from booth.common import LOG_DIR, log
+from booth.common import LOG_DIR, log, system_proxy
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
       "Chrome/131.0.0.0 Safari/537.36")
@@ -93,10 +93,14 @@ async def main() -> None:
     ap.add_argument("--stage-seconds", type=float, default=20)
     ap.add_argument("--host", choices=["shop", "market"], default="shop",
                     help="shop = 店铺子域名（正式监控用的）；market = booth.pm")
+    ap.add_argument("--proxy", default="auto", help="auto = 跟随系统代理（默认）；none = 直连；或 http://127.0.0.1:7890")
     a = ap.parse_args()
     max_rps = min(HARD_CAP, a.max_rps)
 
-    async with httpx.AsyncClient(http2=True, timeout=10, headers={"User-Agent": UA, "Accept-Language": "ja"}) as c:
+    proxy = None if a.proxy == "none" else (system_proxy() if a.proxy == "auto" else a.proxy)
+    log(f"代理：{proxy or '直连'}（和 bot 的 http_proxy: auto 相同：跟随系统代理）", tag="rate")
+    async with httpx.AsyncClient(http2=True, timeout=10, proxy=proxy,
+                                 headers={"User-Agent": UA, "Accept-Language": "ja"}) as c:
         r = await c.get(f"https://booth.pm/ja/items/{a.item}.json", headers={"Accept": "application/json"})
         if r.status_code != 200:
             raise SystemExit(f"商品 {a.item} 读取失败：{r.status_code}（这里要填商品 ID，不是购买项 ID）")

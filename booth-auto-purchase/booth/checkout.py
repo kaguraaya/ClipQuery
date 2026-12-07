@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 from urllib.parse import urlparse
 
@@ -33,6 +33,7 @@ NEED_HUMAN = "NEED_HUMAN"
 CART_EMPTY = "CART_EMPTY"
 ABORTED = "ABORTED"
 FAILED = "FAILED"
+LOCKED = "LOCKED_PAY_IN_APP"      # 银行卡：已点 pixiv 支付确认，进入 3D 验证 = 已锁单，约 5 分钟内在发卡行 App 确认
 
 
 @dataclass
@@ -42,6 +43,8 @@ class CheckoutResult:
     detail: str = ""
     timings: dict | None = None
     amount: int | None = None
+    retryable: bool = False   # 可以安全重试（确定没有锁单）：例如网络错误、错误页、提交被拒绝
+    page: object = field(default=None, repr=False)   # 结果所在的浏览器标签页（锁单后用来观察支付是否完成）
 
 
 JS_SUBMIT_FORM = """
@@ -108,14 +111,58 @@ JS_READ_PROFILE = """
 """
 
 
+# 页面状态：区分「正常页面」和「错误页 / 白屏 / 验证页 / 排队页」，出错时刷新或重走这一步，而不是直接报错。
+# BOOTH 的错误页（500/503、访问集中时）是一个纸片人插画 + 「エラーが発生しました」等文字。
+JS_PAGE_STATE = """
+() => {
+  const body = document.body;
+  const text = body ? (body.innerText || '').slice(0, 3000) : '';
+  const html = document.documentElement ? document.documentElement.outerHTML.slice(0, 20000) : '';
+  const title = document.title || '';
+  const vis = el => !!el && el.offsetParent !== null && !el.disabled;
+  const sub = document.querySelector('form.recaptcha-form [type="submit"], form.recaptcha-form button');
+  const errRe = /エラーが発生しました|ページが見つかりません|アクセスが集中|しばらく時間をおいて|ただいまメンテナンス|Something went wrong|Internal Server Error|Service Unavailable|Bad Gateway|Gateway Time-out|Error 50[0-9]/;
+  return {
+    url: location.href, title: title.slice(0, 80), len: text.length,
+    cf: /challenge-platform|cf-turnstile|Just a moment/.test(html),
+    waiting_room: /cf-waiting-room|__cfwaitingroom|お待ちください.*順番/.test(html),
+    error: errRe.test(title) || (errRe.test(text) && !document.querySelector('form.recaptcha-form')),
+    blank: text.trim().length < 20 && !document.querySelector('form, img, button'),
+    confirm_form: !!document.querySelector('form.recaptcha-form'),
+    submit_visible: vis(sub),
+    text: text.replace(/\\s+/g, ' ').slice(0, 160),
+  };
+}
+"""
+
+
+async def page_state(page) -> dict:
+    try:
+        return await page.evaluate(JS_PAGE_STATE)
+    except Exception as e:      # 页面正在跳转 / 已关闭
+        return {"url": getattr(page, "url", ""), "error": False, "blank": False, "nav": True, "exc": repr(e)[:80]}
+
+
+def describe_state(st: dict) -> str:
+    for k, txt in (("cf", "Cloudflare 验证页"), ("waiting_room", "排队页"), ("error", "错误页"),
+                   ("blank", "白屏/没加载出来"), ("nav", "页面正在跳转")):
+        if st.get(k):
+            return f"{txt}「{st.get('title') or st.get('text', '')[:40]}」"
+    return f"非预期页面「{st.get('title', '')}」{st.get('url', '')[:60]}"
+
+
 async def open_launchpad_page(page, timeout: float = 20.0) -> bool:
     """打开起跳页并确认它是正常页面（不是 Cloudflare 验证页）。
     如果出现验证页，等浏览器自动/人工通过；超时返回 False。"""
-    try:
-        await page.goto(LAUNCHPAD, wait_until="domcontentloaded")
-    except Exception:
-        return False
     deadline = time.time() + timeout
+    for i in range(3):                      # 网络错误时重试（起跳页只是一个静态文件，可以随便刷新）
+        try:
+            await page.goto(LAUNCHPAD, wait_until="domcontentloaded", timeout=max(3000, timeout * 1000 / 2))
+            break
+        except Exception:
+            if i == 2 or time.time() > deadline:
+                return False
+            await asyncio.sleep(0.3 * (i + 1))
     while time.time() < deadline:
         try:
             html = await page.content()
@@ -180,12 +227,17 @@ async def submit_form(page, selector: str, action: str | None = None) -> None:
     await _nav(page, go)
 
 
-async def post_nav(page, action: str, fields: dict, token: str | None = None, timeout: float = 20000) -> None:
-    """以表单跳转方式提交，等到目标页面（checkout 域名）加载完成。"""
+async def post_nav(page, action: str, fields: dict, token: str | None = None, timeout: float = 20000) -> int | None:
+    """以表单跳转方式提交，等到目标页面（checkout 域名）加载完成。返回 HTTP 状态码。"""
     target = urlparse(action).netloc or urlparse(page.url).netloc
     async with page.expect_navigation(url=lambda u: urlparse(u).netloc == target or classify(u) is not None,
-                                      wait_until="domcontentloaded", timeout=timeout):
+                                      wait_until="domcontentloaded", timeout=timeout) as nav:
         await page.evaluate(JS_POST_NAV, {"action": action, "fields": fields, "token": token})
+    try:
+        resp = await nav.value
+        return resp.status if resp else None
+    except Exception:
+        return None
 
 
 async def post_fetch(page, action: str, fields: dict) -> dict:
@@ -251,13 +303,51 @@ async def capture_profile(page, uuid: str, payment_type: str) -> dict | None:
 
 
 async def goto_step3(page, uuid: str, cfg: Config, route: str, profile: dict | None,
-                     T: dict, t0: float, token: str | None = None) -> CheckoutResult | None:
-    """把 page 带到最终确认页。成功返回 None，失败返回结果。"""
+                     T: dict, t0: float, token: str | None = None, tries: int = 3) -> CheckoutResult | None:
+    """把 page 带到最终确认页。成功返回 None，失败返回结果。
+    遇到网络错误 / 错误页 / 白屏 / 按钮没加载出来：从起跳页重新提交 step3（只是读取确认页，不会下单），最多 tries 次。"""
     def mark(k: str) -> None:
         while k in T:          # 刷新确认页时不覆盖第一次的计时
             k += "'"
         T[k] = round((time.perf_counter() - t0) * 1000)
 
+    last = ""
+    for attempt in range(tries):
+        if attempt:
+            log(f"确认页异常（{last}）→ 第 {attempt + 1} 次重新进入确认页")
+            mark("step3_retry")
+            await asyncio.sleep(0.3 * attempt)
+        r, last = await _goto_step3_once(page, uuid, cfg, route, profile, mark, token)
+        if r is not None:
+            r.timings = T
+            return r
+        if not last:
+            return None
+        T["step3_retries"] = attempt + 1
+    p = await snapshot(page, f"{route}-not-confirm")
+    return CheckoutResult(FAILED, page.url, f"{tries} 次都没有到达正常的最终确认页（{last}），快照 {p.name}", T,
+                          retryable=True)
+
+
+async def _confirm_ready(page, wait_s: float = 6.0) -> tuple[bool, str]:
+    """确认页是否正常：有订单表单、按钮已显示。返回 (正常?, 异常描述)。"""
+    deadline = time.time() + wait_s
+    st: dict = {}
+    while True:
+        st = await page_state(page)
+        if st.get("confirm_form") and st.get("submit_visible"):
+            return True, ""
+        if st.get("error") or st.get("cf") or st.get("waiting_room") or time.time() > deadline:
+            break
+        await asyncio.sleep(0.15)
+    if st.get("confirm_form") and not st.get("submit_visible"):
+        return False, "确认页的订单表单在，但按钮没有显示出来"
+    return False, describe_state(st)
+
+
+async def _goto_step3_once(page, uuid, cfg, route, profile, mark, token) -> tuple[CheckoutResult | None, str]:
+    """一次尝试。返回 (结果, 可重试的异常描述)；两者都为空 = 已到达正常确认页。"""
+    status = None
     if route == "direct_step3" and urlparse(page.url).netloc != "checkout.booth.pm":
         if not await open_launchpad_page(page, timeout=5):   # 没有准备好的起跳页时现开一个
             log("起跳页不可用（可能是 Cloudflare 验证页），退回 skip_step2")
@@ -265,46 +355,68 @@ async def goto_step3(page, uuid: str, cfg: Config, route: str, profile: dict | N
         mark("launchpad")
     if route == "direct_step3":
         try:
-            await post_nav(page, f"{CHECKOUT}/checkout/step3", step3_fields(uuid, profile, cfg.payment_type),
-                           token=token)
+            status = await post_nav(page, f"{CHECKOUT}/checkout/step3", step3_fields(uuid, profile, cfg.payment_type),
+                                    token=token)
             mark("direct_step3")
-            if classify(page.url) is None and not await page.query_selector("form.recaptcha-form"):
-                log(f"direct_step3 未到达确认页（{page.url[:60]}），退回 skip_step2")
-                route = "skip_step2"
         except Exception as e:
-            log(f"direct_step3 异常 {e!r}，退回 skip_step2")
-            route = "skip_step2"
-    if route != "direct_step3":
-        await page.goto(f"{CHECKOUT}/checkout/step1?uuid={uuid}", wait_until="domcontentloaded")
+            mark("direct_step3")
+            await _back_to_launchpad(page)
+            return None, f"提交 step3 网络异常 {type(e).__name__}"
+    else:
+        try:
+            resp = await page.goto(f"{CHECKOUT}/checkout/step1?uuid={uuid}", wait_until="domcontentloaded")
+            status = resp.status if resp else None
+        except Exception as e:
+            return None, f"打开 step1 网络异常 {type(e).__name__}"
         mark("step1")
         c = classify(page.url)
         if c:
-            return CheckoutResult(c, page.url, "step1 被重定向", T)
+            return CheckoutResult(c, page.url, "step1 被重定向", {}), ""
         if not await page.query_selector("form#new_order"):
+            st = await page_state(page)
+            if st.get("error") or st.get("blank") or (status or 0) >= 500:
+                return None, f"step1 {describe_state(st)} status={status}"
             p = await snapshot(page, "step1-unknown")
-            return CheckoutResult(FAILED, page.url, f"step1 页面结构未知，快照 {p.name}", T)
+            return CheckoutResult(FAILED, page.url, f"step1 页面结构未知，快照 {p.name}", {}), ""
         radio = f'input[name="order[payment_type]"][value="{cfg.payment_type}"]'
         if not await page.query_selector(radio):
             return CheckoutResult(FAILED, page.url,
-                                  f"没有支付方式 {cfg.payment_type}，可选: {await payment_options(page)}", T)
+                                  f"没有支付方式 {cfg.payment_type}，可选: {await payment_options(page)}", {}), ""
         await set_payment(page, cfg.payment_type)
-        await submit_form(page, "form#new_order", "/checkout/step3" if route == "skip_step2" else None)
+        try:
+            await submit_form(page, "form#new_order", "/checkout/step3" if route == "skip_step2" else None)
+        except Exception as e:
+            return None, f"提交 step1 网络异常 {type(e).__name__}"
         mark("step1->3" if route == "skip_step2" else "step2")
         if route == "standard" and _path(page.url)[1].endswith("/checkout/step2") \
                 and not await page.query_selector("form.recaptcha-form"):
             if not await page.query_selector("form.new_shipping_address"):
                 p = await snapshot(page, "step2-unknown")
-                return CheckoutResult(FAILED, page.url, f"step2 找不到已保存地址表单，快照 {p.name}", T)
-            await submit_form(page, "form.new_shipping_address")
+                return CheckoutResult(FAILED, page.url, f"step2 找不到已保存地址表单，快照 {p.name}", {}), ""
+            try:
+                await submit_form(page, "form.new_shipping_address")
+            except Exception as e:
+                return None, f"提交 step2 网络异常 {type(e).__name__}"
             mark("step3")
     c = classify(page.url)
     if c:
-        return CheckoutResult(c, page.url, f"{route} 被重定向", T)
-    if not await page.query_selector("form.recaptcha-form"):
-        p = await snapshot(page, f"{route}-not-confirm")
-        txt = (await page.inner_text("body"))[:200] if await page.query_selector("body") else ""
-        return CheckoutResult(FAILED, page.url, f"{route} 没有到达最终确认页，快照 {p.name}；页面: {txt!r}", T)
-    return None
+        return CheckoutResult(c, page.url, f"{route} 被重定向", {}), ""
+    ok, why = await _confirm_ready(page)
+    if ok:
+        return None, ""
+    if status and status >= 500:
+        why = f"{why} status={status}"
+    if route == "direct_step3":
+        await _back_to_launchpad(page)
+    return None, why
+
+
+async def _back_to_launchpad(page) -> None:
+    """direct_step3 重试前回到起跳页（在错误页上提交表单不可靠）。"""
+    try:
+        await open_launchpad_page(page, timeout=6)
+    except Exception:
+        pass
 
 
 PreCreateHook = Callable[[], Awaitable[str]]   # 返回 "ok" / "refresh" / "abort:原因"
@@ -342,26 +454,45 @@ async ({uuid, payment, csrf, siteKey, action}) => {
   try {
     const g = window.grecaptcha && window.grecaptcha.enterprise;
     if (!g) return {ok: false, err: 'recaptcha 未加载'};
-    const tokP = Promise.race([
+    const tokOnce = () => Promise.race([
         new Promise((res, rej) => g.ready(() => g.execute(siteKey, {action}).then(res, rej))),
-        new Promise((_, rej) => setTimeout(() => rej(new Error('reCAPTCHA 令牌超时 10s')), 10000))])
+        new Promise((_, rej) => setTimeout(() => rej(new Error('reCAPTCHA 令牌超时 8s')), 8000))]);
+    let tokTries = 1;
+    const tokP = tokOnce().catch(() => { tokTries++; return tokOnce(); })   // 失败/超时再生成一次
       .then(t => ({t, ms: performance.now() - t0}));
     const meta = document.querySelector('meta[name="csrf-token"]');
     const body = new URLSearchParams({authenticity_token: csrf || (meta ? meta.content : ''),
                                       uuid, 'order[payment_type]': payment});
-    // 取确认页：8 秒超时，网络错误/超时重试一次（只是读取确认页，不会下单）
+    // 取确认页：每次 6 秒超时；网络错误 / 5xx / 429 / 页面里没有订单表单时重试，最多 3 次
+    // （只是读取确认页，不会下单，可以放心重试）
     const post = () => {
-      const ac = new AbortController(); const tm = setTimeout(() => ac.abort(), 8000);
+      const ac = new AbortController(); const tm = setTimeout(() => ac.abort(), 6000);
       return fetch('/checkout/step3', {method: 'POST', body, credentials: 'include', signal: ac.signal})
         .then(async r => ({url: r.url, status: r.status, html: await r.text(), ms: performance.now() - t0}))
         .finally(() => clearTimeout(tm));
     };
-    const stP = post().catch(() => post());
+    let stTries = 0;
+    const stP = (async () => {
+      let last = null;
+      for (let i = 0; i < 3; i++) {
+        stTries = i + 1;
+        try {
+          const r = await post();
+          const bad = r.status >= 500 || r.status === 429 ||
+                      (r.status === 200 && !r.html.includes('recaptcha-form') && !(r.url.includes('/cart') || r.url.includes('sign_in')));
+          if (!bad) return r;
+          last = r;
+        } catch (e) { last = e; }
+        await new Promise(res => setTimeout(res, 250 * (i + 1)));
+      }
+      if (last instanceof Error) throw last;
+      return last;
+    })();
     const [tok, st] = await Promise.all([tokP, stP]);
     const doc = new DOMParser().parseFromString(st.html, 'text/html');
     const f = doc.querySelector('form.recaptcha-form');
-    if (!f) return {ok: false, err: '确认页没有订单表单', url: st.url, status: st.status,
-                    step3Ms: Math.round(st.ms), tokenMs: Math.round(tok.ms)};
+    if (!f) return {ok: false, err: `确认页没有订单表单（status ${st.status}，试了 ${stTries} 次）`, url: st.url,
+                    status: st.status, step3Ms: Math.round(st.ms), tokenMs: Math.round(tok.ms)};
     if ((f.dataset.siteKey && f.dataset.siteKey !== siteKey) || (f.dataset.action && f.dataset.action !== action))
       return {ok: false, err: `reCAPTCHA 参数已变化 ${f.dataset.siteKey} ${f.dataset.action}`};
     const pairs = [];
@@ -378,9 +509,9 @@ async ({uuid, payment, csrf, siteKey, action}) => {
     const amt = pairs.find(p => p[0] === 'amount_of_customer_payment');
     return {ok: true, pairs, action: new URL(f.getAttribute('action'), st.url).href,
             amount: amt ? Number(amt[1]) : null, step3Ms: Math.round(st.ms), tokenMs: Math.round(tok.ms),
-            totalMs: Math.round(performance.now() - t0)};
+            stTries, tokTries, totalMs: Math.round(performance.now() - t0)};
   } catch (e) {
-    return {ok: false, err: String(e), totalMs: Math.round(performance.now() - t0)};
+    return {ok: false, err: String(e), stTries, totalMs: Math.round(performance.now() - t0)};
   }
 }
 """
@@ -434,54 +565,140 @@ async def recaptcha_token(page) -> dict:
 
 
 async def fast_prepare(page, uuid: str, payment_type: str, csrf: str | None) -> dict:
-    return await page.evaluate(JS_FAST_PREPARE, {"uuid": uuid, "payment": payment_type, "csrf": csrf,
-                                                 "siteKey": RECAPTCHA_SITE_KEY, "action": RECAPTCHA_ACTION})
+    try:
+        return await page.evaluate(JS_FAST_PREPARE, {"uuid": uuid, "payment": payment_type, "csrf": csrf,
+                                                     "siteKey": RECAPTCHA_SITE_KEY, "action": RECAPTCHA_ACTION})
+    except Exception as e:      # 页面崩溃/被跳走：退回普通路线
+        return {"ok": False, "err": f"页面异常 {e!r}"[:200]}
 
 
 PIXIV_CARD_CONFIRM = "payment.pixiv.net/paypal/advancedCheckout/v2/confirm"
 
+# 表单里读出订单字段（确认页按钮没加载出来时，用页面上的表单 + 官方脚本生成的令牌提交）
+JS_FORM_PAIRS = """
+() => {
+  const f = document.querySelector('form.recaptcha-form');
+  if (!f) return null;
+  const pairs = [];
+  for (const el of f.elements) {
+    if (!el.name || el.disabled) continue;
+    if (['submit', 'button', 'image', 'reset'].includes(el.type)) continue;
+    if ((el.type === 'checkbox' || el.type === 'radio') && !el.checked) continue;
+    if (el.name !== 'g-recaptcha-response') pairs.push([el.name, el.value]);
+  }
+  const sub = f.querySelector('input[type=submit][name], button[type=submit][name]');
+  if (sub) pairs.push([sub.name, sub.value]);
+  return {pairs, action: new URL(f.getAttribute('action'), location.href).href};
+}
+"""
 
-async def confirm_pixiv_payment(page, timeout: float = 20.0) -> tuple[bool, str]:
+
+def is_locked_url(url: str) -> bool:
+    """点了 pixiv 支付确认之后进入 PayPal / 发卡行的 3D 验证页 = 已锁单（开始 5 分钟付款时限）。"""
+    host = urlparse(url).netloc
+    if not host:
+        return False
+    if "paypal.com" in host:
+        return True
+    return not (host.endswith("pixiv.net") or host.endswith("booth.pm") or host in ("about:blank",))
+
+
+async def confirm_pixiv_payment(page, timeout: float = 20.0, max_clicks: int = 2,
+                                max_reloads: int = 3) -> tuple[str, str]:
     """银行卡（ucc）：BOOTH 提交订单后会跳到 pixiv 自己的支付确认页（payment.pixiv.net），
-    页面上还有一个确认按钮，点了才会进入 PayPal 3D 验证（发卡行 App 推送确认）。
-    这里替你点这一下（只点一次）。按钮由页面自己的脚本处理：它会生成 reCAPTCHA 令牌、等 PayPal 风控脚本就绪。"""
-    if PIXIV_CARD_CONFIRM not in page.url:
-        return False, "不在 pixiv 支付确认页"
+    点了这里的确认按钮才会进入 PayPal 3D 验证（= 锁单，发卡行 App 收到确认请求，约 5 分钟时限）。
+    返回 (状态, 说明)：状态 = locked（已锁单）/ unknown（点了但没确认到跳转）/ failed（没能点）。
+    - 按钮没加载出来、错误页、白屏：刷新这个确认页（GET，安全）后再等按钮，最多 max_reloads 次。
+    - 点击后没有跳转、仍停在确认页且按钮可用：再点一次（还没锁单，安全），最多 max_clicks 次。"""
+    deadline = time.time() + 90
+    clicks = reloads = 0
     btn = page.locator("#payment-confirm button:not([disabled]), #payment-confirm [type=submit]:not([disabled])")
-    try:
-        await btn.first.wait_for(state="visible", timeout=timeout * 1000)
-    except Exception:
-        return False, "没有找到 pixiv 支付确认按钮（页面结构变化？）请手动点击"
-    t0 = time.perf_counter()
-    try:
-        async with page.expect_navigation(url=lambda u: PIXIV_CARD_CONFIRM not in u, wait_until="commit",
-                                          timeout=30000):
-            await btn.first.click()
-    except Exception as e:
-        return True, f"已点击 pixiv 支付确认，但 30 秒内没有跳转（{type(e).__name__}），请查看浏览器"
-    return True, f"已点击 pixiv 支付确认（{(time.perf_counter() - t0) * 1000:.0f}ms 后跳转到 {urlparse(page.url).netloc}）"
+    while time.time() < deadline:
+        if is_locked_url(page.url):
+            return "locked", f"已进入 3D 验证页（{urlparse(page.url).netloc}）"
+        if PIXIV_CARD_CONFIRM not in page.url:
+            st = await page_state(page)
+            if clicks:
+                p = await snapshot(page, "pixiv-confirm-after")
+                return "unknown", f"点击 pixiv 支付确认后到了{describe_state(st)}，请查看浏览器；快照 {p.name}"
+            return "failed", f"不在 pixiv 支付确认页：{describe_state(st)}"
+        try:
+            await btn.first.wait_for(state="visible", timeout=(timeout if not reloads else 10) * 1000)
+        except Exception:
+            st = await page_state(page)
+            if reloads >= max_reloads:
+                p = await snapshot(page, "pixiv-confirm-nobutton")
+                return "failed", f"pixiv 支付确认按钮没有出现（{describe_state(st)}，已刷新 {reloads} 次），" \
+                                 f"请手动点击；快照 {p.name}"
+            reloads += 1
+            log(f"pixiv 支付确认页异常（{describe_state(st)}）→ 刷新（第 {reloads} 次）", tag="pay")
+            try:
+                await page.reload(wait_until="domcontentloaded", timeout=20000)
+            except Exception:
+                pass
+            continue
+        if clicks >= max_clicks:
+            return "unknown", f"已点击 {clicks} 次 pixiv 支付确认，仍没有进入 3D 验证页，请查看浏览器"
+        clicks += 1
+        t0 = time.perf_counter()
+        try:
+            async with page.expect_navigation(url=lambda u: PIXIV_CARD_CONFIRM not in u, wait_until="commit",
+                                              timeout=25000):
+                await btn.first.click()
+        except Exception as e:
+            log(f"点击 pixiv 支付确认后 25 秒没有跳转（{type(e).__name__}）", tag="pay")
+            continue          # 回到循环开头：已锁单就返回；还在确认页、按钮可用就再点一次
+        if not is_locked_url(page.url):      # 中间可能经过 pixiv 的跳转页：再等一下 3D 验证页
+            try:
+                await page.wait_for_url(lambda u: is_locked_url(u), timeout=10000, wait_until="commit")
+            except Exception:
+                pass
+        ms = (time.perf_counter() - t0) * 1000
+        if is_locked_url(page.url):
+            return "locked", f"已点击 pixiv 支付确认，{ms:.0f}ms 后进入 3D 验证页（{urlparse(page.url).netloc}）"
+        try:
+            await page.wait_for_load_state("domcontentloaded", timeout=10000)
+        except Exception:
+            pass
+    st = await page_state(page)
+    if is_locked_url(page.url):
+        return "locked", f"已进入 3D 验证页（{urlparse(page.url).netloc}）"
+    p = await snapshot(page, "pixiv-confirm-result")
+    return "unknown", f"点击 pixiv 支付确认后到了 {describe_state(st)}，请查看浏览器；快照 {p.name}"
 
 
 async def _after_create(page, T: dict, amount: int | None, cfg: Config | None = None) -> CheckoutResult:
     c = classify(page.url)
     if c == NEED_3DS and PIXIV_CARD_CONFIRM in page.url and (cfg is None or cfg.auto_confirm_payment):
         t0 = time.perf_counter()
-        clicked, msg = await confirm_pixiv_payment(page)
+        state, msg = await confirm_pixiv_payment(page)
         T["pay_confirm_ms"] = round((time.perf_counter() - t0) * 1000)
         log(msg, tag="pay")
-        return CheckoutResult(NEED_3DS, page.url, f"订单已提交；{msg}。请在手机发卡行 App 中确认（约 5 分钟内）",
-                              T, amount)
+        if state == "locked":
+            return CheckoutResult(LOCKED, page.url, f"已锁单：{msg}。请在约 5 分钟内到手机发卡行 App 确认付款", T, amount)
+        return CheckoutResult(NEED_3DS, page.url, f"BOOTH 订单已提交，但还没锁单：{msg}", T, amount)
     if c in (NEED_COBAN, NEED_3DS):
         return CheckoutResult(c, page.url, "订单已提交，等待支付确认", T, amount)
     host, path = _path(page.url)
     if host == "checkout.booth.pm" and path.startswith("/checkout/step"):
         p = await snapshot(page, "create-back")
-        return CheckoutResult(FAILED, page.url, f"确认后回到结算步骤（库存不足或校验失败），快照 {p.name}", T, amount)
+        return CheckoutResult(FAILED, page.url, f"确认后回到结算步骤（库存不足或校验失败），快照 {p.name}", T, amount,
+                              retryable=True)
+    st = await page_state(page)
+    if st.get("error") or st.get("blank"):
+        p = await snapshot(page, "create-error-page")
+        return CheckoutResult(NEED_HUMAN, page.url, f"提交后到了{describe_state(st)}，结果不明确；快照 {p.name}",
+                              T, amount, retryable=_pre_lock(cfg))
     if c == CART_EMPTY:
         return CheckoutResult(FAILED, page.url, "确认后回到购物车（可能已售罄或支付失败）", T, amount)
     p = await snapshot(page, "create-result")
     ok = bool(re.search(r"complete|thank|orders", path))
     return CheckoutResult(SUCCESS if ok else NEED_HUMAN, page.url, f"确认后的页面已保存为 {p.name}", T, amount)
+
+
+def _pre_lock(cfg: Config | None) -> bool:
+    """银行卡（ucc）在点 pixiv 支付确认之前不会锁单，商品还在购物车里：提交结果不明确时可以安全地重走结算。"""
+    return bool(cfg and cfg.payment_type == "ucc" and cfg.checkout_retries > 0)
 
 
 def _amount_bad(amount, expected_total, cfg) -> str | None:
@@ -505,6 +722,7 @@ async def _fast_path(page, shop_uuid, cfg, *, tag, T, t0, token, expected_total,
         log(f"快速路线准备失败：{prep.get('err')}，退回普通路线", tag=tag)
         return None
     T["fast_step3_ms"], T["fast_token_ms"] = prep.get("step3Ms"), prep.get("tokenMs")
+    T["fast_tries"] = f"{prep.get('stTries', 1)}/{prep.get('tokTries', 1)}"
     if pre_create:
         verdict = await pre_create()
         mark("cart_check_wait")
@@ -532,7 +750,8 @@ async def _fast_path(page, shop_uuid, cfg, *, tag, T, t0, token, expected_total,
         mark("create")
         p = await snapshot(page, "fast-create-timeout")
         return CheckoutResult(NEED_HUMAN, page.url,
-                              f"快速提交后未检测到跳转（{e!r}），请到订单列表确认是否成交；快照 {p.name}", T, amount)
+                              f"快速提交后未检测到跳转（{type(e).__name__}），快照 {p.name}", T, amount,
+                              retryable=_pre_lock(cfg))
     mark("create")
     res = await _after_create(page, T, amount, cfg)
     res.detail = "[快速路线] " + res.detail
@@ -588,13 +807,31 @@ async def run_checkout(page, shop_uuid: str, cfg: Config, *, tag: str = "checkou
     if not cfg.auto_click_create:
         return CheckoutResult(NEED_HUMAN, page.url, "已到最终确认页，等待人工点击「确认订单」", T, amount)
 
-    log(f"点击「确认订单」（金额 {amount} 円；只点一次）", tag=tag)
+    st = await page_state(page)
+    if st.get("submit_visible"):
+        log(f"点击「确认订单」（金额 {amount} 円；只点一次）", tag=tag)
+        go = lambda: page.click('form.recaptcha-form [type="submit"]')   # noqa: E731
+    else:
+        # 按钮没加载出来（页面脚本失败）：用页面上的订单表单 + 官方脚本生成的令牌提交，效果与点击相同
+        form = await page.evaluate(JS_FORM_PAIRS)
+        tok = await recaptcha_token(page)
+        if not tok.get("ok"):
+            await preload_recaptcha(page)
+            tok = await recaptcha_token(page)
+        if not form or not tok.get("ok"):
+            p = await snapshot(page, "confirm-no-button")
+            return CheckoutResult(FAILED, page.url, f"确认页按钮没加载出来，令牌也生成失败（{tok.get('err')}），"
+                                                    f"快照 {p.name}", T, amount, retryable=True)
+        log(f"确认页按钮没加载出来 → 用页面表单 + 令牌提交（金额 {amount} 円；只提交一次）", tag=tag)
+        pairs = form["pairs"] + [["g-recaptcha-response", tok["token"]]]
+        go = lambda: page.evaluate(JS_POST_PAIRS_NAV, {"action": form["action"], "pairs": pairs})   # noqa: E731
     try:
-        await _nav_create(page, lambda: page.click('form.recaptcha-form [type="submit"]'))
+        await _nav_create(page, go)
     except Exception as e:
         T["create"] = round((time.perf_counter() - t0) * 1000)
         p = await snapshot(page, "create-timeout")
         return CheckoutResult(NEED_HUMAN, page.url,
-                              f"点击确认后未检测到跳转（{e!r}），请到订单列表确认是否成交；快照 {p.name}", T, amount)
+                              f"提交后未检测到跳转（{type(e).__name__}），快照 {p.name}", T, amount,
+                              retryable=_pre_lock(cfg))
     T["create"] = round((time.perf_counter() - t0) * 1000)
     return await _after_create(page, T, amount, cfg)

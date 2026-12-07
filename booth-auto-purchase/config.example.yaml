@@ -17,6 +17,14 @@ dry_run: true
 #   browser 全部在浏览器页面里完成（包括监控）
 engine: http
 
+# HTTP 引擎（监控）走哪条网络：
+#   auto（默认）= 跟随系统代理设置，和 Chrome 一样（Windows「设置 → 网络 → 代理」里的地址）
+#   none        = 直连
+#   http://127.0.0.1:7890 = 指定代理（代理软件的 HTTP 端口）
+# 启动预检会对比浏览器和 HTTP 引擎的出口 IP，不一致会提示。两边不一致时：
+# Cloudflare 的放行凭证和 IP 绑定，HTTP 写请求会被拦截；直连线路也可能不稳定、频繁超时。
+http_proxy: auto
+
 # 启动时用 NTP 校准本机时钟（不通时退回用 BOOTH 响应的 Date 头粗略校准）
 time_sync: true
 
@@ -31,6 +39,11 @@ warmup_item: 0
 #
 # buy: first（默认）= 按 variation_ids 的顺序，只买第一个有货的（留空 = 任意一个有货的）
 # buy: all          = variation_ids 里的每个购买项各买 1 件
+# shop: 店铺子域名（可选）= 商品还没公开（链接打开是 404）时填上，程序会预先打开店铺页、建好连接；
+#                          公开后立即处理。已公开的商品不用填。
+#
+# 商品状态：库存 0 时是 sold_out（售罄），店主把库存改成 1 后变成 addable_to_cart（可加入购物车）→ 立即下单。
+# 没公开 / 已删除时接口返回 404，程序会继续等。
 items:
   - id: 8285350
     label: 示例A
@@ -50,10 +63,12 @@ polling:
   # 开售窗口内，每个商品每隔 interval 秒请求一次（最小 0.2）。请求不等上一次返回就发（同一条 HTTP/2 连接复用），
   # 多个商品的节拍自动错开。实际间隔 = max(interval, 商品数 / max_rps)。
   # 发现上架的平均延迟 ≈ 实际间隔/2 + 一次请求耗时（热连接约 80ms）
-  interval: 0.5
-  max_rps: 6                 # 所有商品合计每秒最多几次。你的实测：10 次/秒持续 20 秒未被限流，建议 5~6 留余量
-                             # （4 个商品、max_rps 6 → 每个商品约 0.67s 一次，平均发现延迟约 0.4s）
-  timeout: 3                 # 单次请求超时（秒）
+  # 每个商品的实际间隔 = max(interval, 商品数 / max_rps)。例：
+  #   interval 0.25、max_rps 8、4 个商品 → 每个商品 0.5s 一次；平均发现延迟 ≈ 0.25s + 一次请求（约 0.15s）≈ 0.4s
+  #   interval 0.5、max_rps 6、4 个商品 → 每个商品 0.67s 一次；平均 ≈ 0.33s + 0.15s ≈ 0.5s，最坏 ≈ 1s
+  interval: 0.25
+  max_rps: 8                 # 所有商品合计每秒最多几次。你的实测：10 次/秒持续 20 秒未被限流，8 留了余量
+  timeout: 2                 # 单次请求超时（秒）。两条连接轮流用，一条超时会立即在另一条上补发并单独重建
   max_inflight: 3            # 每个商品同时在途的请求上限
   idle_interval: 60          # 窗口外的间隔（秒，最小 10）
   keepalive: 10              # 每隔几秒给结算域名/空闲店铺域名发一个极小请求，保持连接一直是热的（省掉 1~2 个往返的握手）
@@ -81,8 +96,19 @@ checkout:
   # 必须再点一次那里的确认按钮，手机发卡行 App 才会收到确认请求（之后有约 5 分钟付款时限）。
   # true = 程序自动点这一下（只点一次）；手机 App 里的 3D 验证始终由你本人完成。
   auto_confirm_payment: true
+  # 银行卡在锁单（点 pixiv 支付确认）之前商品一直在购物车里，所以下面这些情况会自动重走结算：
+  # 网络错误、错误页（纸片人）、按钮没加载出来、提交被拒绝、提交后结果不明确。
+  # 重试前会重新检查购物车（商品不在了 = 被别人买走 → 停止）。coban 等其它支付方式提交后结果不明确时不重试。
+  retries: 3                 # 最多再试几次
+  retry_seconds: 90          # 从发现有货算起，超过这个时间不再重试
 
 notify:
+  # Server酱（手机推送）：填 SendKey 即可，支持 Server酱³（sctp 开头）和 Turbo 版（SCT 开头）
+  serverchan_sendkey: ""
+  # 推送哪些事件：all，或从下面选：
+  #   started 启动 / detected 发现有货 / locked 已锁单（5 分钟内去 App 确认，最重要）/ paid 支付完成 /
+  #   need_human 需要人工（验证、登录、结果不明确、没能点 pixiv 确认）/ result 其它结果
+  events: [all]
   discord_webhook: ""
   telegram_bot_token: ""
   telegram_chat_id: ""
