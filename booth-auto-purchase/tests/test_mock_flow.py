@@ -240,12 +240,19 @@ class MockBooth:
                 if self.card:
                     return await redirect("https://payment.pixiv.net/paypal/advancedCheckout/v2/confirm?token=T")
                 return await redirect("https://coban.pixiv.net/clearance?token=T")
+        if host in ("payment.pixiv.net", "www.paypal.com") and path == "/robots.txt":
+            return await route.fulfill(status=200, content_type="text/plain", body="User-agent: *")
+        if host == "payment.pixiv.net" and path == "/paypal/advancedCheckout/cancel":
+            self.pay_cancels = getattr(self, "pay_cancels", 0) + 1
+            return await html(f"<script>location.replace('https://{SHOP}.booth.pm/cart')</script>")
         if host == "payment.pixiv.net" and path == "/paypal/advancedCheckout/v2/confirm" and self.pay_error_loads > 0:
             self.pay_error_loads -= 1
             return await html("<img src='/paper.png'><p>エラーが発生しました</p>")
         if host == "payment.pixiv.net" and path == "/paypal/advancedCheckout/v2/confirm":
             # pixiv 自己的银行卡支付确认页：按钮在页面脚本就绪后才可点击
-            return await html("<div id=payment-confirm><button type=button id=b disabled>確認する</button></div>"
+            return await html(f"<p>お支払い金額 ¥{PRICE + SHIPPING:,}</p><a href='/paypal/advancedCheckout/cancel?token=T'>"
+                              "キャンセルして戻る</a>"
+                              "<div id=payment-confirm><button type=button id=b disabled>確認する</button></div>"
                               "<script>const b=document.getElementById('b');setTimeout(()=>b.disabled=false,300);"
                               "b.onclick=()=>{const f=document.createElement('form');f.method='post';"
                               "f.action='/paypal/advancedCheckout/authorization3d?token=T';"
@@ -306,6 +313,8 @@ def transport_for(mock: "MockBooth") -> httpx.MockTransport:
 
 def make_cfg(**over) -> common.Config:
     over.setdefault("netlog", False)    # 对话记录会在每次下单后多等 8 秒，单独的用例里测
+    over.setdefault("early_confirm_ms", [])   # 其它用例按「不提前取」写的请求计数；提前取单独测
+    over.setdefault("tab_keepalive_seconds", 10.0)
     cfg = common.Config(cdp_url="", items=over.pop("items", None) or [common.ItemCfg(id=ITEM)], window_start=None, window_end=None,
                         lead_seconds=0, poll_interval=0.5, idle_poll_interval=10, payment_type="pixivcoban",
                         route="standard", warmup_item=0, max_extra_yen=3000, dry_run=True,
@@ -371,7 +380,8 @@ async def run_case(name: str, mock: MockBooth, drill: float = 0.0, settle: float
     return r.status if r else "NONE"
 
 
-async def pay_confirm_unit(error_loads: int = 0, click_mode: str = "pw") -> bool:
+async def pay_confirm_unit(error_loads: int = 0, click_mode: str = "pw", expected=None, check: str = "warn",
+                           no_click: bool = False, want: str = "locked", info_check=None) -> bool:
     from playwright.async_api import async_playwright
     from booth.checkout import confirm_pixiv_payment
     m = MockBooth(pay_error_loads=error_loads)
@@ -385,11 +395,18 @@ async def pay_confirm_unit(error_loads: int = 0, click_mode: str = "pw") -> bool
     await ctx.route("**/*", m.handle)
     p = await ctx.new_page()
     await p.goto("https://payment.pixiv.net/paypal/advancedCheckout/v2/confirm?token=T")
-    state, msg = await confirm_pixiv_payment(p, timeout=3, click_mode=click_mode)
-    print(f"[pay_confirm_unit error_loads={error_loads} {click_mode}]", state, msg, p.url)
+    info: dict = {}
+    state, msg = await confirm_pixiv_payment(p, timeout=3, click_mode=click_mode, expected_amount=expected,
+                                             amount_check=check, no_click=no_click, info_out=info)
+    print(f"[pay_confirm_unit error_loads={error_loads} {click_mode} exp={expected} {check} no_click={no_click}]",
+          state, msg, p.url, info)
     await browser.close()
     await pw.stop()
-    return state == "locked" and m.pay_clicks == 1 and "paypal.com" in p.url
+    if info_check and not info_check(info):
+        return False
+    if want == "locked":
+        return state == "locked" and m.pay_clicks == 1 and "paypal.com" in p.url
+    return state == want and m.pay_clicks == 0
 
 
 async def _browser():
@@ -669,6 +686,22 @@ async def main() -> None:
         ck.confirm_pixiv_payment = real_confirm
     checks.append(("pixiv 支付确认页：等按钮可用后只点一次 → 进入 3D 验证 = 锁单", await pay_confirm_unit()))
     checks.append(("pixiv 支付确认页：第一次是错误页（按钮没出来）→ 刷新 → 点一次 → 锁单", await pay_confirm_unit(1)))
+    T = PRICE + SHIPPING
+    checks.append(("pixiv 支付页金额核对：页面金额 = 确认页金额 → ✔，照常点击；同时找到「取消」链接",
+                   await pay_confirm_unit(expected=T, info_check=lambda i: i.get("verdict") == "ok" and i.get("hit")
+                                          and any("advancedCheckout/cancel" in c.get("path", "") for c in i.get("cancel", [])))))
+    checks.append(("pixiv 支付页金额核对：对不上 + stop → 不点击",
+                   await pay_confirm_unit(expected=T + 1, check="stop", want="mismatch")))
+    checks.append(("pixiv 支付页金额核对：对不上 + warn（默认）→ 只提醒，照常点击",
+                   await pay_confirm_unit(expected=T + 1, check="warn",
+                                          info_check=lambda i: i.get("verdict") == "mismatch")))
+    checks.append(("pixiv 支付页：试验模式 no_click → 停在按钮可点，不点击（不会触发 3D 验证）",
+                   await pay_confirm_unit(expected=T, no_click=True, want="ready")))
+    from booth.checkout import pay_amount_verdict
+    checks.append(("pixiv 支付页金额核对：读不到金额 → unknown（照常点）",
+                   pay_amount_verdict({"amounts": []}, 1000)[0] == "unknown"
+                   and pay_amount_verdict({"amounts": [1000], "hit": True}, 1000)[0] == "ok"
+                   and pay_amount_verdict({"amounts": [999]}, 1000)[0] == "mismatch"))
     checks.append(("pixiv 支付确认页（实验 pay_click: mouse）：直接鼠标点击按钮中心 → 只点一次 → 锁单",
                    await pay_confirm_unit(0, "mouse")))
 
@@ -747,10 +780,20 @@ async def main() -> None:
                    st == NEED_COBAN and m.created == 1 and m.step3_requests == 1))
 
     m = MockBooth(http_write_cf=True, add_resp_delay=0.25)
-    st = await run_case("[提前取确认页] 默认关闭", m, **D)
+    st = await run_case("[提前取确认页] 关闭（off）", m, early_confirm_ms=common.parse_ms_list("off"), **D)
     r = m.bot.results[-1] if m.bot.results else None
-    checks.append(("提前取确认页：配置为空（默认）时完全不启用", st == NEED_COBAN and m.step3_requests == 1
+    checks.append(("提前取确认页：写 off 时完全不启用", st == NEED_COBAN and m.step3_requests == 1
                    and not (r.timings or {}).get("early")))
+    import tempfile
+    tdir = Path(tempfile.mkdtemp())
+    vals = {}
+    for k, line in (("missing", ""), ("empty", "  early_confirm_ms: []\n"), ("off", "  early_confirm_ms: off\n"),
+                    ("custom", "  early_confirm_ms: [40]\n")):
+        f = tdir / f"{k}.yaml"
+        f.write_text("items:\n  - id: 1\ncheckout:\n  payment_type: ucc\n" + line, encoding="utf-8")
+        vals[k] = common.load_config(str(f)).early_confirm_ms
+    checks.append(("early_confirm_ms 默认：不写 / [] = [30, 90]；off = 关闭；[40] = [40]",
+                   vals == {"missing": [30.0, 90.0], "empty": [30.0, 90.0], "off": [], "custom": [40.0]}))
 
     m = MockBooth(http_write_cf=True)
     st = await run_case("[对话记录] 预检 + 下单期间记录浏览器请求", m, netlog=True, **D)

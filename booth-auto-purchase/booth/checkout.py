@@ -48,6 +48,7 @@ class CheckoutResult:
     t0: float = 0.0           # 本次结算开始的 perf_counter（timings 都是相对它的毫秒数）
     submitted: bool = False   # 已经发出过订单提交（之后的 NEED_HUMAN = 结果不明确，服务器可能已受理）
     not_sent: bool = False    # 调用了提交，但浏览器没有发出请求（服务器不可能收到）
+    pay_info: dict | None = None   # pixiv 支付页上读到的金额 / 取消链接（核对用）
 
 
 def make_marker(T: dict, t0: float):
@@ -543,13 +544,16 @@ async ({uuid, payment, csrf, siteKey, action, maxTries, tokenMode}) => {
     const tokOnce = () => Promise.race([
         new Promise((res, rej) => g.ready(() => g.execute(siteKey, {action}).then(res, rej))),
         new Promise((_, rej) => setTimeout(() => rej(new Error('reCAPTCHA 令牌超时 8s')), 8000))]);
-    // tokenMode：new = 本次自己生成一个令牌（默认）；share-new = 生成并存起来；share = 用存起来的那个（没有就生成）。
+    // tokenMode：new = 本次自己生成一个令牌（默认）；share-new = 生成并存起来；share = 用存起来的那个（没有就生成）；
+    // none = 不要令牌（只读确认页的字段和金额，用来核对）。
     // 同一次下单尝试里的多次「提前取确认页」共用一个令牌，避免短时间内反复调用 reCAPTCHA。令牌只能用一次，
     // 每次下单尝试的第一次调用必须用 new / share-new。
     const mk = () => tokOnce().catch(() => { tokTries++; return tokOnce(); })   // 失败/超时再生成一次
       .then(t => ({t, done: performance.now()}));
     let tokRaw = null, tokShared = false;
-    if (tokenMode === 'share' && window.__bpTok && performance.now() - window.__bpTok.at < 90000) {
+    if (tokenMode === 'none') {          // 只读确认页（核对用），不生成令牌
+      tokRaw = Promise.resolve({t: '', done: performance.now()});
+    } else if (tokenMode === 'share' && window.__bpTok && performance.now() - window.__bpTok.at < 90000) {
       tokRaw = window.__bpTok.p; tokShared = true;
     } else {
       tokRaw = mk();
@@ -733,6 +737,60 @@ def early_hit_ok(prep: dict | None, expected_total, cfg) -> bool:
                 and not _amount_bad(prep.get("amount"), expected_total, cfg))
 
 
+def start_early_probes(page, uuid: str, payment_type: str, csrf: str | None, delays, add_t) -> asyncio.Task:
+    """提前取确认页：加购请求发出后（调用时刻 = 起点）按 delays 毫秒各试一次取确认页（只试一次、不跟随跳转、
+    第一次开始生成令牌，之后的共用）；加购完成后不再发新的。结果 = 第一个取到订单字段和金额的那次
+    （附 early_at / early_tries），都没取到返回 {"early_tries": n}。正式流程（bot）和试验（probe_lab）共用。"""
+    t0 = time.perf_counter()
+
+    async def run() -> dict:
+        probes: list = []
+        for i, d in enumerate(delays):
+            wait = t0 + d / 1000 - time.perf_counter()
+            if wait > 0 and not add_t.done():
+                await asyncio.wait({add_t}, timeout=wait)
+            if add_t.done():
+                break                      # 加购已经完成：交给正常流程
+            probes.append((d, asyncio.ensure_future(fast_prepare(
+                page, uuid, payment_type, csrf, max_tries=1, token_mode="share-new" if i == 0 else "share"))))
+        for n, (d, p) in enumerate(probes, 1):
+            r = await p
+            if r.get("ok") and r.get("amount") is not None:
+                for _, rest in probes[n:]:  # 后面的结果不再需要
+                    rest.add_done_callback(lambda f: f.cancelled() or f.exception())
+                return {**r, "early_at": d, "early_tries": n}
+        return {"early_tries": len(probes)}
+    return asyncio.ensure_future(run())
+
+
+# 预算字段提前提交（试验）：确认页里每次都会变的只有这两个字段，其余字段（地址、店铺 uuid、金额 = 商品价 + 运费、
+# 付款方式…）对同一件商品是固定的。用之前取到的确认页字段当模板，换上新的 CSRF 和令牌即可提交。
+SPEC_VOLATILE = ("authenticity_token", "g-recaptcha-response")
+
+
+def spec_pairs(template: list, csrf: str | None, token: str) -> list:
+    out = []
+    for k, v in template:
+        if k == "authenticity_token" and csrf:
+            v = csrf
+        elif k == "g-recaptcha-response":
+            v = token
+        out.append([k, v])
+    if not any(k == "g-recaptcha-response" for k, _ in out):
+        out.append(["g-recaptcha-response", token])
+    return out
+
+
+def pairs_diff(a: list | None, b: list | None) -> list[str]:
+    """两组订单字段（不看每次都会变的 CSRF / 令牌）有哪些字段名不同；[] = 完全一致。"""
+    if not a or not b:
+        return ["(缺少字段)"]
+    from collections import Counter
+    ca = Counter((k, v) for k, v in a if k not in SPEC_VOLATILE)
+    cb = Counter((k, v) for k, v in b if k not in SPEC_VOLATILE)
+    return sorted({k for k, _ in (ca - cb) + (cb - ca)})
+
+
 PIXIV_CARD_CONFIRM = "payment.pixiv.net/paypal/advancedCheckout/v2/confirm"
 
 # 表单里读出订单字段（确认页按钮没加载出来时，用页面上的表单 + 官方脚本生成的令牌提交）
@@ -790,6 +848,53 @@ JS_PAY_BTN_BOX = """
 """
 
 
+# pixiv 支付确认页：读页面上显示的金额（¥1,270 / 1,270円 / JPY 1,270 等写法）和「取消 / 返回」链接。
+# 只返回数字和金额前面几个字（数字打码），不返回整页内容（页面上可能有姓名 / 卡号尾数）。
+JS_PAY_PAGE_INFO = """
+(expected) => {
+  const txt = ((document.body && document.body.innerText) || '').slice(0, 20000);
+  const re = /[¥￥]\\s*([\\d,]{1,9})|([\\d,]{1,9})\\s*(?:円|JPY)|JPY\\s*([\\d,]{1,9})/g;
+  const amounts = [], ctx = [];
+  let m;
+  while ((m = re.exec(txt)) && ctx.length < 20) {
+    const n = Number((m[1] || m[2] || m[3] || '').replace(/,/g, ''));
+    if (!Number.isFinite(n) || n <= 0) continue;
+    if (!amounts.includes(n)) amounts.push(n);
+    ctx.push(txt.slice(Math.max(0, m.index - 14), m.index).replace(/\\s+/g, ' ').replace(/\\d/g, '#') + ' → ' + n);
+  }
+  const cancel = [];
+  for (const el of document.querySelectorAll('a, button, input[type=submit], input[type=button]')) {
+    const t = ((el.innerText || el.value || '') + '').trim();
+    if (!/キャンセル|戻る|もどる|cancel|back|取消|返回/i.test(t) || t.length > 40) continue;
+    let path = '';
+    try { if (el.href) { const u = new URL(el.href); path = u.host + u.pathname; } } catch (e) {}
+    cancel.push({text: t.slice(0, 30), tag: el.tagName.toLowerCase(), path, form: !!el.form});
+    if (cancel.length >= 6) break;
+  }
+  return {amounts, ctx, cancel, hit: expected != null && amounts.includes(Number(expected))};
+}
+"""
+
+
+async def pay_page_info(page, expected) -> dict:
+    try:
+        return await asyncio.wait_for(page.evaluate(JS_PAY_PAGE_INFO, expected), 3)
+    except Exception as e:
+        return {"amounts": [], "ctx": [], "cancel": [], "hit": False, "err": repr(e)[:80]}
+
+
+def pay_amount_verdict(info: dict, expected) -> tuple[str, str]:
+    """ok = 页面上有这个金额；unknown = 没读到任何金额（照常点）；mismatch = 有金额但都对不上。"""
+    am = info.get("amounts") or []
+    if expected is None:
+        return "unknown", f"pixiv 支付页金额 {am or '读不到'}（没有可比的确认页金额）"
+    if not am:
+        return "unknown", f"pixiv 支付页上没读到金额（应为 {expected} 円）"
+    if info.get("hit"):
+        return "ok", f"pixiv 支付页金额 {expected} 円 ✔"
+    return "mismatch", f"⚠ pixiv 支付页显示的金额 {am} 和确认页 {expected} 円对不上"
+
+
 async def _click_pay(page, btn, mode: str) -> None:
     """pw = Playwright 的 click（先做可见/稳定/可点击检查，和以前一样）；
     mouse = 直接在按钮中心发一次真实的鼠标点击事件（浏览器里和人手点完全一样，是可信事件），省掉那几项检查。"""
@@ -822,10 +927,14 @@ async def wait_pay_button(page, timeout_s: float) -> bool:
 
 
 async def confirm_pixiv_payment(page, timeout: float = 20.0, max_clicks: int = 2,
-                                max_reloads: int = 3, mark=None, click_mode: str = "pw") -> tuple[str, str]:
+                                max_reloads: int = 3, mark=None, click_mode: str = "pw",
+                                expected_amount: int | None = None, amount_check: str = "warn",
+                                no_click: bool = False, info_out: dict | None = None) -> tuple[str, str]:
     """银行卡（ucc）：BOOTH 提交订单后会跳到 pixiv 自己的支付确认页（payment.pixiv.net），
     点了这里的确认按钮才会进入 PayPal 3D 验证（= 锁单，发卡行 App 收到确认请求，约 5 分钟时限）。
-    返回 (状态, 说明)：状态 = locked（已锁单）/ unknown（点了但没确认到跳转）/ failed（没能点）。
+    返回 (状态, 说明)：状态 = locked（已锁单）/ unknown（点了但没确认到跳转）/ failed（没能点）/
+    mismatch（页面金额对不上且 amount_check=stop，没点）/ ready（no_click：试验用，停在按钮可点，没点）。
+    - 点之前读页面上显示的金额和 expected_amount 核对（结果写进 info_out）。
     - 按钮没加载出来、错误页、白屏：刷新这个确认页（GET，安全）后再等按钮，最多 max_reloads 次。
     - 点击后没有跳转、仍停在确认页且按钮可用：再点一次（还没锁单，安全），最多 max_clicks 次。"""
     deadline = time.time() + 90
@@ -855,8 +964,20 @@ async def confirm_pixiv_payment(page, timeout: float = 20.0, max_clicks: int = 2
             continue
         if clicks >= max_clicks:
             return "unknown", f"已点击 {clicks} 次 pixiv 支付确认，仍没有进入 3D 验证页，请查看浏览器"
-        if mark and not clicks:
-            mark("pay_ready")            # 支付页按钮可以点了
+        if not clicks:
+            if mark:
+                mark("pay_ready")            # 支付页按钮可以点了
+            if amount_check != "off" or no_click:
+                info = await pay_page_info(page, expected_amount)
+                verdict, vmsg = pay_amount_verdict(info, expected_amount)
+                info["verdict"] = verdict
+                if info_out is not None:
+                    info_out.update(info)
+                log(vmsg + (f"（页面上的金额：{info.get('ctx')[:4]}）" if verdict == "mismatch" else ""), tag="pay")
+                if verdict == "mismatch" and amount_check == "stop":
+                    return "mismatch", f"{vmsg}，按设置（pay_amount_check: stop）没有点击，请在浏览器里查看后决定"
+            if no_click:
+                return "ready", "停在 pixiv 支付确认页（按钮可点，试验模式未点击）"
         clicks += 1
         t0 = time.perf_counter()
         try:
@@ -895,12 +1016,19 @@ async def _after_create(page, T: dict, amount: int | None, cfg: Config | None = 
     c = classify(page.url)
     if c == NEED_3DS and PIXIV_CARD_CONFIRM in page.url and (cfg is None or cfg.auto_confirm_payment):
         t0 = time.perf_counter()
-        state, msg = await confirm_pixiv_payment(page, mark=mark, click_mode=getattr(cfg, "pay_click", "pw") if cfg else "pw")
+        info: dict = {}
+        state, msg = await confirm_pixiv_payment(
+            page, mark=mark, click_mode=getattr(cfg, "pay_click", "pw") if cfg else "pw", expected_amount=amount,
+            amount_check=getattr(cfg, "pay_amount_check", "warn") if cfg else "warn",
+            no_click=bool(getattr(cfg, "pay_no_click", False)) if cfg else False, info_out=info)
         T["pay_confirm_ms"] = round((time.perf_counter() - t0) * 1000)
         log(msg, tag="pay")
         if state == "locked":
-            return CheckoutResult(LOCKED, page.url, f"已锁单：{msg}。请在约 5 分钟内到手机发卡行 App 确认付款", T, amount)
-        return CheckoutResult(NEED_3DS, page.url, f"BOOTH 订单已提交，但还没锁单：{msg}", T, amount)
+            r = CheckoutResult(LOCKED, page.url, f"已锁单：{msg}。请在约 5 分钟内到手机发卡行 App 确认付款", T, amount)
+        else:
+            r = CheckoutResult(NEED_3DS, page.url, f"BOOTH 订单已提交，但还没锁单：{msg}", T, amount)
+        r.pay_info = info or None
+        return r
     if c in (NEED_COBAN, NEED_3DS):
         return CheckoutResult(c, page.url, "订单已提交，等待支付确认", T, amount)
     host, path = _path(page.url)

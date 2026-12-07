@@ -134,8 +134,9 @@ cross_origin 852~937 < skip_step2 1.5~1.66s < standard ≈2.05s。程序用的�
    第五轮实测（30+90 分档，两次各 10 轮）：命中 19/20（17 次在第 30ms 命中），没用上的额外确认页请求合计 4 个。
    可以提交 P50：580→434、563→458ms；两轮合计逐轮快 **15/20（p≈0.04）**。但 **P95 两轮都更差**（727→1069、1392→1533），
    两次约 700ms 的慢加购都出现在提前取的那一组。还不能确定是巧合，还是提前请求让服务器处理加购变慢了
-   （例如同一个会话的请求在服务器上排队）。所以：**已接入正式流程，但默认关闭**（`checkout.early_confirm_ms: []`，
-   运行时可用 `--early-confirm 30 90` 打开）。下一轮 drill 会同时比较几种时刻，并单独对比「加购完成」时间。
+   （例如同一个会话的请求在服务器上排队）。当时先接入正式流程、默认关闭。
+   **第六轮（2026-12-08 probe_lab L5，3 段 × 5 轮）**：30+90 的 P95 也更好（903→693），加购完成时间不变（P50 114→111，
+   P95 341→286），命中 42/45，满足改默认的全部条件 → **现在默认开启 [30, 90]**（`--early-confirm off` 关闭）。
    完整的链路拆解、每步改进思路和测试计划见 [docs/chain-breakdown.md](docs/chain-breakdown.md)。
 
    三组各有 1 次 403 验证，集中在第 4~5 轮（连续写操作后的风控），不计入计时。
@@ -306,18 +307,31 @@ run.bat probe_monitor <商品ID> --watch --interval 30
 ## 试验模式（离开售还早时用：一次跑完所有试验，整理成报告）
 
 ```bash
-# 只读试验：目标店铺里一件售罄的商品就够（不加购、不下单）
-run.bat probe_lab --target-item <目标店铺售罄商品ID> --only L1 L2 L3 L4 L6
-# 加购试验（有货的便宜测试商品，不下单）
+# 只读：连接空闲多久会被断开（决定保活间隔）
+run.bat probe_lab --target-item <目标店铺售罄商品ID> --only L8
+# 加购（不下单）：现状 / 提前取确认页 / 预算字段
 run.bat probe_lab --target-item <同上> --test-item <测试商品ID> --payment ucc --only L5
-# 真实锁单（可选，每次都要在手机 App 里取消）
-run.bat probe_lab --target-item <同上> --test-item <测试商品ID> --payment ucc --only L7 --lock-reps 2
+# 提交到 pixiv 支付页但不点确认（不触发 3D 验证，App 不会收到请求）：读页面金额、试着点取消
+run.bat probe_lab --target-item <同上> --test-item <测试商品ID> --payment ucc --only L7 --lock-reps 3
+# 真实锁单（可选，每次都要在手机 App 里取消；PayPal 可能在同一笔订单上再弹一次）
+run.bat probe_lab --target-item <同上> --test-item <测试商品ID> --payment ucc --only L7 --lock-mode 3ds --lock-reps 2
+# 第 1 轮的只读项目
+run.bat probe_lab --target-item <同上> --only L1 L2 L3 L4 L6
 ```
 
 - 每个项目开始前都重新打开自己的页面、做同样的预热，不会吃到前一个项目的预热；
 - 分 3 段跑，项目顺序轮换，项目内每一轮随机交替；
 - 报告给出每种做法的 P50/P95、每段的中位数（看稳不稳定）、去掉网络异常后的结果、逐轮对比的显著性，以及位置影响；
 - 结果在 `logs/lab-<时间>/`，整个文件夹发我。
+
+**2026-12-08 第 1 轮结论**（详见 docs/chain-breakdown.md）：
+
+- 提前取确认页 30+90：可以提交 P50 541→424、P95 903→693ms，逐轮 12/15 更快（p=0.04，3 段一致），加购不变慢
+  → **改为默认开启**（`early_confirm_ms` 不写或写 `[]` 都是 [30, 90]，写 `off` 关闭）；
+- 提交 → 3D 页拆开后，能改的几乎都是连接冷热：pixiv 支付页、reCAPTCHA、PayPal 三处冷连接各 +190~280ms
+  → 新增 PayPal 保活标签页、reCAPTCHA 两种连接 + 跨站框架保活、浏览器保活间隔 5 秒；
+- App 收到 10 次请求但只有 6 笔订单：是 PayPal 取消后在同一笔订单上再发起一次 3D 验证，不是重复下单；
+- 监控接口（L1）几种写法差别不显著；新开店铺页约 380ms、新开起跳页约 90ms，开售前提前打开即可。
 
 试验项目、全部优化想法和对应的试验见 [docs/experiments.md](docs/experiments.md)。
 
@@ -331,6 +345,7 @@ run.bat probe_lab --target-item <同上> --test-item <测试商品ID> --payment 
 
 日志里还会按域名汇总：每个域名多少请求、新建了几次连接、握手花多久、缓存命中几次，以及最慢的几个请求。
 不记录 Cookie、表单内容、令牌和查询参数的值（只留参数名）。
+跨站 iframe（比如 reCAPTCHA 生成令牌的框架）里的请求也会记录，带 `"oopif": true`。
 
 ## 一键启动（正式抢购用）
 

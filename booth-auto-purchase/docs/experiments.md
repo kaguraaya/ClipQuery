@@ -56,11 +56,16 @@
 
 | 想法 | 类型 | 状态 | 由谁回答 |
 |---|---|---|---|
-| 每一跳的耗时（302 → pixiv 页 → 脚本 → 按钮 → 点击 → authorization3d → PayPal） | 了解 | 🔬 | L7 + 对话记录（每个请求的各阶段、跳转链） |
-| 直接鼠标点击（`pay_click: mouse`） | 速度 | 🧪 | L7 `mouse-click` vs `pw-click` |
-| 结算标签页切到前台（`front_on_buy`） | 速度 | 🧪 | L7 `front-pw` vs `pw-click` |
-| pixiv 支付页资源预热效果 | 速度 | ✅ | 对话记录：支付页请求的缓存命中 / 复用连接 |
-| 预连 www.paypal.com | 速度 | 📋 | 对话记录：PayPal 那一跳如果是新建连接、握手明显，就加 |
+| 每一跳的耗时 | 了解 | ✅ 已拆清 | 2026-12-08 对话记录，见 chain-breakdown.md 第 1 节 |
+| 预算字段提前提交（spec），字段和金额核对一致才点确认 | 速度 | 🧪 | L5 `spec-warm`（不下单）、L7 page `spec`（停在 pixiv 页，不点确认） |
+| pixiv 页显示的金额是否等于确认页金额 | 稳定 | 🔬 | L7 page 模式每次都读；正式流程默认只提醒（`pay_amount_check: warn`） |
+| 直接鼠标点击（`pay_click: mouse`） | 速度 | 🧪 | 2 对样本不显著；点击本身省 25~90ms |
+| 结算标签页切到前台（`front_on_buy`） | 速度 | 🧪 | 看不出差别 |
+| PayPal 连接保活（paypal.com 顶级页） | 速度 | ✅ 新 | 下次对话记录：helios 那一跳 reused |
+| reCAPTCHA 带 / 不带 Cookie 两种连接 + 跨站框架连接保活 | 速度 | ✅ 新 | 下次对话记录（现在也记录跨站框架里的请求） |
+| 浏览器连接空闲多久被断开 → 保活间隔 | 速度 | 🔬 | L8 |
+| 3D 验证失败 / 取消后 PayPal 再弹一次 | 稳定 | ✅ 已弄清 | 日志提示第 2 次 3D 验证；最终失败推送通知 |
+| 库存到底在哪一步被占住 | 了解 | 📋 | 需要一件只有 1 个库存的商品（见 chain-breakdown.md 第 5 节） |
 | 提交结果不明时不重复提交、先看原页面结果 | 稳定 | ✅ | test_contention |
 
 ### 准备阶段 / 整体
@@ -72,29 +77,29 @@
 | HTTP/3 是否可用（alt-svc）、走的是哪个 Cloudflare 机房 | 了解 | 🔬 | 对话记录的 proto / colo |
 | 一键启动：填好链接、时间后自动等待并抢购 | 稳定 | ✅ | setup_wizard + start |
 
-## 3. 推荐的运行顺序
+## 3. 推荐的运行顺序（第 2 轮）
 
 ```
-# A. 只读试验（目标店铺的售罄商品就够；不加购、不下单），约 10~15 分钟
-run.bat probe_lab --target-item <目标店铺售罄商品ID> --only L1 L2 L3 L4 L6
+# A. 只读：连接空闲多久会断（决定保活间隔），约 8 分钟
+run.bat probe_lab --target-item <目标店铺售罄商品ID> --only L8
 
-# B. 加购试验（有货的便宜测试商品；不下单），3 段 × 5 轮 × 4 种做法，约 15 分钟
+# B. 加购（不下单）：现状 vs 预算字段，3 段 × 5 轮，约 12 分钟
 run.bat probe_lab --target-item <同上> --test-item <测试商品ID> --payment ucc --only L5
 
-# C. 真实锁单（可选；每次都要在手机 App 里取消）：3 种做法 × 2 次 = 6 笔待付款订单
-run.bat probe_lab --target-item <同上> --test-item <测试商品ID> --payment ucc --only L7 --lock-reps 2
+# C. 提交到 pixiv 支付页、不点确认（App 不会收到请求）：normal vs spec 各 3 次 = 6 笔未付款订单，
+#    程序会读 pixiv 页的金额并试着点页面上的取消
+run.bat probe_lab --target-item <同上> --test-item <测试商品ID> --payment ucc --only L7 --lock-reps 3
 
-# D. 开售前监视（长时间挂着，低频；目标店铺的售罄商品）
-run.bat probe_watch <目标店铺售罄商品ID>
+# D.（可选）真实锁单 2 次，看新的连接保活在 3D 页那一跳的效果（每次要在 App 里取消，可能要取消两次）
+run.bat probe_lab --target-item <同上> --test-item <测试商品ID> --payment ucc --only L7 --lock-mode 3ds --lock-variants mouse-click --lock-reps 2
 ```
 
-A、B 可以合成一次（不写 `--only`，L7 默认不跑）。每次结果在 `logs/lab-<时间>/`：
-`report.txt`（报告）、`trials.jsonl`（每次试验）、`netlog-*.jsonl`（对话记录），整个文件夹打包发我。
+每次结果在 `logs/lab-<时间>/`：`report.txt`、`trials.jsonl`、`netlog-*.jsonl`，整个文件夹打包发我。
 
 ## 4. 之后的路线
 
-1. 先跑 A、B，得到各项的速度合集和稳定性；
-2. 根据 L5 决定提前取确认页的时刻（或不开）；根据「页面晚拿到」决定要不要做干净标签页；
-3. 跑 C，拆清楚 S6~S8，决定 `pay_click` / `front_on_buy`，看要不要预连 PayPal；
-4. 开售前用 probe_watch 盯目标店铺，确认接口在上架那一刻的表现；
-5. 把选定的做法写进默认配置，用 setup_wizard 填好链接和时间，start 一键运行。
+1. ~~A、B 第 1 轮~~（2026-12-08 已完成）：提前取确认页 30+90 改为默认；S6~S8 拆清；找到连接冷热问题并修复；
+2. 第 2 轮：L8 定保活间隔；L5 / L7 看预算字段能省多少、字段和 pixiv 页金额是否每次都一致；
+3. 如果 spec 每次都一致且明显更快：正式流程接入（开售时第一次取到目标商品的确认页后，同一件商品的重试 / 第二件
+   直接用模板；或者开售前你确认运费后填进配置），仍然保留「核对一致才点 pixiv 确认」；
+4. 开售前用 probe_watch 盯目标店铺；把选定的做法写进默认配置，用 setup_wizard 填好链接和时间，start 一键运行。

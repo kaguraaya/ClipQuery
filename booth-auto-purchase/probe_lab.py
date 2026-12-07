@@ -2,17 +2,24 @@
 
     run.bat probe_lab --target-item <目标店铺里一件售罄的商品ID> --test-item <有货的便宜测试商品ID> --payment ucc
     run.bat probe_lab --target-item 123 --only L1 L3 L4            # 只跑其中几项（不需要测试商品的都是只读）
-    run.bat probe_lab --target-item 123 --test-item 456 --lock-reps 2   # 加上真实锁单试验（每次都要你在 App 里取消）
+    run.bat probe_lab --target-item 123 --test-item 456 --only L7 --lock-reps 3   # 提交到 pixiv 支付页（不点确认）
+    run.bat probe_lab --target-item 123 --test-item 456 --only L7 --lock-mode 3ds --lock-reps 2   # 真实锁单（要在 App 里取消）
 
 试验项目（--only / --skip 选择，默认全部能跑的）：
   L1 监控接口延迟        目标店铺的售罄商品：店铺域名 JSON / booth.pm JSON / 带随机参数的 JSON / 店铺页内 fetch（只读）
   L2 新建连接的代价      结算 / 店铺 / pixiv 支付域名：复用连接 vs 每次新建连接（看保活、预热省多少）（只读）
   L3 浏览器往返基线      起跳页上：边缘缓存 / 穿透到服务器 / 目标店铺空购物车的确认页请求（只读，购物车非空时跳过这一项）
   L4 reCAPTCHA 令牌      新开起跳页的首个令牌、热令牌、闲置 15 秒后的令牌（只读）
-  L5 加购 → 可以提交      测试商品：--drill-variants 里的做法（和 probe_drill 完全相同），每次结束移出购物车（不下单）
+  L5 加购 → 可以提交      测试商品：--drill-variants 里的做法（和 probe_drill 完全相同），每次结束移出购物车（不下单）；
+                         spec-warm = 预算字段（不取确认页，加购一返回就可以提交），同时读一次确认页核对字段是否完全一致
   L6 准备阶段            新开目标店铺商品页、新开起跳页各要多久（决定开售前多早开始准备）（只读）
-  L7 真实锁单（可选）     测试商品：提交订单 → pixiv 确认 → 3D 验证页。比较点击方式 / 前台标签页。
-                         **每次都会生成一笔待付款订单，必须在手机 App 里取消**；只在第 1 段跑，次数 = --lock-reps × 做法数
+  L7 真实提交（可选）     测试商品，只在第 1 段跑，次数 = --lock-reps × 做法数：
+                         --lock-mode page（默认）：提交订单 → pixiv 支付页按钮可点为止，不点确认（不触发 3D 验证、App 不会
+                           收到请求），读页面上的金额核对，再点页面上的取消；比较 normal（现状）和 spec（预算字段）
+                         --lock-mode 3ds：点确认进入 3D 验证（**每次都要在手机 App 里取消**；PayPal 取消后可能在同一笔订单上
+                           再弹一次），比较点击方式 / 前台标签页
+  L8 连接空闲多久会断    结算 / 店铺 / pixiv 支付 / PayPal 四个域名：空闲 3~40 秒后第一个请求是否要新建连接（只读），
+                         用来定保活间隔
 
 公平性（控制变量）：
   - 每一段（block）里项目的顺序轮换，每个项目在每一段开始前：关掉旧标签页、重新打开自己要用的页面和连接，
@@ -41,8 +48,8 @@ from urllib.parse import urlencode
 import httpx
 
 import probe_drill as PD
-from booth.checkout import (LOCKED, CheckoutResult, cart_verdict, open_launchpad_page, recaptcha_token, run_checkout,
-                            step3_fields, warm_recaptcha)
+from booth.checkout import (LOCKED, CheckoutResult, cart_verdict, fast_prepare, open_launchpad_page, pairs_diff,
+                            recaptcha_token, run_checkout, spec_pairs, start_early_probes, step3_fields, warm_recaptcha)
 from booth.common import (JS_CART_ADD, JS_CART_ENSURE, JS_CART_REMOVE, LOG_DIR, connect, fetch_json, load_config, log,
                           pick_variations, resolve_proxy)
 from booth.http_engine import HttpEngine
@@ -197,7 +204,9 @@ class L2Conn(Exp):
 
     def client(self):
         kw = {"transport": TRANSPORT} if TRANSPORT else {"http2": True, "proxy": self.lab.proxy}
-        return httpx.AsyncClient(timeout=10, headers={"User-Agent": self.lab.ua}, **kw)
+        # httpx 默认空闲 5 秒就关掉连接（2026-12-08 第一次 L2 的 warm 一半其实是新连接，就是这个原因）
+        return httpx.AsyncClient(timeout=10, headers={"User-Agent": self.lab.ua},
+                                 limits=httpx.Limits(keepalive_expiry=120), **kw)
 
     async def setup(self):
         self.warm = self.client()
@@ -265,7 +274,7 @@ class L4Token(Exp):
     async def setup(self):
         self.lp = await self.open(launchpad=True)
         w = await warm_recaptcha(self.lp)
-        self.first = w.get("first_token_ms")
+        self.first = round(w["first_token_ms"]) if isinstance(w.get("first_token_ms"), (int, float)) else None
         log(f"L4：新起跳页的首个令牌 {self.first}ms（记为「first-token」）", tag="lab")
         self.lab.record_extra(self, "first-token", {"ms": self.first, "ok": bool(w.get("ok"))})
 
@@ -300,12 +309,20 @@ class L5Drill(Exp):
         if others:
             raise Skip(f"测试商品那家店的购物车里还有其它商品 {others}，请先清空")
         self.cf = 0
+        self.template = None
+        if any(v.startswith("spec") for v in self.variants):
+            self.template = await capture_template(self.shop, self.lp, self.lab.cfg, t, self.csrf)
+            if not self.template:
+                log("L5：没取到确认页字段模板 → 这一段不跑 spec", tag="lab")
+                self.variants = [v for v in self.variants if not v.startswith("spec")]
 
     async def trial(self, v):
         t = self.lab.test
         if self.cf >= 2:
             return {"ok": False, "skip": True, "err": "连续遇到 Cloudflare 验证，这一段不再加购"}
         try:
+            if v.startswith("spec"):
+                return await self.spec(v)
             r = await PD.one(self.shop, self.lp, self.lab.cfg, t["uuid"], t["vid"], t["price"], self.csrf, v,
                              self.lab.args.idle, [30.0, 90.0])
         finally:
@@ -318,6 +335,62 @@ class L5Drill(Exp):
         return {"ms": r.get("ready"), "ok": str(r.get("result", "")).startswith("ready"), "result": r.get("result"),
                 "add_done": r.get("add_done"), "early": r.get("early"), "early_hit_at": r.get("early_hit_at"),
                 "st3_seg": (r.get("st3") or {}).get("seg"), "last": r.get("last"), "err": r.get("err")}
+
+
+    async def spec(self, v: str) -> dict:
+        """预算字段提前提交（不下单）：令牌事先备好（正式流程里由起跳页滚动生成），加购一返回就用模板字段「可以提交」；
+        同时照常提前取一次确认页（加购发出后 30ms），拿它核对模板字段是否和服务器这次给的完全一致。"""
+        t, cfg = self.lab.test, self.lab.cfg
+        await asyncio.gather(self.shop.evaluate(PD.PING), self.lp.evaluate(PD.PING))   # 和其它做法一样的保活
+        await asyncio.sleep(0.5)
+        tok = await recaptcha_token(self.lp)
+        if not tok.get("ok"):
+            return {"ok": False, "err": f"令牌失败 {tok.get('err')}"}
+        t0 = time.perf_counter()
+        add_task = asyncio.ensure_future(asyncio.wait_for(
+            self.shop.evaluate(JS_CART_ADD, {"vid": t["vid"], "manual": True}), 15))
+
+        async def verify():
+            await asyncio.wait({add_task}, timeout=0.03)      # 加购发出后 30ms，或加购一返回（先到者）
+            p = await fast_prepare(self.lp, t["uuid"], cfg.payment_type, self.csrf, max_tries=1, token_mode="none")
+            if not (p.get("ok") and p.get("pairs")):     # 太早（加购还没生效）：加购完成后再读一次
+                await add_task
+                p = await fast_prepare(self.lp, t["uuid"], cfg.payment_type, self.csrf, max_tries=2, token_mode="none")
+            return p, time.perf_counter()
+        ver = asyncio.ensure_future(verify())
+        try:
+            add = await add_task
+        except Exception as e:
+            ver.add_done_callback(lambda f: f.cancelled() or f.exception())
+            return {"ok": False, "err": f"加购超时/失败 {e!r}"[:100]}
+        t_add = time.perf_counter()
+        if not (200 <= (add.get("status") or 0) < 400):
+            ver.add_done_callback(lambda f: f.cancelled() or f.exception())
+            return {"ok": False, "err": f"加购 {add.get('status')}"}
+        pairs = spec_pairs(self.template, self.csrf, tok.get("token") or tok.get("t") or "")
+        ready = (time.perf_counter() - t0) * 1000
+        p, t_ver = await ver
+        diff = pairs_diff(pairs, p.get("pairs"))
+        return {"ms": ready, "ok": True, "result": "ready-spec", "add_done": round((t_add - t0) * 1000),
+                "verify_at": round((t_ver - t0) * 1000), "spec_match": not diff, "spec_diff": diff[:8],
+                "verify_amount": p.get("amount"), "spec_amount": next((int(x) for k, x in pairs
+                                                                       if k == "amount_of_customer_payment"), None)}
+
+
+async def capture_template(shop, lp, cfg, t: dict, csrf) -> list | None:
+    """加购一次、取确认页的订单字段当模板，再移出购物车（不下单）。"""
+    try:
+        r = await shop.evaluate(JS_CART_ADD, {"vid": t["vid"], "manual": True})
+        if not (200 <= (r.get("status") or 0) < 400):
+            return None
+        await asyncio.sleep(0.3)
+        p = await fast_prepare(lp, t["uuid"], cfg.payment_type, csrf, max_tries=3, token_mode="none")
+        return [[k, v] for k, v in p.get("pairs") or []] or None
+    finally:
+        try:
+            await shop.evaluate(JS_CART_REMOVE, {"vid": t["vid"]})
+        except Exception:
+            pass
 
 
 class L6Prep(Exp):
@@ -348,11 +421,25 @@ class L6Prep(Exp):
 
 
 class L7Lock(Exp):
-    id, title, needs = "L7", "真实锁单：提交 → pixiv 确认 → 3D 验证页（测试商品，每次要在 App 里取消）", "test"
-    unit = "ms（提交请求发出 → 3D 验证页，越小越好）"
+    id, needs = "L7", "test"
     only_blocks = {1}
     timeout = 600.0
     gap = 2.0
+
+    @property
+    def page_mode(self) -> bool:
+        return self.lab.args.lock_mode == "page"
+
+    @property
+    def title(self):
+        if self.page_mode:
+            return "真实提交到 pixiv 支付页（测试商品，不点确认 = 不触发 3D 验证、App 不会收到请求）"
+        return "真实锁单：提交 → pixiv 确认 → 3D 验证页（测试商品，每次要在 App 里取消）"
+
+    @property
+    def unit(self):
+        end = "pixiv 支付页按钮可点" if self.page_mode else "3D 验证页"
+        return f"ms（加购请求发出 → {end}，越小越好）"
 
     def default_variants(self):
         return list(self.lab.args.lock_variants)
@@ -364,23 +451,66 @@ class L7Lock(Exp):
         self.csrf = await self.shop.evaluate("() => document.querySelector('meta[name=csrf-token]')?.content")
         await self.shop.evaluate(JS_CART_REMOVE, {"vid": t["vid"]})
         import bot as botmod
-        try:                       # 和正式流程一样预热支付页资源（失败不影响试验）
+        self.bm = botmod
+        self.pay = self.paypal = None
+        try:                       # 和正式流程一样预热支付页资源 + PayPal 连接，并且一直保活（失败不影响试验）
             self.pay = await self.open()
             await self.pay.goto("https://payment.pixiv.net/robots.txt", wait_until="domcontentloaded", timeout=15000)
-            await self.pay.evaluate(botmod.JS_PAY_PREWARM, botmod.PAY_PREWARM_URLS)
+            self.paypal = await self.open()
+            await self.paypal.goto(botmod.PAYPAL_PREWARM_URL, wait_until="domcontentloaded", timeout=15000)
+            await self.warm_tick()
         except Exception as e:
             log(f"L7：预热支付页资源失败（不影响试验）{e!r}"[:120], tag="lab")
+        self.template = None
+        if any(v.startswith("spec") for v in self.variants):
+            lp = await self.open(launchpad=True)
+            await warm_recaptcha(lp)
+            self.template = await capture_template(self.shop, lp, self.lab.cfg, t, self.csrf)
+            if not self.template:
+                log("L7：没取到确认页字段模板 → 不跑 spec", tag="lab")
+                self.variants = [v for v in self.variants if not v.startswith("spec")]
+        self.ka = asyncio.ensure_future(self.keepalive())
+
+    async def warm_tick(self):
+        jobs = []
+        if self.pay and not self.pay.is_closed():
+            jobs.append(self.pay.evaluate(self.bm.JS_PAY_PREWARM, {"urls": self.bm.PAY_PREWARM_URLS,
+                                                                    "frames": self.bm.PAY_PREWARM_FRAMES}))
+        if self.paypal and not self.paypal.is_closed():
+            jobs.append(self.paypal.evaluate(self.bm.JS_PAY_PREWARM, {"urls": self.bm.PAYPAL_PREWARM_URLS}))
+        await asyncio.gather(*jobs, return_exceptions=True)
+
+    async def keepalive(self):
+        while True:
+            await asyncio.sleep(self.lab.cfg.tab_keepalive_seconds)
+            try:
+                await asyncio.wait_for(asyncio.gather(self.warm_tick(), self.shop.evaluate(PD.PING),
+                                                      return_exceptions=True), 9)
+            except Exception:
+                pass
+
+    async def teardown(self):
+        if getattr(self, "ka", None):
+            self.ka.cancel()
+        await super().teardown()
 
     async def warmup(self):
         await self.run(self.variants[0], live=False)      # 预热：走到「可以提交」为止，不下单
 
     async def trial(self, v):
-        ans = (await asyncio.to_thread(
-            input, f"\n[L7] 即将真实下单一次（做法 {v}），会进入 3D 验证。按回车开始，输入 s 跳过：")).strip().lower()
+        if self.page_mode:
+            ans = (await asyncio.to_thread(
+                input, f"\n[L7] 即将真实提交一次订单（做法 {v}），停在 pixiv 支付页不点确认、App 不会收到请求。"
+                       f"按回车开始，输入 s 跳过：")).strip().lower()
+        else:
+            ans = (await asyncio.to_thread(
+                input, f"\n[L7] 即将真实下单一次（做法 {v}），会进入 3D 验证。按回车开始，输入 s 跳过：")).strip().lower()
         if ans == "s":
             return {"ok": False, "skip": True, "err": "你选择了跳过"}
         r = await self.run(v, live=True)
-        await asyncio.to_thread(input, "[L7] 请在手机 App 里取消 / 拒绝这次付款，完成后按回车继续：")
+        if not self.page_mode:
+            await asyncio.to_thread(input, "[L7] 请在手机 App 里取消 / 拒绝这次付款（PayPal 可能会再弹一次，"
+                                           "同一笔订单，再取消一次即可），完成后按回车继续：")
         return r
 
     async def run(self, v: str, live: bool) -> dict:
@@ -389,38 +519,169 @@ class L7Lock(Exp):
         await warm_recaptcha(lp)
         if "front" in v:
             await lp.bring_to_front()
-        r = await self.shop.evaluate(JS_CART_ADD, {"vid": t["vid"], "manual": True})
+        old = (cfg.pay_click, cfg.auto_confirm_payment, cfg.auto_click_create, cfg.pay_no_click)
+        cfg.pay_click = "mouse" if "mouse" in v or v.startswith("spec") else "pw"
+        cfg.auto_confirm_payment = cfg.auto_click_create = True
+        cfg.pay_no_click = self.page_mode
+        spec = v.startswith("spec")
+        tok = None
+        if spec:
+            tok = await recaptcha_token(lp)              # 正式流程里由起跳页事先滚动生成
+            if not tok.get("ok"):
+                return {"ok": False, "err": f"令牌失败 {tok.get('err')}"}
+        t_add0 = time.perf_counter()
+        add_task = asyncio.ensure_future(self.shop.evaluate(JS_CART_ADD, {"vid": t["vid"], "manual": True}))
+        early = ver = None
+        ver_sent = asyncio.Event()
+        if spec:
+            async def verify():
+                await asyncio.wait({add_task}, timeout=0.03)   # 加购发出后 30ms，或加购一返回（先到者）
+                ver_sent.set()
+                p = await fast_prepare(lp, t["uuid"], cfg.payment_type, self.csrf, max_tries=1, token_mode="none")
+                if not (p.get("ok") and p.get("pairs")):
+                    await add_task
+                    p = await fast_prepare(lp, t["uuid"], cfg.payment_type, self.csrf, max_tries=2, token_mode="none")
+                return p, time.perf_counter()
+            ver = asyncio.ensure_future(verify())
+        elif cfg.early_confirm_ms:
+            early = start_early_probes(lp, t["uuid"], cfg.payment_type, self.csrf, cfg.early_confirm_ms, add_task)
+        try:
+            r = await add_task
+        except Exception as e:
+            return {"ok": False, "err": f"加购失败 {e!r}"[:100]}
+        t_add = time.perf_counter()
         if not (200 <= (r.get("status") or 0) < 400):
             return {"ok": False, "err": f"加购 {r.get('status')}"}
 
         async def pre_create():
             ens = await self.shop.evaluate(JS_CART_ENSURE, {"expected": {str(t["vid"]): 1}})
             return cart_verdict(ens, {str(t["vid"]): 1})
-        old = (cfg.pay_click, cfg.auto_confirm_payment, cfg.auto_click_create)
-        cfg.pay_click = "mouse" if "mouse" in v else "pw"
-        cfg.auto_confirm_payment = cfg.auto_click_create = True
+        out: dict = {"add_done": round((t_add - t_add0) * 1000)}
         try:
-            res: CheckoutResult = await run_checkout(lp, t["uuid"], cfg, tag="lab", route="direct_step3",
-                                                     expected_total=t["price"], pre_create=pre_create,
-                                                     stop_before_create=not live, token=self.csrf)
+            if spec:
+                # 核对用的确认页请求必须先于提交发出（提交后购物车会被清空，再读就读不到了）
+                await asyncio.wait_for(ver_sent.wait(), 5)
+                await asyncio.sleep(0.005)
+                res = await self.run_spec(lp, live, tok.get("token") or "")
+                p, t_ver = await ver
+                diff = pairs_diff(spec_pairs(self.template, self.csrf, ""), p.get("pairs"))
+                out.update(spec_match=not diff, spec_diff=diff[:8], verify_at=round((t_ver - t_add0) * 1000),
+                           verify_amount=p.get("amount"))
+            else:
+                res = await run_checkout(lp, t["uuid"], cfg, tag="lab", route="direct_step3",
+                                         expected_total=t["price"], pre_create=pre_create,
+                                         stop_before_create=not live, token=self.csrf, early=early)
         finally:
-            cfg.pay_click, cfg.auto_confirm_payment, cfg.auto_click_create = old
+            cfg.pay_click, cfg.auto_confirm_payment, cfg.auto_click_create, cfg.pay_no_click = old
             if not live:
                 await self.shop.evaluate(JS_CART_REMOVE, {"vid": t["vid"]})
         T = res.timings or {}
+        off = ((res.t0 or t_add0) - t_add0) * 1000        # run_checkout 的计时起点相对「加购发出」
+
+        def at(k):
+            return None if T.get(k) is None else round(T[k] + off)
         seg = {}
-        for a, b, name in (("create_sent", "create_commit", "提交→pixiv 页开始返回"),
-                           ("create_commit", "pay_ready", "→确认按钮可点"), ("pay_ready", "pay_click", "→点击发出"),
-                           ("pay_click", "pay_locked", "→3D 验证页")):
-            if T.get(a) is not None and T.get(b) is not None:
-                seg[name] = round(T[b] - T[a])
-        ms = (T["pay_locked"] - T["create_sent"]) if live and T.get("pay_locked") and T.get("create_sent") else None
-        log(f"L7 {v}: {res.status} {seg} {res.detail[:80]}", tag="lab")
-        return {"ms": ms, "ok": res.status == LOCKED if live else True, "status": res.status,
-                "seg": seg, "detail": res.detail[:120]}
+        pts = [("加购发出", 0), ("提交发出", at("create_sent")), ("pixiv 页开始返回", at("create_commit")),
+               ("按钮可点", at("pay_ready")), ("点击发出", at("pay_click")), ("3D 验证页", at("pay_locked"))]
+        prev = None
+        for name, x in pts:
+            if x is None:
+                continue
+            if prev is not None:
+                seg[f"→{name}"] = x - prev[1]
+            prev = (name, x)
+        end = at("pay_ready") if self.page_mode else at("pay_locked")
+        info = res.pay_info or {}
+        out.update(seg=seg, status=res.status, detail=res.detail[:160], early=T.get("early"),
+                   amount=res.amount, pay_amounts=info.get("amounts"), pay_verdict=info.get("verdict"),
+                   pay_ctx=(info.get("ctx") or [])[:4], pay_cancel=info.get("cancel"))
+        ok = (res.status == LOCKED) if live and not self.page_mode else (end is not None) if live else True
+        out.update(ms=end if live else None, ok=ok)
+        log(f"L7 {v}: {res.status} {seg} 金额核对 {info.get('verdict')} {info.get('amounts')}"
+            + (f" 核对字段 {'一致 ✔' if out.get('spec_match') else '不一致 ✘ ' + str(out.get('spec_diff'))}"
+               if spec and live else ""), tag="lab")
+        if live and self.page_mode:
+            out["cancel"] = await self.cancel_order(lp, info)
+        return out
+
+    async def run_spec(self, lp, live: bool, token: str) -> CheckoutResult:
+        """预算字段提前提交：加购一返回就用模板字段提交（不等确认页）。只在 page 模式（不点确认）下真实提交。"""
+        from booth.checkout import _submit_create_flag, make_marker
+        cfg = self.lab.cfg
+        T: dict = {}
+        t0 = time.perf_counter()
+        mark = make_marker(T, t0)
+        pairs = spec_pairs(self.template, self.csrf, token)
+        amount = next((int(x) for k, x in pairs if k == "amount_of_customer_payment"), None)
+        if not live:
+            return CheckoutResult("READY_TO_CONFIRM", lp.url, "dry-run（预算字段）", T, amount, t0=t0)
+        action = "https://checkout.booth.pm/checkout/create"
+        res = await _submit_create_flag(lp, cfg, T, mark, action, pairs, amount, "spec-create-timeout")
+        res.t0 = t0
+        return res
+
+    async def cancel_order(self, page, info: dict) -> str:
+        """page 模式：试着点 pixiv 支付页上的「取消 / 返回」，让这笔没付款的订单作废并回到 BOOTH。"""
+        from booth.checkout import PIXIV_CARD_CONFIRM
+        if PIXIV_CARD_CONFIRM not in page.url:
+            return "不在 pixiv 支付页"
+        for c in info.get("cancel") or []:
+            try:
+                loc = page.get_by_text(c["text"], exact=True).first
+                async with page.expect_navigation(wait_until="commit", timeout=15000):
+                    await loc.click(timeout=5000)
+                await asyncio.sleep(1.5)
+                host = page.url.split("/")[2] if "://" in page.url else page.url
+                log(f"L7：点了 pixiv 支付页上的「{c['text']}」→ {host}", tag="lab")
+                return f"点了「{c['text']}」→ {host}"
+            except Exception as e:
+                log(f"L7：点「{c.get('text')}」失败 {repr(e)[:120]}", tag="lab")
+        log("L7：pixiv 支付页上没找到能用的取消链接：这笔订单没有付款，请到 BOOTH 的订单列表确认它会自动作废"
+            "（或手动取消）", tag="lab")
+        return "没找到取消链接"
 
 
-ALL_EXPS = [L1Monitor, L2Conn, L3Rtt, L4Token, L5Drill, L6Prep, L7Lock]
+class L8Idle(Exp):
+    id, title = "L8", "浏览器连接空闲多久会被断开（只读）"
+    unit = "ms（空闲后第一个请求的总耗时；新建连接会多约 200ms）"
+    max_rounds = 2
+    gap = 0.5
+    timeout = 120.0
+    def default_variants(self):
+        return [f"idle-{g:g}" for g in self.lab.args.idle_gaps]
+
+    def pairs(self):
+        return []
+
+    async def setup(self):
+        t = self.lab.target
+        import bot as botmod
+        self.tabs = {"结算 checkout.booth.pm": await self.open(launchpad=True),
+                     f"店铺 {t['sub']}.booth.pm": await self.open(f"https://{t['sub']}.booth.pm/items/{t['item']}"),
+                     "pixiv 支付 payment.pixiv.net": await self.open("https://payment.pixiv.net/robots.txt"),
+                     "PayPal www.paypal.com": await self.open(botmod.PAYPAL_PREWARM_URL)}
+
+    async def warmup(self):
+        await self.ping_all()
+
+    async def ping_all(self) -> dict:
+        names = list(self.tabs)
+        rs = await asyncio.gather(*[self.tabs[n].evaluate(JS_TIMED, {"u": "/robots.txt"}) for n in names],
+                                  return_exceptions=True)
+        return {n: (r if isinstance(r, dict) else {"ok": False, "err": repr(r)[:60]}) for n, r in zip(names, rs)}
+
+    async def trial(self, v):
+        g = float(v.split("-")[1])
+        await self.ping_all()                 # 先用一次（建立/唤醒连接）
+        await asyncio.sleep(g)                # 空闲 g 秒（不计入）
+        rs = await self.ping_all()
+        hosts = {n: {"new": r.get("newConn"), "ms": round(r["total"]) if r.get("total") is not None else None,
+                     "ok": bool(r.get("ok"))} for n, r in rs.items()}
+        xs = [h["ms"] for h in hosts.values() if h["ms"] is not None]
+        return {"ms": statistics.median(xs) if xs else None, "ok": bool(xs), "hosts": hosts}
+
+
+ALL_EXPS = [L1Monitor, L2Conn, L3Rtt, L4Token, L5Drill, L6Prep, L7Lock, L8Idle]
 
 
 # ============================================================================ 运行
@@ -503,8 +764,12 @@ class Lab:
             log(f"共 {len(exps)} 项 × {a.blocks} 段，每段每项 {a.reps} 轮；预计约 {est / 60:.0f} 分钟"
                 f"（不含 L7 等你操作的时间）。结果目录：{self.out}", tag="lab")
             if any(e.id == "L7" for e in exps):
-                log(f"⚠ L7 会真实下单 {a.lock_reps * len(exps[[e.id for e in exps].index('L7')].variants)} 次，"
-                    f"每次都要你在手机 App 里取消", tag="lab")
+                n7 = a.lock_reps * len(exps[[e.id for e in exps].index('L7')].variants)
+                if a.lock_mode == "page":
+                    log(f"⚠ L7 会真实提交 {n7} 笔订单，停在 pixiv 支付页不点确认（App 不会收到请求），"
+                        f"程序会试着点页面上的取消；没付款的订单不会扣款", tag="lab")
+                else:
+                    log(f"⚠ L7 会真实下单 {n7} 次并进入 3D 验证，每次都要你在手机 App 里取消", tag="lab")
             if not a.yes and (await asyncio.to_thread(input, "开始？(Y/n) ")).strip().lower() == "n":
                 return
 
@@ -512,11 +777,13 @@ class Lab:
                 k = (b - 1) % len(base_order)
                 order = base_order[k:] + base_order[:k]          # 轮换：每个项目轮流排在前面
                 order = [e for e in order if not e.only_blocks or b in e.only_blocks]
+                if not order:
+                    continue                                  # 这一段没有要跑的项目（比如只跑 L7）：不空等
                 log(f"===== 第 {b}/{a.blocks} 段：顺序 {' → '.join(e.id for e in order)} =====", tag="lab")
                 for pos, e in enumerate(order, 1):
                     await self.run_exp(e, b, pos)
                     await asyncio.sleep(a.cooldown)
-                if b < a.blocks:
+                if b < a.blocks and any(not e.only_blocks or (b + 1) in e.only_blocks for e in exps):
                     log(f"段间休息 {a.block_gap:g}s（让网络 / 服务器状态自然变化，检验结果是否稳定）", tag="lab")
                     await asyncio.sleep(a.block_gap)
 
@@ -538,7 +805,7 @@ class Lab:
             await pw.stop()
 
     def estimate(self, exps) -> float:
-        per = {"L1": 0.6, "L2": 0.8, "L3": 0.8, "L4": 8.0, "L5": 6.0, "L6": 4.0, "L7": 30.0}
+        per = {"L1": 0.6, "L2": 0.8, "L3": 0.8, "L4": 8.0, "L5": 6.0, "L6": 4.0, "L7": 30.0, "L8": 20.0}
         tot = 0.0
         for e in exps:
             blocks = len(e.only_blocks) if e.only_blocks else self.args.blocks
@@ -699,15 +966,65 @@ def analyze(trials: list[dict], exps: list[Exp]) -> tuple[list[str], dict]:
                 if ad:
                     L.append(f"  {v} 加购完成 P50 {round(statistics.median(ad))} / P95 {round(PD.pct(ad, 0.95))}，"
                              f">400ms {sum(x > 400 for x in ad)} 次")
+            L += spec_lines(ts)
         if e.id == "L7":
             for t in ts:
                 L.append(f"  {t['variant']} 段{t.get('block')} 轮{t.get('round')}：{t.get('status')} {t.get('seg')}")
+                L.append(f"      提交金额 {t.get('amount')}，pixiv 页金额 {t.get('pay_amounts')} → {t.get('pay_verdict')}"
+                         f"  {t.get('pay_ctx') or ''}"
+                         + (f"；预算字段核对 {'一致' if t.get('spec_match') else '不一致 ' + str(t.get('spec_diff'))}"
+                            f"（核对结果在加购发出后 {t.get('verify_at')}ms 到）" if t.get("spec_match") is not None else "")
+                         + (f"；取消：{t.get('cancel')}" if t.get("cancel") else ""))
+            L += spec_lines(ts)
+        if e.id == "L8":
+            L += idle_lines(ts)
         summ["exps"][e.id] = {"variants": es, "pairs": pairs_out}
     L += ["", "===== 速度合集（P50 / P95，ms）====="]
     for eid, v, p50, p95, ok, n in collection:
         L.append(f"  {eid} {v:18} {p50:>6} / {p95:<6} 成功 {ok}/{n}")
     summ["collection"] = [dict(zip(("exp", "variant", "p50", "p95", "ok", "n"), c)) for c in collection]
     return L, summ
+
+
+def spec_lines(ts: list[dict]) -> list[str]:
+    """预算字段提前提交：模板和服务器这次给的字段是否完全一致、核对结果多久到。"""
+    sp = [t for t in ts if t.get("spec_match") is not None]
+    if not sp:
+        return []
+    ok = sum(bool(t["spec_match"]) for t in sp)
+    va = [t["verify_at"] for t in sp if isinstance(t.get("verify_at"), (int, float))]
+    am = sum(t.get("verify_amount") == (t.get("spec_amount") or t.get("amount")) for t in sp)
+    out = [f"  预算字段：{len(sp)} 次里字段完全一致 {ok} 次、金额一致 {am} 次"
+           + (f"；核对用的确认页在加购发出后 P50 {round(statistics.median(va))} / P95 {round(PD.pct(va, 0.95))}ms 到"
+              if va else "")]
+    bad = [t.get("spec_diff") for t in sp if not t["spec_match"]]
+    if bad:
+        out.append(f"  不一致的字段：{bad[:5]}")
+    return out
+
+
+def idle_lines(ts: list[dict]) -> list[str]:
+    """L8：每个域名、每种空闲时长，空闲后第一个请求新建连接的比例。"""
+    hosts: dict = {}
+    for t in ts:
+        g = t["variant"].split("-")[1]
+        for h, r in (t.get("hosts") or {}).items():
+            hosts.setdefault(h, {}).setdefault(g, []).append(r)
+    if not hosts:
+        return []
+    gaps = sorted({g for d in hosts.values() for g in d}, key=float)
+    out = ["  空闲后第一个请求：新建连接次数/总次数（耗时中位 ms）"]
+    out.append("  " + "域名".ljust(30) + "".join(f"空闲{g}s".rjust(16) for g in gaps))
+    for h, d in hosts.items():
+        cells = []
+        for g in gaps:
+            rs = [r for r in d.get(g, []) if r.get("ok")]
+            ms = [r["ms"] for r in rs if r.get("ms") is not None]
+            cells.append((f"{sum(bool(r.get('new')) for r in rs)}/{len(rs)}" +
+                          (f"({round(statistics.median(ms))})" if ms else "")).rjust(16))
+        out.append("  " + h[:30].ljust(30) + "".join(cells))
+    out.append("  → 保活间隔（polling.tab_keepalive_interval）要比「开始出现新建连接」的那个空闲时长短")
+    return out
 
 
 async def main() -> None:
@@ -724,11 +1041,19 @@ async def main() -> None:
     ap.add_argument("--only", nargs="+", default=[], help="只跑这些项目，如 L1 L3")
     ap.add_argument("--skip", nargs="+", default=[], help="不跑这些项目")
     ap.add_argument("--drill-variants", nargs="+",
-                    default=["manual-warm", "early-warm@30+90", "early-warm@10+40+90", "early-warm@60+120"])
+                    default=["manual-warm", "early-warm@30+90", "spec-warm"],
+                    help="L5 做法：manual-warm / early-warm@30+90（现在的默认）/ spec-warm（预算字段：加购一返回就可以提交，"
+                         "同时读一次确认页核对字段）等")
     ap.add_argument("--idle", type=float, default=25, help="L5 cold 做法的闲置秒数")
-    ap.add_argument("--lock-reps", type=int, default=0, help="L7 真实锁单：每种做法几次（默认 0 = 不跑）")
-    ap.add_argument("--lock-variants", nargs="+", default=["pw-click", "mouse-click", "front-pw"],
-                    help="L7 做法：pw-click（现状）/ mouse-click / front-pw / front-mouse")
+    ap.add_argument("--lock-reps", type=int, default=0, help="L7：每种做法几次（默认 0 = 不跑）")
+    ap.add_argument("--lock-mode", choices=["page", "3ds"], default="page",
+                    help="L7：page（默认）= 提交订单后停在 pixiv 支付页、不点确认（不触发 3D 验证，App 不会收到请求），"
+                         "读页面金额并点页面上的取消；3ds = 点确认进入 3D 验证（每次要在 App 里取消）")
+    ap.add_argument("--lock-variants", nargs="+", default=None,
+                    help="L7 做法。page 模式：normal（现状：提前取确认页 + 提交）/ spec（预算字段，加购一返回就提交）；"
+                         "3ds 模式：pw-click / mouse-click / front-pw / front-mouse")
+    ap.add_argument("--idle-gaps", nargs="+", type=float, default=[3, 8, 15, 25, 40],
+                    help="L8：空闲几秒后再发请求（默认 3 8 15 25 40）")
     ap.add_argument("--seed", type=int, default=None, help="随机顺序的种子（复现同样的顺序）")
     ap.add_argument("--yes", action="store_true", help="不询问，直接开始")
     a = ap.parse_args()
@@ -736,15 +1061,20 @@ async def main() -> None:
     a.skip = [x.upper() for y in a.skip for x in y.split(",") if x]
     a.drill_variants = [x for y in a.drill_variants for x in y.split(",") if x]
     for v in a.drill_variants:
+        if v.startswith("spec"):
+            continue
         try:
             if PD.parse_variant(v)[0] not in PD.ALL:
                 ap.error(f"不认识的 L5 做法 {v}")
         except ValueError as e:
             ap.error(str(e))
+    if a.lock_variants is None:
+        a.lock_variants = ["normal", "spec"] if a.lock_mode == "page" else ["pw-click", "mouse-click"]
     a.lock_variants = [x for y in a.lock_variants for x in y.split(",") if x]
-    bad = [v for v in a.lock_variants if v not in ("pw-click", "mouse-click", "front-pw", "front-mouse")]
+    allowed = ("normal", "spec") if a.lock_mode == "page" else ("pw-click", "mouse-click", "front-pw", "front-mouse")
+    bad = [v for v in a.lock_variants if v not in allowed]
     if bad:
-        ap.error(f"不认识的 L7 做法 {bad}")
+        ap.error(f"L7 {a.lock_mode} 模式不认识的做法 {bad}（可选 {allowed}；spec 只在 page 模式里跑，不会点确认）")
     cfg = load_config(a.config)
     if a.payment:
         cfg.payment_type = a.payment

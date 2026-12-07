@@ -25,12 +25,12 @@ import sys
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from booth.checkout import (ABORTED, CART_EMPTY, CHECKOUT, FAILED, LAUNCHPAD, LOCKED, NEED_3DS, NEED_COBAN, NEED_HUMAN,
                             NEED_LOGIN, PIXIV_CARD_CONFIRM, READY, RECAPTCHA_ACTION, RECAPTCHA_SITE_KEY,
                             RECAPTCHA_SRC, SUCCESS, CheckoutResult, _pre_lock, amount_stop, capture_profile, cart_verdict, classify,
-                            confirm_pixiv_payment, fast_prepare, is_locked_url, open_launchpad_page, post_nav, recaptcha_token, run_checkout,
+                            confirm_pixiv_payment, fast_prepare, is_locked_url, open_launchpad_page, post_nav, recaptcha_token, run_checkout, start_early_probes,
                             step3_fields, verdict_stop, warm_recaptcha)
 from booth.common import (JS_CART_ADD, JS_CART_ADD_FORM, JS_CART_ENSURE, JS_CART_REMOVE, LOG_DIR,
                           Config, ItemCfg, beep, connect, dump, fetch_json, fmt_ms,
@@ -45,21 +45,51 @@ from booth.timesync import Clock, date_offset, describe, ntp_offset
 MAX_ATTEMPTS_PER_ITEM = 3
 SOLD_HOLD_S = 5.0
 
-# pixiv 支付确认页会加载的第三方资源（来自实测 HAR）。在 pixiv.net 顶级页面里用 no-cors GET 请求一次：
+# pixiv 支付确认页会加载的第三方资源（来自实测 HAR / 对话记录）。在 pixiv.net 顶级页面里 no-cors 请求：
 # 建好 TCP/TLS 连接，可缓存的脚本进入缓存，点「确认」前的页面加载更快。
+# 每项是 [网址, credentials]：浏览器给「带 Cookie」和「不带 Cookie」的请求用不同的连接
+# （2026-12-08 实测：同一页面里 recaptcha.net 的脚本走了预热好的连接，紧接着的 clr 请求却新建了连接 +200ms），
+# 所以 recaptcha.net 两种都预热。robots.txt 每次都真的发出去（no-store），用来保活；脚本按缓存规则走。
 PAY_PREWARM_URLS = [
-    "https://payment.pixiv.net/robots.txt",
-    "https://www.recaptcha.net/recaptcha/enterprise.js",
-    "https://c.paypal.com/da/r/fb.js",
-    "https://c6.paypal.com/robots.txt",
-    "https://www.paypal.com/robots.txt",
+    ["https://payment.pixiv.net/robots.txt", "include"],
+    ["https://www.recaptcha.net/recaptcha/enterprise.js", "include"],
+    ["https://www.recaptcha.net/robots.txt", "include"],
+    ["https://www.recaptcha.net/robots.txt", "omit"],
+    ["https://c.paypal.com/da/r/fb.js", "include"],
+    ["https://c.paypal.com/robots.txt", "include"],
+    ["https://c6.paypal.com/robots.txt", "include"],
+    ["https://hnd.stats.paypal.com/robots.txt", "include"],
+]
+# reCAPTCHA 生成令牌的请求在 recaptcha.net 的 iframe 里发（跨站 iframe 又是另一组连接）：
+# 在预热页里放一个同样跨站的隐藏 iframe，定时刷新它，保持这组连接
+PAY_PREWARM_FRAMES = ["https://www.recaptcha.net/robots.txt"]
+# PayPal 3D 验证页是 www.paypal.com 的顶级页面：只有 paypal.com 顶级页面里的请求能和它共用连接
+PAYPAL_PREWARM_URL = "https://www.paypal.com/robots.txt"
+PAYPAL_PREWARM_URLS = [
+    ["https://www.paypal.com/robots.txt", "include"],
+    ["https://www.paypalobjects.com/robots.txt", "include"],
 ]
 JS_PAY_PREWARM = """
-async (urls) => {
+async (arg) => {
+  const urls = Array.isArray(arg) ? arg : (arg.urls || []);
+  const frames = Array.isArray(arg) ? [] : (arg.frames || []);
   const t0 = performance.now();
-  const rs = await Promise.all(urls.map(u => {
+  for (const f of frames) {
+    try {
+      let el = [...document.querySelectorAll('iframe[data-bp-warm]')].find(x => x.dataset.bpWarm === f);
+      if (!el) {
+        el = document.createElement('iframe'); el.dataset.bpWarm = f;
+        el.style.cssText = 'width:1px;height:1px;border:0;position:absolute;left:-9999px;top:-9999px';
+        (document.body || document.documentElement).appendChild(el);
+      }
+      el.src = f + (f.includes('?') ? '&' : '?') + '_=' + Date.now();
+    } catch (e) {}
+  }
+  const rs = await Promise.all(urls.map(x => {
+    const [u, cred] = Array.isArray(x) ? x : [x, 'include'];
     const ac = new AbortController(); const tm = setTimeout(() => ac.abort(), 8000);
-    return fetch(u, {mode: 'no-cors', credentials: 'include', signal: ac.signal})
+    return fetch(u, {mode: 'no-cors', credentials: cred || 'include', signal: ac.signal,
+                     cache: u.endsWith('/robots.txt') ? 'no-store' : 'default'})
       .then(() => 1, () => 0).finally(() => clearTimeout(tm));
   }));
   return {ok: rs.reduce((a, b) => a + b, 0), n: urls.length, ms: Math.round(performance.now() - t0)};
@@ -158,6 +188,7 @@ class Bot:
         self.cookies_stale = False        # 浏览器做过写操作（加购/结算），HTTP 引擎的 Cookie 可能旧了
         self.cookie_syncs: list[float] = []   # 每次「浏览器 → HTTP」Cookie 同步的耗时（ms）
         self.pay_page = None              # 预热 pixiv 支付页资源用的标签页
+        self.paypal_page = None           # 保持到 PayPal 连接用的标签页（www.paypal.com/robots.txt）
         self.netlog: NetLog | None = None  # 浏览器 ↔ 服务器对话记录（log.network）
         self.netlog_pending: set = set()
         self.moments: list[dict] = []     # 每次下单的 5 个关键时间点
@@ -488,7 +519,8 @@ class Bot:
 
     async def open_pay_prewarm(self, tl: Timeline | None = None) -> None:
         """预热 pixiv 支付确认页要用的资源和连接：在一个 pixiv.net 的标签页里（浏览器按顶级站点分区缓存和连接池，
-        必须是 pixiv.net 顶级页面才能被支付页复用）请求支付页会加载的脚本。只是普通的 GET，不涉及任何验证。"""
+        必须是 pixiv.net 顶级页面才能被支付页复用）请求支付页会加载的脚本；另开一个 paypal.com 的标签页
+        保持到 PayPal 3D 验证页的连接。只是普通的 GET，不涉及任何验证。"""
         t = time.perf_counter()
         try:
             p = self.pay_page if self.pay_page and not self.pay_page.is_closed() else await self.ctx.new_page()
@@ -500,11 +532,36 @@ class Bot:
                         break
                 except Exception:
                     continue
-            r = await p.evaluate(JS_PAY_PREWARM, PAY_PREWARM_URLS)
+            r = await p.evaluate(JS_PAY_PREWARM, {"urls": PAY_PREWARM_URLS, "frames": PAY_PREWARM_FRAMES})
             if tl:
                 tl.mark("浏览器：预热 pixiv 支付页资源", str(r)[:80], start=t)
         except Exception as e:
             log(f"预热支付页资源失败（不影响下单）: {e!r}", tag="preflight")
+        if not self.cfg.pay_prewarm_paypal:
+            return
+        t = time.perf_counter()
+        try:
+            q = self.paypal_page if self.paypal_page and not self.paypal_page.is_closed() else await self.ctx.new_page()
+            self.paypal_page = q
+            await q.goto(PAYPAL_PREWARM_URL, wait_until="domcontentloaded", timeout=15000)
+            r = await q.evaluate(JS_PAY_PREWARM, {"urls": PAYPAL_PREWARM_URLS})
+            if tl:
+                tl.mark("浏览器：预热 PayPal 连接", str(r)[:80], start=t)
+        except Exception as e:
+            log(f"预热 PayPal 连接失败（不影响下单）: {e!r}", tag="preflight")
+
+    async def pay_warm_tick(self) -> None:
+        """保活：支付预热页（pixiv）和 PayPal 页各发一轮极小请求。"""
+        jobs = []
+        if self.pay_page and not self.pay_page.is_closed():
+            jobs.append(self.pay_page.evaluate(JS_PAY_PREWARM, {"urls": PAY_PREWARM_URLS, "frames": PAY_PREWARM_FRAMES}))
+        if self.paypal_page and not self.paypal_page.is_closed():
+            jobs.append(self.paypal_page.evaluate(JS_PAY_PREWARM, {"urls": PAYPAL_PREWARM_URLS}))
+        for j in jobs:
+            try:
+                await asyncio.wait_for(j, 9)
+            except Exception:
+                pass
 
     async def check_egress(self, tl: Timeline) -> None:
         """对比浏览器和 HTTP 引擎的出口 IP（Cloudflare /cdn-cgi/trace）。
@@ -641,20 +698,28 @@ class Bot:
                 if r.get("cf") and u == LAUNCHPAD and self.caps["checkout"]:
                     self.caps["checkout"] = False
                     log("⚠ 结算域名开始拦截 HTTP 请求 → 结算改用浏览器页面", tag="keepalive")
+
+    async def keepalive_tabs(self) -> None:
+        """浏览器自己的连接（加购、结算、pixiv 支付页、PayPal 3D 页走的都是浏览器，不是 HTTP 引擎的连接）：
+        每 tab_keepalive_seconds 秒在预开的标签页里各发一个极小请求。实测浏览器的连接空闲 14~36 秒就可能被断开，
+        之后第一个请求要重新握手（+200ms），所以间隔比 HTTP 引擎的短。"""
+        while not self.all_done():
+            await asyncio.sleep(self.cfg.tab_keepalive_seconds)
+            jobs = []
             if self.token_page and not self.token_page.is_closed():
-                try:
-                    await self.token_page.evaluate(JS_KEEPALIVE_PAGE, RECAPTCHA_SRC)
-                except Exception:
-                    pass
-            if self.pay_page and not self.pay_page.is_closed():
-                try:
-                    await self.pay_page.evaluate(JS_PAY_PREWARM, PAY_PREWARM_URLS)
-                except Exception:
-                    pass
-            if self.cfg.tab_keepalive:     # 浏览器自己的连接（加购、结算走的是浏览器，不是上面的 HTTP 连接）
-                tabs = [p for s in self.shops.values() for p in (s.page, s.launch)
-                        if p is not None and not p.is_closed()]
-                await asyncio.gather(*[self._tab_ping(p) for p in tabs])
+                jobs.append(self._eval_quiet(self.token_page, JS_KEEPALIVE_PAGE, RECAPTCHA_SRC))
+            jobs.append(self.pay_warm_tick())
+            if self.cfg.tab_keepalive:
+                jobs += [self._tab_ping(p) for s in self.shops.values() for p in (s.page, s.launch)
+                         if p is not None and not p.is_closed()]
+            await asyncio.gather(*jobs)
+
+    @staticmethod
+    async def _eval_quiet(page, js, arg=None) -> None:
+        try:
+            await asyncio.wait_for(page.evaluate(js, arg), 9)
+        except Exception:
+            pass
 
     # ================================================================== HTTP 引擎：下单
     def save_netlog(self, name: str, entries: list[dict]) -> None:
@@ -917,7 +982,7 @@ class Bot:
                 NEED_3DS: "need_human", NEED_COBAN: "need_human"}.get(status, "result")
 
     def start_early_confirm(self, shop: Shop, add_t: asyncio.Task, tl: Timeline):
-        """提前取确认页（checkout.early_confirm_ms，默认关闭）：加购请求发出后按设定的毫秒数，在起跳页上各试一次
+        """提前取确认页（checkout.early_confirm_ms，默认 [30, 90]）：加购请求发出后按设定的毫秒数，在起跳页上各试一次
         取确认页（只试一次、不跟随跳转、第一次开始生成令牌，之后的共用）。加购完成后不再发新的。
         和 probe_drill.py 的 early-warm 是同一套逻辑。返回任务：结果是第一个取到订单字段的那次（附 early_at /
         early_tries），都没取到返回 {"early_tries": n}；条件不满足时返回 None（不启用）。"""
@@ -926,27 +991,9 @@ class Bot:
         if not (cfg.early_confirm_ms and cfg.fast_create and cfg.route == "direct_step3" and not shop.launch_bad
                 and page is not None and not page.is_closed() and urlparse(page.url).netloc == "checkout.booth.pm"):
             return None
-        t0 = time.perf_counter()
-
-        async def run() -> dict:
-            probes: list = []
-            for i, d in enumerate(cfg.early_confirm_ms):
-                wait = t0 + d / 1000 - time.perf_counter()
-                if wait > 0 and not add_t.done():
-                    await asyncio.wait({add_t}, timeout=wait)
-                if add_t.done():
-                    break                      # 加购已经完成：交给正常流程
-                probes.append((d, asyncio.ensure_future(fast_prepare(
-                    page, shop.uuid, cfg.payment_type, shop.csrf, max_tries=1,
-                    token_mode="share-new" if i == 0 else "share"))))
-            for n, (d, p) in enumerate(probes, 1):
-                r = await p
-                if r.get("ok") and r.get("amount") is not None:
-                    for _, rest in probes[n:]:  # 后面的结果不再需要
-                        rest.add_done_callback(lambda f: f.cancelled() or f.exception())
-                    return {**r, "early_at": d, "early_tries": n}
-            return {"early_tries": len(probes)}
-        task = self.spawn(run())
+        task = start_early_probes(page, shop.uuid, cfg.payment_type, shop.csrf, cfg.early_confirm_ms, add_t)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
         task.page = page                       # 只在同一个起跳页上结算时才用（令牌和页面状态都在这个页面里）
         return task
 
@@ -964,25 +1011,59 @@ class Bot:
             return CheckoutResult(FAILED, "", f"结算异常 {e!r}"[:200], retryable=_pre_lock(self.cfg))
 
     async def watch_payment(self, page, tag: str, names: str) -> None:
-        """锁单后观察支付页（最多约 5.5 分钟）：你在 App 里确认后页面会跳回 pixiv/BOOTH。"""
+        """锁单后观察支付页（最多约 5.5 分钟）：你在 App 里确认后页面会跳回 pixiv/BOOTH。
+        2026-12-08 实测：在 3D 页上取消（或验证失败）后，PayPal 会在同一笔订单上再发起一次 3D 验证
+        （App 再收到一条、倒计时重新开始）——不是重复下单：6 次锁单在 BOOTH 只有 6 次提交、6 次回调。
+        最终失败时 PayPal → pixiv → BOOTH 回调（checkout/callback?payment_result=…）→ 购物车页
+        （页面显示 Sorry, something went wrong），这笔订单作废。"""
         t_end = time.time() + self.watch_seconds
-        while time.time() < t_end:
-            await asyncio.sleep(1.0)
+        st = {"n3ds": 1, "result": None}      # 调用时已经在第 1 次 3D 验证页上
+
+        def on_nav(fr) -> None:
             try:
-                if page.is_closed():
+                if fr != page.main_frame:
                     return
-                u = urlparse(page.url)
+                u = urlparse(fr.url)
+                if u.netloc.endswith("paypal.com") and "/heliosnext/threeDS" in u.path:
+                    st["n3ds"] += 1
+                    if st["n3ds"] >= 2:
+                        log(f"PayPal 在同一笔订单上发起了第 {st['n3ds']} 次 3D 验证：App 会再收到一条确认请求、"
+                            f"倒计时重新开始（不是重复下单）。商品 {names}", tag=tag)
+                elif u.netloc == "checkout.booth.pm" and u.path.startswith("/checkout/callback"):
+                    q = parse_qs(u.query)
+                    st["result"] = (q.get("payment_result") or [""])[-1][:40]
             except Exception:
-                return
-            if u.netloc.endswith("booth.pm") or u.netloc.endswith("pixiv.net"):
-                if any(x in u.path for x in ("complete", "thank", "orders", "success")):
-                    await notify(self.cfg, f"✔ 支付完成 商品 {names}\n{page.url}", event="paid", title=f"✔ 支付完成 {names}")
+                pass
+        try:
+            page.on("framenavigated", on_nav)
+        except Exception:
+            pass
+        try:
+            while time.time() < t_end:
+                await asyncio.sleep(1.0)
+                try:
+                    if page.is_closed():
+                        return
+                    u = urlparse(page.url)
+                except Exception:
                     return
-                if u.path.rstrip("/").endswith("/cart"):
-                    await notify(self.cfg, f"✘ 支付没有完成（回到了购物车）商品 {names}", event="need_human",
-                                 title=f"✘ 支付未完成 {names}")
-                    return
-        log(f"锁单 5 分钟内没有检测到支付完成，请查看浏览器/订单列表（商品 {names}）", tag=tag)
+                if u.netloc.endswith("booth.pm") or u.netloc.endswith("pixiv.net"):
+                    if any(x in u.path for x in ("complete", "thank", "orders", "success")):
+                        await notify(self.cfg, f"✔ 支付完成 商品 {names}\n{page.url}", event="paid",
+                                     title=f"✔ 支付完成 {names}")
+                        return
+                    if u.path.rstrip("/").endswith("/cart"):
+                        why = f"（回调结果 payment_result={st['result']}）" if st["result"] else ""
+                        await notify(self.cfg, f"✘ 3D 验证没有通过或被取消{why}：BOOTH 已作废这笔订单、回到购物车。"
+                                               f"商品 {names}（3D 验证共 {st['n3ds']} 次）", event="need_human",
+                                     title=f"✘ 支付未完成 {names}")
+                        return
+            log(f"锁单 5 分钟内没有检测到支付完成，请查看浏览器/订单列表（商品 {names}）", tag=tag)
+        finally:
+            try:
+                page.remove_listener("framenavigated", on_nav)
+            except Exception:
+                pass
 
     async def cart_add(self, shop: Shop, vid: int, item_id: int, tl: Timeline) -> bool:
         if not self.caps["cart"]:
@@ -1327,6 +1408,7 @@ class Bot:
         self.hmon.fast = bool(self.drill) or not cfg.window_start
         self.hmon.start(targets)
         ka = asyncio.create_task(self.keepalive_http())
+        ka_tabs = asyncio.create_task(self.keepalive_tabs())
         announced = False
         try:
             while not self.all_done():
@@ -1350,6 +1432,7 @@ class Bot:
                 await asyncio.sleep(0.2)
         finally:
             ka.cancel()
+            ka_tabs.cancel()
             await self.hmon.stop()
         if self.tasks:
             await asyncio.gather(*self.tasks, return_exceptions=True)

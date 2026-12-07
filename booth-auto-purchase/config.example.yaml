@@ -72,7 +72,9 @@ polling:
   max_inflight: 3            # 每个商品同时在途的请求上限
   idle_interval: 60          # 窗口外的间隔（秒，最小 10）
   keepalive: 10              # 每隔几秒给结算域名/空闲店铺域名发一个极小请求，保持连接一直是热的（省掉 1~2 个往返的握手）
-  tab_keepalive: true        # 同时在预开的店铺页 / 起跳页里发（加购和结算走的是浏览器自己的连接）
+  tab_keepalive: true        # 同时在预开的店铺页 / 起跳页 / 支付预热页里发（加购和结算走的是浏览器自己的连接）
+  tab_keepalive_interval: 5  # 浏览器标签页保活间隔（秒）。实测浏览器的连接空闲 14~36 秒就可能被断开，
+                             # 之后第一个请求要重新握手（+200ms）；用 probe_lab 的 L8 可以测出你的网络上的准确值
                              # 遇到 429 时间隔临时放慢 1.5 倍 20 秒；Cloudflare 拦截/403 时加倍 60 秒；都会报警。
                              # 503（开售瞬间服务器繁忙）不降频。
 
@@ -112,13 +114,12 @@ checkout:
   # 2026-12-07 实测（probe_drill，每组 5 次）：manual 5/5，加购 P50 140ms，就绪 P50 544 / P95 666ms，波动最小；
   # follow 呈双峰（约 120 或 390ms）。保留 follow 作对照，可再用 probe_drill.py --reps 10 复测。
   cart_add_redirect: manual
-  # （实验，默认关闭）提前取确认页：加购请求发出后第几毫秒各试一次取确认页，不等加购完成；取到的确认页里
-  # 已经是这件商品、金额相符就直接用，否则加购完成后照常取一次。只在单件抢购 + 快速下单 + 起跳页可用时生效。
-  # 2026-12-07 两轮 probe_drill（各 10 次）：可以提交 P50 580→434、563→458ms（快约 100~150ms），但 P95 两轮都更差
-  # （727→1069、1392→1533），两次 700ms 左右的慢加购都出现在提前取的那组——还不能确定是巧合还是提前请求拖慢了加购。
-  # 所以先不默认开启。要试：early_confirm_ms: [30, 90]，或运行时加 --early-confirm 30 90（off 关闭）。
-  # 比较几种时刻：probe_drill.py --variants manual-warm early-warm@30+90 early-warm@10+40+90 early-warm@60+120
-  early_confirm_ms: []
+  # 提前取确认页：加购请求发出后第几毫秒各试一次取确认页，不等加购完成；取到的确认页里已经是这件商品、
+  # 金额相符就直接用，否则加购完成后照常取一次。只在单件抢购 + 快速下单 + 起跳页可用时生效。
+  # 2026-12-08 probe_lab L5（3 段 × 5 轮，随机交替）：30+90 可以提交 P50 541→424、P95 903→693ms，
+  # 逐轮 12/15 更快（p=0.04，3 段一致），加购没有变慢（P50 114→111），45 次里命中 42 次 → 现在默认开启。
+  # 不写或写 [] = 默认 [30, 90]；写 off 关闭；运行时也可以加 --early-confirm 30 90 / --early-confirm off。
+  early_confirm_ms: [30, 90]
   # （实验，默认不变）pixiv 支付确认按钮怎么点：pw = Playwright 的 click（会先检查按钮可见/稳定，现状）；
   # mouse = 按钮一出现就直接在按钮中心发一次真实鼠标点击（浏览器里和手点一样），省掉那几项检查。
   # 你说库存是在 3D 验证弹出时才被占住，所以「点确认 → 3D 页」这一段也算抢购时间。用 probe_lab 的 L7 比较后再决定。
@@ -128,6 +129,14 @@ checkout:
   # 预热 pixiv 支付确认页要加载的脚本和连接（payment.pixiv.net / recaptcha.net / paypal.com），
   # 让「提交订单 → 能点 pixiv 确认」更快。只是普通 GET，仅银行卡 + auto_confirm_payment 时生效。
   pay_prewarm: true
+  # 另开一个 www.paypal.com/robots.txt 的标签页，定时发极小请求，保持到 PayPal 的连接。
+  # 2026-12-08 L7 对话记录：3D 页那一跳 6 次里 4 次是新建连接（+190~220ms）。浏览器按「顶级网站」分连接池，
+  # 在 pixiv 的页面里预热 paypal.com 用不上，必须是 paypal.com 自己的页面。
+  pay_prewarm_paypal: true
+  # 点 pixiv 支付确认之前，读页面上显示的金额和确认页金额核对：
+  #   warn（默认）= 不一致只提醒，照常点；stop = 页面上有金额但都对不上时不点（停下来等你看）；off = 不核对。
+  #   页面上读不到金额时总是照常点。等 L7 收集到真实页面的金额格式后再考虑改成 stop。
+  pay_amount_check: warn
   # 对照测试用，平时保持 false：
   legacy_dom_wait: false     # true = 旧行为：提交订单后无条件等新页面 DOM 加载完
   legacy_cookie_sync: false  # true = 旧行为：每件浏览器加购后都把 Cookie 同步给 HTTP 引擎（一次几百毫秒~2 秒）

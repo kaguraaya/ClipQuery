@@ -83,7 +83,11 @@ class Config:
     pay_click: str = "pw"          # pixiv 支付确认按钮怎么点：pw（默认，Playwright click）/ mouse（直接鼠标点击，实验）
     front_on_buy: bool = False     # 发现有货时把结算标签页切到前台（后台标签页的脚本可能被浏览器降速，实验）
     netlog: bool = True            # 记录浏览器和服务器的对话（预检和每次下单期间），写到 logs/netlog-*.jsonl
-    early_confirm_ms: list = field(default_factory=list)   # 加购发出后第几毫秒各试一次取确认页（空 = 关闭，默认）
+    early_confirm_ms: list = field(default_factory=lambda: [30.0, 90.0])   # 加购发出后第几毫秒各试一次取确认页（空 = 关闭）
+    tab_keepalive_seconds: float = 5.0   # 浏览器标签页保活间隔：实测空闲 14~36 秒连接就可能被断开，重新握手 +200ms
+    pay_prewarm_paypal: bool = True    # 另开一个 paypal.com 的标签页保持到 PayPal 的连接（浏览器按顶级站点分连接池）
+    pay_amount_check: str = "warn"     # 点 pixiv 支付确认前核对页面上的金额：warn（不一致只提醒）/ stop（不一致不点）/ off
+    pay_no_click: bool = False         # 试验用（probe_lab L7 page 模式）：停在 pixiv 支付页，不点确认（不会触发 3D 验证）
     # 对照测试用（bench）：恢复旧行为
     legacy_dom_wait: bool = False      # 提交后总是等页面 DOMContentLoaded 再继续
     legacy_cookie_sync: bool = False   # 浏览器每加购一件都把 Cookie 同步回 HTTP 引擎
@@ -185,7 +189,12 @@ def load_config(path: str | os.PathLike) -> Config:
         cart_add_redirect=str(co.get("cart_add_redirect", "manual") or "manual").lower(),
         tab_keepalive=bool(poll.get("tab_keepalive", True)),
         pay_prewarm=bool(co.get("pay_prewarm", True)),
-        early_confirm_ms=parse_ms_list(co.get("early_confirm_ms")),
+        # 没写 / 写成 [] = 用默认值 [30, 90]（旧版示例里的 [] 表示「默认」）；要关闭请写 off
+        early_confirm_ms=parse_ms_list(co.get("early_confirm_ms") if co.get("early_confirm_ms") not in (None, [], "")
+                                       else [30, 90]),
+        tab_keepalive_seconds=min(30.0, max(2.0, float(poll.get("tab_keepalive_interval", 5)))),
+        pay_prewarm_paypal=bool(co.get("pay_prewarm_paypal", True)),
+        pay_amount_check=str(co.get("pay_amount_check", "warn") or "warn").lower(),
         netlog=bool((raw.get("log") or {}).get("network", True)),
         pay_click=str(co.get("pay_click", "pw") or "pw").lower(),
         front_on_buy=bool(co.get("front_on_buy", False)),

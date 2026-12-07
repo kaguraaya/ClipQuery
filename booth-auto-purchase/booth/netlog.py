@@ -78,8 +78,38 @@ class NetLog:
             s.on("Network.requestServedFromCache", lambda e: self._cached(e))
             await s.send("Network.enable", {"maxTotalBufferSize": 0, "maxResourceBufferSize": 0})
             self.sessions[page] = s
+            # 跨站 iframe（比如 reCAPTCHA 生成令牌的 recaptcha.net 框架）在单独的进程里，页面的会话收不到它的请求：
+            # iframe 跳到别的网站时单独挂一个会话（只对这种「进程外 iframe」成功，同站 iframe 本来就收得到）
+            page.on("framenavigated", lambda fr, pid=pid: self._spawn_frame(fr, pid))
         except Exception:
             pass        # 页面已关闭 / 不支持：不影响主流程
+
+    def _spawn_frame(self, frame, pid: int) -> None:
+        import asyncio
+        try:
+            if frame.parent_frame is None or frame in self.sessions:
+                return
+        except Exception:
+            return
+        asyncio.ensure_future(self._attach_frame(frame, pid))
+
+    async def _attach_frame(self, frame, pid: int) -> None:
+        if frame in self.sessions:
+            return
+        try:
+            s = await self.ctx.new_cdp_session(frame)
+        except Exception:
+            return          # 不是进程外 iframe（同进程的请求页面会话已经能收到）
+        self.sessions[frame] = s
+        try:
+            s.on("Network.requestWillBeSent", lambda e: self._req(e, pid, frame=True))
+            s.on("Network.responseReceived", lambda e: self._resp(e))
+            s.on("Network.loadingFinished", lambda e: self._fin(e, None))
+            s.on("Network.loadingFailed", lambda e: self._fin(e, e.get("errorText") or "failed"))
+            s.on("Network.requestServedFromCache", lambda e: self._cached(e))
+            await s.send("Network.enable", {"maxTotalBufferSize": 0, "maxResourceBufferSize": 0})
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------ 记录开关
     def start(self, label: str = "") -> None:
@@ -97,7 +127,7 @@ class NetLog:
         self.marks.append({"wall": time.time(), "mark": what})
 
     # ------------------------------------------------------------------ 事件
-    def _req(self, e: dict, pid: int) -> None:
+    def _req(self, e: dict, pid: int, frame: bool = False) -> None:
         if not self.recording:
             return
         rid = e.get("requestId")
@@ -116,6 +146,8 @@ class NetLog:
                "url": clean_url(r.get("url", "")), "type": e.get("type"),
                "initiator": (e.get("initiator") or {}).get("type"), "wall": e.get("wallTime"),
                "ts": e.get("timestamp")}
+        if frame:
+            ent["oopif"] = True          # 来自跨站 iframe（如 reCAPTCHA 框架）
         self.live[rid] = ent
 
     def _apply_resp(self, ent: dict, resp: dict) -> None:
