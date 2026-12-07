@@ -38,6 +38,7 @@ from booth.common import (JS_CART_ADD, JS_CART_ADD_FORM, JS_CART_ENSURE, JS_CART
                           resolve_proxy, snapshot)
 from booth.http_engine import HttpEngine, parse_trace
 from booth.monitor import HttpMonitor
+from booth.netlog import NetLog
 from booth.timeline import Timeline, wall
 from booth.timesync import Clock, date_offset, describe, ntp_offset
 
@@ -157,6 +158,8 @@ class Bot:
         self.cookies_stale = False        # 浏览器做过写操作（加购/结算），HTTP 引擎的 Cookie 可能旧了
         self.cookie_syncs: list[float] = []   # 每次「浏览器 → HTTP」Cookie 同步的耗时（ms）
         self.pay_page = None              # 预热 pixiv 支付页资源用的标签页
+        self.netlog: NetLog | None = None  # 浏览器 ↔ 服务器对话记录（log.network）
+        self.netlog_pending: set = set()
         self.moments: list[dict] = []     # 每次下单的 5 个关键时间点
         self.last_add: dict = {}           # 最近一次浏览器加购的结果（用来打「加购请求发出」的点）
         self.sale_lags: list[dict] = []    # 发现有货的时刻相对计划开售时刻（ms）
@@ -654,7 +657,39 @@ class Bot:
                 await asyncio.gather(*[self._tab_ping(p) for p in tabs])
 
     # ================================================================== HTTP 引擎：下单
+    def save_netlog(self, name: str, entries: list[dict]) -> None:
+        """把一段对话记录写到 logs/netlog-<name>-<时间>.jsonl，并在日志里打印按域名的汇总。"""
+        if not self.netlog or not entries:
+            return
+        try:
+            path = LOG_DIR / f"netlog-{name.replace(':', '_')}-{time.strftime('%Y%m%d-%H%M%S')}.jsonl"
+            nl = NetLog(None)
+            nl.entries, nl.marks = list(entries), [m for m in self.netlog.marks]
+            nl.dump(path)
+            log(f"浏览器 ↔ 服务器对话记录（{len(entries)} 个请求）：{path.name}", tag="net")
+            for line in nl.summary():
+                log("  " + line, tag="net")
+        except Exception as e:
+            log(f"保存对话记录失败（不影响下单）：{e!r}", tag="net")
+
+    async def _netlog_after(self, tag: str, w0: float) -> None:
+        """下单结束后再记录几秒（pixiv / PayPal 页面的后续请求），然后保存这一段。"""
+        await asyncio.sleep(8)
+        if self.netlog:
+            self.netlog.stop(tag)
+            self.save_netlog(tag, self.netlog.between(w0 - 1, time.time()))
+
     async def purchase_http(self, shop: Shop, picks: list[tuple[ItemState, dict]], det: Detection) -> None:
+        w0 = time.time() - (time.perf_counter() - det.recv)
+        if self.netlog:
+            self.netlog.start(f"buy:{shop.sub}")
+        try:
+            await self._purchase_http(shop, picks, det)
+        finally:
+            if self.netlog:
+                self.netlog_pending.add(self.spawn(self._netlog_after(f"buy:{shop.sub}", w0)))
+
+    async def _purchase_http(self, shop: Shop, picks: list[tuple[ItemState, dict]], det: Detection) -> None:
         cfg, tag = self.cfg, f"buy:{shop.sub}"
         tl = Timeline(tag, t0_perf=det.recv)
         if self.drill_until:
@@ -1163,6 +1198,8 @@ class Bot:
             if await open_launchpad_page(page, timeout=5) and self.cfg.fast_create:
                 await warm_recaptcha(page)
         tl.mark(f"取得结算页面（{src}）", start=t, quiet=True)
+        if self.cfg.front_on_buy:
+            self.spawn(page.bring_to_front())     # 不等它：前台标签页的脚本不会被浏览器降速
         if early is not None and getattr(early, "page", None) is not page:
             early.add_done_callback(lambda f: f.cancelled() or f.exception())   # 提前取的确认页不在这个页面上：不用
             early = None
@@ -1181,7 +1218,7 @@ class Bot:
         names = {"fast_prepare": "确认页数据 ∥ 令牌（页面内并行）", "cart_check_wait": "等待购物车检查结论",
                  "create": None, "create_call": "调用提交订单", "create_sent": "提交请求实际发出（网络事件）",
                  "create_commit": "收到提交的响应（commit，不代表已付款）", "create_dom": "新页面 DOM 加载完（旧行为）",
-                 "pay_ready": "pixiv 支付确认按钮可点", "pay_locked": "进入 3D 验证页 = 已锁单",
+                 "pay_ready": "pixiv 支付确认按钮可点", "pay_click": "pixiv 支付确认：点击已发出", "pay_locked": "进入 3D 验证页 = 已锁单",
                  "token": "生成令牌", "direct_step3": "跳转到确认页", "launchpad": "打开起跳页",
                  "pay_confirm_ms": None, "fast_step3_ms": None, "fast_token_ms": None, "fast_total_ms": None,
                  "fast_js0_perf": None}
@@ -1727,6 +1764,10 @@ class Bot:
             tag="main")
         pw, browser, self.ctx = await connect(cfg.cdp_url)
         log(f"已连接 Chrome（{(time.perf_counter() - t_start) * 1000:.0f}ms）", tag="main")
+        if cfg.netlog:
+            self.netlog = NetLog(self.ctx)
+            await self.netlog.attach_all()
+            self.netlog.start("预检")
         try:
             if cfg.engine == "http":
                 ok = await self.preflight_http()
@@ -1734,6 +1775,9 @@ class Bot:
                 await self.time_sync()
                 ok = await self.preflight()
             log(f"预检总耗时 {(time.perf_counter() - t_start) * 1000:.0f}ms", tag="main")
+            if self.netlog:
+                self.netlog.stop("预检")
+                self.save_netlog("preflight", self.netlog.entries)
             if not ok:
                 if assume_yes or input("预检未通过，仍然继续？(y/N) ").strip().lower() != "y":
                     return
@@ -1751,6 +1795,9 @@ class Bot:
             log("所有商品已处理完毕", tag="main")
             await notify(cfg, "BOOTH bot：所有商品已处理完毕")
         finally:
+            pend = [t for t in self.netlog_pending if not t.done()]
+            if pend:                      # 等最后一段对话记录写完（最多 10 秒）
+                await asyncio.wait(pend, timeout=10)
             await flush_notify()
             if self.engine:
                 await self.engine.close()

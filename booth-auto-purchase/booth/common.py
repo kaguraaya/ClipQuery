@@ -80,6 +80,9 @@ class Config:
     tab_keepalive: bool = True         # 定时在预开的店铺页 / 起跳页里发极小请求，保持浏览器到这些域名的连接是热的
     cart_via: str = "browser"      # 加购走哪里：browser（默认，实测 HTTP 加购总被 Cloudflare 拦截）/ auto（先探测）
     pay_prewarm: bool = True       # 银行卡：预先建立到 pixiv 支付页 / PayPal / reCAPTCHA 的连接、缓存脚本
+    pay_click: str = "pw"          # pixiv 支付确认按钮怎么点：pw（默认，Playwright click）/ mouse（直接鼠标点击，实验）
+    front_on_buy: bool = False     # 发现有货时把结算标签页切到前台（后台标签页的脚本可能被浏览器降速，实验）
+    netlog: bool = True            # 记录浏览器和服务器的对话（预检和每次下单期间），写到 logs/netlog-*.jsonl
     early_confirm_ms: list = field(default_factory=list)   # 加购发出后第几毫秒各试一次取确认页（空 = 关闭，默认）
     # 对照测试用（bench）：恢复旧行为
     legacy_dom_wait: bool = False      # 提交后总是等页面 DOMContentLoaded 再继续
@@ -183,6 +186,9 @@ def load_config(path: str | os.PathLike) -> Config:
         tab_keepalive=bool(poll.get("tab_keepalive", True)),
         pay_prewarm=bool(co.get("pay_prewarm", True)),
         early_confirm_ms=parse_ms_list(co.get("early_confirm_ms")),
+        netlog=bool((raw.get("log") or {}).get("network", True)),
+        pay_click=str(co.get("pay_click", "pw") or "pw").lower(),
+        front_on_buy=bool(co.get("front_on_buy", False)),
         legacy_dom_wait=bool(co.get("legacy_dom_wait", False)),
         legacy_cookie_sync=bool(co.get("legacy_cookie_sync", False)),
         discord_webhook=nt.get("discord_webhook", "") or "",

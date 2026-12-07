@@ -777,6 +777,30 @@ JS_PAY_BTN_READY = """
 """
 
 
+# 鼠标直接点击（pay_click: mouse）用：按钮滚到视口中央，返回中心坐标
+JS_PAY_BTN_BOX = """
+(sel) => {
+  const b = document.querySelector(sel);
+  if (!b) return null;
+  b.scrollIntoView({block: 'center', inline: 'center'});
+  const r = b.getBoundingClientRect(), cs = getComputedStyle(b);
+  if (!(r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none')) return null;
+  return {x: r.left + r.width / 2, y: r.top + r.height / 2};
+}
+"""
+
+
+async def _click_pay(page, btn, mode: str) -> None:
+    """pw = Playwright 的 click（先做可见/稳定/可点击检查，和以前一样）；
+    mouse = 直接在按钮中心发一次真实的鼠标点击事件（浏览器里和人手点完全一样，是可信事件），省掉那几项检查。"""
+    if mode == "mouse":
+        box = await page.evaluate(JS_PAY_BTN_BOX, PAY_BTN)
+        if box:
+            await page.mouse.click(box["x"], box["y"])
+            return
+    await btn.first.click()
+
+
 async def wait_pay_button(page, timeout_s: float) -> bool:
     """每 30ms 查一次按钮是否可点。Playwright 的 wait_for 等得越久重试间隔越大（最后 500ms 一次），
     提交后立刻开始等时反而发现得晚；这里通过 CDP 直接查询，后台标签页也不受定时器节流影响。"""
@@ -798,7 +822,7 @@ async def wait_pay_button(page, timeout_s: float) -> bool:
 
 
 async def confirm_pixiv_payment(page, timeout: float = 20.0, max_clicks: int = 2,
-                                max_reloads: int = 3, mark=None) -> tuple[str, str]:
+                                max_reloads: int = 3, mark=None, click_mode: str = "pw") -> tuple[str, str]:
     """银行卡（ucc）：BOOTH 提交订单后会跳到 pixiv 自己的支付确认页（payment.pixiv.net），
     点了这里的确认按钮才会进入 PayPal 3D 验证（= 锁单，发卡行 App 收到确认请求，约 5 分钟时限）。
     返回 (状态, 说明)：状态 = locked（已锁单）/ unknown（点了但没确认到跳转）/ failed（没能点）。
@@ -838,7 +862,9 @@ async def confirm_pixiv_payment(page, timeout: float = 20.0, max_clicks: int = 2
         try:
             async with page.expect_navigation(url=lambda u: PIXIV_CARD_CONFIRM not in u, wait_until="commit",
                                               timeout=25000):
-                await btn.first.click()
+                await _click_pay(page, btn, click_mode)
+                if mark and clicks == 1:
+                    mark("pay_click")      # 点击事件已经发出
         except Exception as e:
             log(f"点击 pixiv 支付确认后 25 秒没有跳转（{type(e).__name__}）", tag="pay")
             continue          # 回到循环开头：已锁单就返回；还在确认页、按钮可用就再点一次
@@ -869,7 +895,7 @@ async def _after_create(page, T: dict, amount: int | None, cfg: Config | None = 
     c = classify(page.url)
     if c == NEED_3DS and PIXIV_CARD_CONFIRM in page.url and (cfg is None or cfg.auto_confirm_payment):
         t0 = time.perf_counter()
-        state, msg = await confirm_pixiv_payment(page, mark=mark)
+        state, msg = await confirm_pixiv_payment(page, mark=mark, click_mode=getattr(cfg, "pay_click", "pw") if cfg else "pw")
         T["pay_confirm_ms"] = round((time.perf_counter() - t0) * 1000)
         log(msg, tag="pay")
         if state == "locked":

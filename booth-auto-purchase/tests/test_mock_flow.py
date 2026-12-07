@@ -305,6 +305,7 @@ def transport_for(mock: "MockBooth") -> httpx.MockTransport:
 
 
 def make_cfg(**over) -> common.Config:
+    over.setdefault("netlog", False)    # 对话记录会在每次下单后多等 8 秒，单独的用例里测
     cfg = common.Config(cdp_url="", items=over.pop("items", None) or [common.ItemCfg(id=ITEM)], window_start=None, window_end=None,
                         lead_seconds=0, poll_interval=0.5, idle_poll_interval=10, payment_type="pixivcoban",
                         route="standard", warmup_item=0, max_extra_yen=3000, dry_run=True,
@@ -370,7 +371,7 @@ async def run_case(name: str, mock: MockBooth, drill: float = 0.0, settle: float
     return r.status if r else "NONE"
 
 
-async def pay_confirm_unit(error_loads: int = 0) -> bool:
+async def pay_confirm_unit(error_loads: int = 0, click_mode: str = "pw") -> bool:
     from playwright.async_api import async_playwright
     from booth.checkout import confirm_pixiv_payment
     m = MockBooth(pay_error_loads=error_loads)
@@ -384,8 +385,8 @@ async def pay_confirm_unit(error_loads: int = 0) -> bool:
     await ctx.route("**/*", m.handle)
     p = await ctx.new_page()
     await p.goto("https://payment.pixiv.net/paypal/advancedCheckout/v2/confirm?token=T")
-    state, msg = await confirm_pixiv_payment(p, timeout=3)
-    print(f"[pay_confirm_unit error_loads={error_loads}]", state, msg, p.url)
+    state, msg = await confirm_pixiv_payment(p, timeout=3, click_mode=click_mode)
+    print(f"[pay_confirm_unit error_loads={error_loads} {click_mode}]", state, msg, p.url)
     await browser.close()
     await pw.stop()
     return state == "locked" and m.pay_clicks == 1 and "paypal.com" in p.url
@@ -668,6 +669,8 @@ async def main() -> None:
         ck.confirm_pixiv_payment = real_confirm
     checks.append(("pixiv 支付确认页：等按钮可用后只点一次 → 进入 3D 验证 = 锁单", await pay_confirm_unit()))
     checks.append(("pixiv 支付确认页：第一次是错误页（按钮没出来）→ 刷新 → 点一次 → 锁单", await pay_confirm_unit(1)))
+    checks.append(("pixiv 支付确认页（实验 pay_click: mouse）：直接鼠标点击按钮中心 → 只点一次 → 锁单",
+                   await pay_confirm_unit(0, "mouse")))
 
     m = MockBooth(http_write_cf=True, step3_500_n=2)
     st = await run_case("[混合] 确认页两次 500 → 页面内重试", m, dry_run=False, fast_create=True, **H)
@@ -748,6 +751,15 @@ async def main() -> None:
     r = m.bot.results[-1] if m.bot.results else None
     checks.append(("提前取确认页：配置为空（默认）时完全不启用", st == NEED_COBAN and m.step3_requests == 1
                    and not (r.timings or {}).get("early")))
+
+    m = MockBooth(http_write_cf=True)
+    st = await run_case("[对话记录] 预检 + 下单期间记录浏览器请求", m, netlog=True, **D)
+    files = sorted(common.LOG_DIR.glob("netlog-buy_*.jsonl"), key=lambda p: p.stat().st_mtime)
+    rows = [json.loads(x) for x in files[-1].read_text(encoding="utf-8").splitlines()] if files else []
+    urls = [r.get("url", "") for r in rows]
+    checks.append(("对话记录：下单那一段写入 logs/netlog-buy_*.jsonl，含加购 / 确认页 / 提交请求，查询参数只留名字",
+                   st == NEED_COBAN and any("/cart" in u for u in urls) and any("/checkout/step3" in u for u in urls)
+                   and any("/checkout/create" in u for u in urls) and not any("=" in u for u in urls)))
 
     from booth.checkout import early_hit_ok
     c = make_cfg()

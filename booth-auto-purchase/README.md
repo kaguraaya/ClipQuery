@@ -303,6 +303,45 @@ run.bat probe_checkout --item <测试商品ID>
 run.bat probe_monitor <商品ID> --watch --interval 30
 ```
 
+## 试验模式（离开售还早时用：一次跑完所有试验，整理成报告）
+
+```bash
+# 只读试验：目标店铺里一件售罄的商品就够（不加购、不下单）
+run.bat probe_lab --target-item <目标店铺售罄商品ID> --only L1 L2 L3 L4 L6
+# 加购试验（有货的便宜测试商品，不下单）
+run.bat probe_lab --target-item <同上> --test-item <测试商品ID> --payment ucc --only L5
+# 真实锁单（可选，每次都要在手机 App 里取消）
+run.bat probe_lab --target-item <同上> --test-item <测试商品ID> --payment ucc --only L7 --lock-reps 2
+```
+
+- 每个项目开始前都重新打开自己的页面、做同样的预热，不会吃到前一个项目的预热；
+- 分 3 段跑，项目顺序轮换，项目内每一轮随机交替；
+- 报告给出每种做法的 P50/P95、每段的中位数（看稳不稳定）、去掉网络异常后的结果、逐轮对比的显著性，以及位置影响；
+- 结果在 `logs/lab-<时间>/`，整个文件夹发我。
+
+试验项目、全部优化想法和对应的试验见 [docs/experiments.md](docs/experiments.md)。
+
+## 浏览器 ↔ 服务器对话记录
+
+`log.network: true`（默认开）时，预检和每次下单期间的每个请求都会写到 `logs/netlog-*.jsonl`，记录这些内容：
+
+- 各阶段耗时：DNS / 建立连接 / TLS / 等响应头 / 正文；
+- 是否复用连接、是否来自缓存、协议（h2/h3）、跳转链；
+- 服务器处理时间（x-runtime）、Cloudflare 缓存状态和机房。
+
+日志里还会按域名汇总：每个域名多少请求、新建了几次连接、握手花多久、缓存命中几次，以及最慢的几个请求。
+不记录 Cookie、表单内容、令牌和查询参数的值（只留参数名）。
+
+## 一键启动（正式抢购用）
+
+1. 双击 `wizard_windows.bat`（设置向导）：粘贴商品链接 → 选购买项 → 填开售时间（日本时间）→ 选付款方式 →
+   选以后打开时是「先问我」还是「直接开始」。写进 config.yaml，旧文件自动备份；其它设置不动。
+   商品还没公开（链接打不开）也可以先填，向导会从链接里取店铺名。
+2. 之后每次：双击 `start_windows.bat`。它会：
+   - 显示商品、开售时间和倒计时；
+   - Chrome 没开调试端口时自动运行 start_chrome_windows.bat；
+   - 然后开始等待：到点前 `lead_seconds` 秒切到高频查询，有货就用最快的链路下单。
+
 ## 正式使用
 
 0. 查看商品下的购买项及其 ID：`run.bat list_variations <商品ID或链接>`，
