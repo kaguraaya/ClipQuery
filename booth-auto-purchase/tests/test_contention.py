@@ -32,10 +32,11 @@ class ContentionBooth(T.MockBooth):
     服务器受理了（库存归我们），但响应丢失。"""
 
     def __init__(self, *, competitor_at=None, json_lag=0.0, burst_503=0.0, lose_response=False, mon_429=0,
-                 add_lost=False, **kw):
+                 add_lost=False, drop_create=False, **kw):
         super().__init__(available_after=2, http_write_cf=True, card=True, **kw)
         self.competitor_at, self.json_lag, self.burst_503 = competitor_at, json_lag, burst_503
         self.lose_response, self.mon_429, self.add_lost = lose_response, mon_429, add_lost
+        self.drop_create = drop_create   # 第一次提交：服务器没收到/没受理，连接卡住后断开（库存仍在）
         self.t_avail = None
         self.owner = None          # 库存归谁：None / "competitor" / "us"
         self.t_owned = None
@@ -94,6 +95,11 @@ class ContentionBooth(T.MockBooth):
                 return await route.fulfill(status=503, content_type="text/html; charset=utf-8",
                                            body="<html><head><title>Service Unavailable</title></head><body>503</body></html>")
             self._tick()
+            if self.drop_create and self.owner is None:
+                self.drop_create = False
+                self.log.append("CREATE-DROPPED")
+                await asyncio.sleep(6)
+                return await route.abort("connectionreset")
             if self.owner is not None:           # 库存已经不在了（被别人或我们之前的提交拿走）：不成交，重新显示确认页
                 self.create_requests += 1
                 self.log.append("CREATE-SOLDOUT")
@@ -133,6 +139,10 @@ async def main() -> None:
         return await real_nav(*a, **k)
     ck.confirm_pixiv_payment, ck._nav_create = stub_confirm, short_nav
     rows, checks = [], []
+    # 浏览器网络错误页不是 3D 验证页（之前会被误判成「已锁单」）
+    checks.append(("网络错误页不会被当成已锁单", not ck.is_locked_url("chrome-error://chromewebdata/")
+                   and not ck.is_locked_url("about:blank") and ck.is_locked_url("https://www.paypal.com/x")
+                   and ck.is_locked_url("https://acs.example-bank.co.jp/3ds")))
     try:
         cases = [
             ("没有对手", {}, lambda m, st, r: st == LOCKED and m.owner == "us" and m.writes["create"] == 1),
@@ -149,8 +159,10 @@ async def main() -> None:
              lambda m, st, r: st == LOCKED and m.bot.hmon.pause_until > 0),
             ("加购已生效但回包丢失（超时）", {"add_lost": True},
              lambda m, st, r: st == LOCKED and m.writes["cart"] == 1 and m.created == 1),
-            ("服务器受理了但回包丢失", {"lose_response": True},
-             lambda m, st, r: st in (NEED_HUMAN, LOCKED) and m.created == 1 and st != FAILED),
+            ("提交已受理但回包丢失（库存被我们这笔占住）", {"lose_response": True},
+             lambda m, st, r: st == NEED_HUMAN and m.writes["create"] == 1 and "购买记录" in r.detail),
+            ("提交没被受理、连接断开（库存仍在）", {"drop_create": True},
+             lambda m, st, r: st == LOCKED and m.writes["create"] == 2 and m.created == 1),
         ]
         for name, kw, ok in cases:
             m, st, mo, r = await run(name, **kw)

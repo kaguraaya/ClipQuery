@@ -344,7 +344,7 @@ async def run_case(name: str, mock: MockBooth, drill: float = 0.0, settle: float
         t_first = None
         while not task.done() and time.perf_counter() - t0 < 60:
             await asyncio.sleep(0.05)
-            if t_first is None and (bot.results or results):
+            if t_first is None and bot.results:     # 以最终结论为准（中间的结算结果之后可能还有恢复/重试）
                 t_first = time.perf_counter()
             if t_first is not None and time.perf_counter() - t_first >= settle:
                 break

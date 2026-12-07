@@ -47,6 +47,7 @@ class CheckoutResult:
     page: object = field(default=None, repr=False)   # 结果所在的浏览器标签页（锁单后用来观察支付是否完成）
     t0: float = 0.0           # 本次结算开始的 perf_counter（timings 都是相对它的毫秒数）
     submitted: bool = False   # 已经发出过订单提交（之后的 NEED_HUMAN = 结果不明确，服务器可能已受理）
+    not_sent: bool = False    # 调用了提交，但浏览器没有发出请求（服务器不可能收到）
 
 
 def make_marker(T: dict, t0: float):
@@ -246,12 +247,13 @@ async def _nav(page, coro_fn, timeout: float = 20000, wait_until: str = "domcont
         await coro_fn()
 
 
-async def _nav_create(page, coro_fn, mark=None, timeout: float = 30000, legacy_dom_wait: bool = False) -> int | None:
+async def _nav_create(page, coro_fn, mark=None, timeout: float = 30000, legacy_dom_wait: bool = False,
+                      sent_out: dict | None = None) -> int | None:
     """提交订单：只等到新页面的响应头到达（commit：URL 和状态码已确定 = 服务器已经处理完 create）就返回，
     不等页面加载。后面要操作哪个页面，就各自等哪个控件（支付页等按钮，错误页才等正文）。
     打点：create_call（调用提交）→ create_sent（浏览器实际发出 create 请求）→ create_commit（收到跳转响应）。
     返回新页面的 HTTP 状态码。注意：commit 只说明收到了响应，不代表付款成功。"""
-    sent: dict = {}
+    sent: dict = sent_out if sent_out is not None else {}
 
     def on_req(req) -> None:
         if "t" not in sent and req.method == "POST" and "/checkout/create" in req.url:
@@ -551,13 +553,34 @@ async ({uuid, payment, csrf, siteKey, action}) => {
     // 浏览器的 fetch 跟随跨域跳转会报 "Failed to fetch"——这时下一次改成不跟随跳转，直接确认「被跳走了」，
     // 不再白白重试几秒。
     let manual = false;
+    // 确认页请求拆成几个时刻（相对 t0，ms）：call 调用 fetch / sent 请求实际发出 / head 收到响应头 /
+    // body 正文读完 / parse 解析完成。sent/head 来自浏览器的 Resource Timing（同源，精确到网络层），
+    // 另记 newConn（是否新建了连接）、proto（h2/h3）——用来判断慢在网络/服务器还是本地。
+    try { performance.setResourceTimingBufferSize(2000); performance.clearResourceTimings(); } catch (e) {}
+    const rt = (since) => {
+      try {
+        const e = performance.getEntriesByType('resource')
+          .filter(x => x.name.includes('/checkout/step3') && x.startTime >= since - 1).pop();
+        if (!e) return {};
+        return {sent: e.requestStart ? e.requestStart - t0 : null, head: e.responseStart ? e.responseStart - t0 : null,
+                newConn: e.connectEnd > e.connectStart, proto: e.nextHopProtocol || '',
+                dns: e.domainLookupEnd > e.domainLookupStart};
+      } catch (e) { return {}; }
+    };
     const post = () => {
       const ac = new AbortController(); const tm = setTimeout(() => ac.abort(), 6000);
+      const call = performance.now();
       return fetch('/checkout/step3', {method: 'POST', body, credentials: 'include', signal: ac.signal,
                                        redirect: manual ? 'manual' : 'follow'})
-        .then(async r => r.type === 'opaqueredirect'
-              ? {url: '(跳转)', status: 302, html: '', redirected: true, ms: performance.now() - t0}
-              : {url: r.url, status: r.status, html: await r.text(), ms: performance.now() - t0})
+        .then(async r => {
+          const headJs = performance.now() - t0;
+          if (r.type === 'opaqueredirect')
+            return {url: '(跳转)', status: 302, html: '', redirected: true, ms: performance.now() - t0};
+          const html = await r.text();
+          const ms = performance.now() - t0;
+          return {url: r.url, status: r.status, html, ms,
+                  tm: {call: call - t0, headJs, body: ms, bytes: html.length, ...rt(call)}};
+        })
         .finally(() => clearTimeout(tm));
     };
     const stP = (async () => {
@@ -581,29 +604,40 @@ async ({uuid, payment, csrf, siteKey, action}) => {
       if (last instanceof Error) throw last;
       return last;
     })();
-    const [tok, st] = await Promise.all([tokP, stP]);
-    const doc = new DOMParser().parseFromString(st.html, 'text/html');
-    const f = doc.querySelector('form.recaptcha-form');
-    if (!f) return {ok: false, err: `确认页没有订单表单（status ${st.status}，试了 ${stTries} 次）`, url: st.url,
-                    status: st.status, step3Ms: Math.round(st.ms), tokenMs: Math.round(tok.ms), stTries, stErrs,
-                    toCart: st.url.includes('/cart') || !!st.redirected};
-    if ((f.dataset.siteKey && f.dataset.siteKey !== siteKey) || (f.dataset.action && f.dataset.action !== action))
-      return {ok: false, err: `reCAPTCHA 参数已变化 ${f.dataset.siteKey} ${f.dataset.action}`};
-    const pairs = [];
-    for (const el of f.elements) {
-      if (!el.name || el.disabled) continue;
-      if (['submit', 'button', 'image', 'reset'].includes(el.type)) continue;
-      if ((el.type === 'checkbox' || el.type === 'radio') && !el.checked) continue;
-      pairs.push([el.name, el.value]);
-    }
-    const sub = f.querySelector('input[type=submit][name], button[type=submit][name]');
-    if (sub) pairs.push([sub.name, sub.value]);
+    // 确认页一到就解析（不等令牌）：令牌偶尔比确认页慢时，解析和令牌重叠；「解析完成」也只算解析本身
+    const parse = (st) => {
+      const doc = new DOMParser().parseFromString(st.html, 'text/html');
+      const f = doc.querySelector('form.recaptcha-form');
+      if (!f) return {st};
+      if ((f.dataset.siteKey && f.dataset.siteKey !== siteKey) || (f.dataset.action && f.dataset.action !== action))
+        return {st, err: `reCAPTCHA 参数已变化 ${f.dataset.siteKey} ${f.dataset.action}`};
+      const pairs = [];
+      for (const el of f.elements) {
+        if (!el.name || el.disabled) continue;
+        if (['submit', 'button', 'image', 'reset'].includes(el.type)) continue;
+        if ((el.type === 'checkbox' || el.type === 'radio') && !el.checked) continue;
+        pairs.push([el.name, el.value]);
+      }
+      const sub = f.querySelector('input[type=submit][name], button[type=submit][name]');
+      if (sub) pairs.push([sub.name, sub.value]);
+      return {st, pairs, action: new URL(f.getAttribute('action'), st.url).href, parse: performance.now() - t0};
+    };
+    const [tok, pr] = await Promise.all([tokP, stP.then(parse)]);
+    const st = pr.st;
+    if (pr.err) return {ok: false, err: pr.err};
+    if (!pr.pairs) return {ok: false, err: `确认页没有订单表单（status ${st.status}，试了 ${stTries} 次）`, url: st.url,
+                           status: st.status, step3Ms: Math.round(st.ms), tokenMs: Math.round(tok.ms), stTries, stErrs,
+                           toCart: st.url.includes('/cart') || !!st.redirected};
+    const pairs = pr.pairs;
     const k = pairs.findIndex(p => p[0] === 'g-recaptcha-response');
     if (k >= 0) pairs[k][1] = tok.t; else pairs.push(['g-recaptcha-response', tok.t]);
     const amt = pairs.find(p => p[0] === 'amount_of_customer_payment');
-    return {ok: true, pairs, action: new URL(f.getAttribute('action'), st.url).href,
+    const st3 = {};
+    for (const [k2, v] of Object.entries({...(st.tm || {}), parse: pr.parse, ready: performance.now() - t0}))
+      st3[k2] = typeof v === 'number' ? Math.round(v) : v;
+    return {ok: true, pairs, action: pr.action,
             amount: amt ? Number(amt[1]) : null, step3Ms: Math.round(st.ms), tokenMs: Math.round(tok.ms),
-            stTries, tokTries, totalMs: Math.round(performance.now() - t0)};
+            stTries, tokTries, st3, totalMs: Math.round(performance.now() - t0)};
   } catch (e) {
     return {ok: false, err: String(e), stTries, tokTries, stErrs, totalMs: Math.round(performance.now() - t0)};
   }
@@ -689,8 +723,10 @@ JS_FORM_PAIRS = """
 
 def is_locked_url(url: str) -> bool:
     """点了 pixiv 支付确认之后进入 PayPal / 发卡行的 3D 验证页 = 已锁单（开始 5 分钟付款时限）。"""
-    host = urlparse(url).netloc
-    if not host:
+    u = urlparse(url)
+    host = u.netloc
+    # 只认真实网页：浏览器的网络错误页（chrome-error://chromewebdata/）、about:blank 等不是 3D 验证页
+    if u.scheme not in ("http", "https") or not host:
         return False
     if "paypal.com" in host:
         return True
@@ -897,6 +933,7 @@ async def _fast_path(page, shop_uuid, cfg, *, tag, T, t0, token, expected_total,
         log(f"快速路线准备失败：{prep.get('err')} {prep.get('stErrs') or ''}，退回普通路线", tag=tag)
         return None
     T["fast_step3_ms"], T["fast_token_ms"] = prep.get("step3Ms"), prep.get("tokenMs")
+    T["fast_st3"], T["fast_total_ms"] = prep.get("st3"), prep.get("totalMs")   # 确认页请求拆分时刻（相对页面内起点）
     if pre_create:
         verdict = await pre_create()
         mark("cart_check_wait")
@@ -924,14 +961,20 @@ async def _fast_path(page, shop_uuid, cfg, *, tag, T, t0, token, expected_total,
 
 
 async def _submit_create(page, cfg, T, mark, action, pairs, amount, snap_name) -> CheckoutResult:
+    sent: dict = {}
     try:
         status = await _nav_create(page, lambda: page.evaluate(JS_POST_PAIRS_NAV, {"action": action, "pairs": pairs}),
-                                   mark=mark, legacy_dom_wait=cfg.legacy_dom_wait)
+                                   mark=mark, legacy_dom_wait=cfg.legacy_dom_wait, sent_out=sent)
     except Exception as e:
         mark("create")
+        if "t" not in sent:
+            # 浏览器根本没有发出 create 请求：服务器不可能收到 → 未成交，可以放心重试
+            return CheckoutResult(FAILED, page.url, f"提交请求没有发出（{type(e).__name__}），未成交", T, amount,
+                                  retryable=True, not_sent=True)
+        mark("create_sent", sent["t"])
         p = await snapshot(page, snap_name)
         return CheckoutResult(NEED_HUMAN, page.url,
-                              f"提交后未检测到跳转（{type(e).__name__}），快照 {p.name}", T, amount,
+                              f"提交后未检测到跳转（{type(e).__name__}，请求已发出，结果未知），快照 {p.name}", T, amount,
                               retryable=_pre_lock(cfg))
     mark("create")
     return await _after_create(page, T, amount, cfg, status, mark=mark)
@@ -939,7 +982,7 @@ async def _submit_create(page, cfg, T, mark, action, pairs, amount, snap_name) -
 
 async def _submit_create_flag(*a, **k) -> CheckoutResult:
     r = await _submit_create(*a, **k)
-    r.submitted = True
+    r.submitted = not r.not_sent
     return r
 
 
@@ -1021,13 +1064,18 @@ async def run_checkout(page, shop_uuid: str, cfg: Config, *, tag: str = "checkou
         log(f"确认页按钮没加载出来 → 用页面表单 + 令牌提交（金额 {amount} 円；只提交一次）", tag=tag)
         pairs = form["pairs"] + [["g-recaptcha-response", tok["token"]]]
         go = lambda: page.evaluate(JS_POST_PAIRS_NAV, {"action": form["action"], "pairs": pairs})   # noqa: E731
+    sent: dict = {}
     try:
-        status = await _nav_create(page, go, mark=mark, legacy_dom_wait=cfg.legacy_dom_wait)
+        status = await _nav_create(page, go, mark=mark, legacy_dom_wait=cfg.legacy_dom_wait, sent_out=sent)
     except Exception as e:
         mark("create")
+        if "t" not in sent:
+            return done(CheckoutResult(FAILED, page.url, f"提交请求没有发出（{type(e).__name__}），未成交", T, amount,
+                                       retryable=True, not_sent=True))
+        mark("create_sent", sent["t"])
         p = await snapshot(page, "create-timeout")
         r = done(CheckoutResult(NEED_HUMAN, page.url,
-                                f"提交后未检测到跳转（{type(e).__name__}），快照 {p.name}", T, amount,
+                                f"提交后未检测到跳转（{type(e).__name__}，请求已发出，结果未知），快照 {p.name}", T, amount,
                                 retryable=_pre_lock(cfg)))
         r.submitted = True
         return r

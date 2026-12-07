@@ -701,6 +701,19 @@ class Bot:
                     if rec is not None:
                         res = rec
                         break
+                    # 请求已发出、结果未知。只在「商品仍明确显示有货」时才重新提交：
+                    # - 有货：库存没被占（我们那笔没成立，或者平台付款时才扣库存）→ 重新提交最坏多一笔未付款订单，只会付一次；
+                    # - 售罄 / 读不到：可能正是我们那笔占着库存，重新提交买不到、还会耽误去付那一笔 → 保留「结果未知」交给你
+                    state, why = await self.stock_state(added, tl)
+                    if state != "available":
+                        res = CheckoutResult(
+                            NEED_HUMAN, res.url,
+                            f"提交结果未知，且商品{'已售罄（' + why + '）' if state == 'sold' else '库存读不到（' + why + '）'}"
+                            f" → 没有自动重新提交（如果是我们那笔订单占着库存，重新提交也买不到）。"
+                            f"请马上到 BOOTH 购买记录查看有没有这笔待付款订单，有就直接付款",
+                            res.timings, res.amount, page=res.page, submitted=True)
+                        break
+                    log("提交结果未知，但商品仍显示有货 → 重新结算（最坏多出一笔未付款订单，只会付款一次）", tag=tag)
                 sold = await self.sold_out(added, tl)                # 明确售罄 → 立即收尾，不再重试
                 if sold:
                     res = CheckoutResult(FAILED, res.url, f"已售罄（{sold}），结束本次尝试；继续监控（有人取消时还能再抢）",
@@ -773,26 +786,32 @@ class Bot:
         log("关键时间点（ms，从收到有货响应算起）：加购完成 {cart_done} → 提交发出 {create_sent} → "
             "提交响应 {create_commit} → 支付按钮可点 {pay_ready} → 锁单 {locked}".format(**m), tag=tag)
 
-    async def sold_out(self, added, tl: Timeline) -> str:
-        """重试前用公开的商品接口（HTTP，约 150ms，不带登录）看一眼：要买的购买项都不可购买了 = 售罄。"""
+    async def stock_state(self, added, tl: Timeline) -> tuple[str, str]:
+        """用公开的商品接口（HTTP，约 150ms，不带登录）看一眼要买的购买项：
+        ("sold", 描述) 全部不可购买 / ("available", "") 至少一个还能买 / ("unknown", 原因) 读不到。"""
         if not self.engine:
-            return ""
+            return "unknown", "没有 HTTP 引擎"
         t = time.perf_counter()
         try:
             rs = await asyncio.gather(*[self.engine.item(st.cfg.id, st.shop_sub or None, timeout=2) for st, _ in added])
-        except Exception:
-            return ""
+        except Exception as e:
+            return "unknown", repr(e)[:60]
         gone = []
         for (st, v), r in zip(added, rs):
             d = r.get("data")
             if not d:
-                return ""             # 读不到：不能断定售罄，照常重试
+                return "unknown", f"商品接口 status={r.get('status')}"
             vv = next((x for x in d.get("variations") or [] if x.get("id") == v["id"]), None)
             if vv is None or vv.get("status") == "addable_to_cart":
-                return ""
+                return "available", ""
             gone.append(f"{v['id']}:{vv.get('status')}")
         tl.mark("重试前检查库存", "售罄 " + ", ".join(gone), start=t)
-        return ", ".join(gone)
+        return "sold", ", ".join(gone)
+
+    async def sold_out(self, added, tl: Timeline) -> str:
+        """重试前检查：要买的购买项都不可购买了 = 售罄（返回描述）；读不到时不能断定售罄，返回空串照常重试。"""
+        state, why = await self.stock_state(added, tl)
+        return why if state == "sold" else ""
 
     async def recover_submitted(self, res: CheckoutResult, tl: Timeline) -> CheckoutResult | None:
         """提交后没等到跳转 / 结果不明确：先看原来那个标签页最后到了哪里（最多等 8 秒）。
@@ -804,12 +823,13 @@ class Bot:
         # 超时（没收到响应）时页面可能还在加载，等它最多 8 秒；已经收到错误页的不用等
         n = 80 if "未检测到跳转" in res.detail else 1
         try:
+            u0 = page.url        # 还停在提交前的页面 = 浏览器仍在等服务器响应
             for _ in range(n):
                 if page.is_closed():
                     return None
                 u = page.url
-                if PIXIV_CARD_CONFIRM in u or "coban.pixiv.net" in u or is_locked_url(u):
-                    break
+                if u != u0 or PIXIV_CARD_CONFIRM in u or "coban.pixiv.net" in u or is_locked_url(u):
+                    break        # 原页面有了结果（支付页 / 确认页 / 网络错误页…），不用再等
                 await asyncio.sleep(0.1)
             u = page.url
         except Exception:
@@ -1098,7 +1118,7 @@ class Bot:
                  "create_commit": "收到提交的响应（commit，不代表已付款）", "create_dom": "新页面 DOM 加载完（旧行为）",
                  "pay_ready": "pixiv 支付确认按钮可点", "pay_locked": "进入 3D 验证页 = 已锁单",
                  "token": "生成令牌", "direct_step3": "跳转到确认页", "launchpad": "打开起跳页",
-                 "pay_confirm_ms": None, "fast_step3_ms": None, "fast_token_ms": None}
+                 "pay_confirm_ms": None, "fast_step3_ms": None, "fast_token_ms": None, "fast_total_ms": None}
         tm = res.timings or {}
         for k, ms in tm.items():
             label = names.get(k.rstrip("'"), k)
@@ -1109,6 +1129,20 @@ class Bot:
                 if k == "fast_prepare":
                     note = f"确认页 {tm.get('fast_step3_ms')}ms ∥ 令牌 {tm.get('fast_token_ms')}ms"
                 tl.mark(f"浏览器：{label}", note, at=t1 + ms / 1000, quiet=True)
+        # 确认页请求拆开：调用 → 实际发出 → 响应头 → 正文读完 → 解析完成（看慢在网络/服务器还是本地）
+        try:
+            st3, tot = tm.get("fast_st3") or {}, tm.get("fast_total_ms")
+            if st3 and tot is not None and tm.get("fast_prepare") is not None:
+                js0 = t1 + (tm["fast_prepare"] - tot) / 1000      # 页面内计时的起点（换算到本机时钟）
+                conn = f"{st3.get('proto') or '?'}{'，新建连接' if st3.get('newConn') else '，复用连接'}"
+                for k, label in (("call", "确认页请求：调用 fetch"), ("sent", "确认页请求：实际发出"),
+                                 ("head", "确认页请求：收到响应头"), ("body", "确认页请求：正文读完"),
+                                 ("parse", "确认页请求：解析完成"), ("ready", "确认页数据 + 令牌都就绪")):
+                    if st3.get(k) is not None:
+                        note = conn if k == "sent" else (f"{st3.get('bytes', 0) // 1024}KB" if k == "body" else "")
+                        tl.mark(label, note, at=js0 + st3[k] / 1000, quiet=True)
+        except Exception:
+            pass
         # 并行的三项（购物车核对 / 确认页数据 / 令牌）各自何时完成、最后完成的是谁、比倒数第二晚多少
         try:
             ens = ensure_task.result() if ensure_task.done() else {}

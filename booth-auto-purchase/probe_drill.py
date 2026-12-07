@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import random
 import statistics
 import time
@@ -34,6 +35,15 @@ from booth.common import (JS_CART_ADD, JS_CART_ADD_FORM, JS_CART_ENSURE, JS_CART
 ALL = ["follow-warm", "manual-warm", "follow-cold", "manual-cold"]
 PING = ("() => fetch('/robots.txt', {method: 'HEAD', cache: 'no-store', credentials: 'include'})"
         ".then(r => r.status).catch(() => 0)")
+
+
+def sign_test_p(wins: int, n: int) -> float:
+    """双侧符号检验：n 轮里一方快 wins 次，若两者其实一样快，出现这么偏的结果的概率。"""
+    if n == 0:
+        return 1.0
+    k = min(wins, n - wins)
+    tail = sum(math.comb(n, i) for i in range(k + 1)) / 2 ** n
+    return min(1.0, 2 * tail)
 
 
 def pct(xs, q):
@@ -109,6 +119,24 @@ async def one(shop, lp, cfg, uuid, vid, price, csrf, variant: str, idle: float) 
     if len(order) >= 2:
         r["last"], r["last_margin"] = order[-1][0], round((order[-1][1] - order[-2][1]) * 1000)
     r["step3_tries"], r["token_tries"], r["step3_errs"] = p.get("stTries"), p.get("tokTries"), p.get("stErrs")
+    st3 = p.get("st3") or {}
+    if st3:
+        # 确认页请求拆分：换算成「距收到有货响应」的毫秒数，另算各段耗时
+        rel = {k: round((t_prep0 + v / 1000 - t0) * 1000) for k, v in st3.items()
+               if k in ("call", "sent", "head", "headJs", "body", "parse", "ready") and isinstance(v, (int, float))}
+        seg = {}
+        if "sent" in st3 and "call" in st3:
+            seg["排队"] = st3["sent"] - st3["call"]
+        if "head" in st3 and "sent" in st3:
+            seg["等响应头"] = st3["head"] - st3["sent"]
+        if "body" in st3:
+            seg["读正文"] = st3["body"] - st3.get("head", st3.get("headJs", st3["body"]))
+        if "parse" in st3 and "body" in st3:
+            seg["解析"] = st3["parse"] - st3["body"]
+        if "ready" in st3 and "parse" in st3:
+            seg["等令牌"] = st3["ready"] - st3["parse"]      # 确认页解析完以后还在等令牌的时间（0 = 确认页是最后一项）
+        r["st3"] = {"at": rel, "seg": seg, "newConn": st3.get("newConn"), "proto": st3.get("proto"),
+                    "bytes": st3.get("bytes")}
     # 就绪判定与正式流程相同：购买项和数量核对一致、确认页有金额且在范围内
     verdict = cart_verdict(ens, {str(vid): 1})
     if not verdict.startswith(("ok", "refresh")):
@@ -205,6 +233,7 @@ async def main() -> None:
             log(f"{v:12} {label}: {r['result']}  加购发出 {r.get('add_sent')} 完成 {r.get('add_done')} → "
                 f"可以提交 {r.get('ready')}ms  {r.get('branches', '')}"
                 f"{'  最后：' + r['last'] + ' +' + str(r['last_margin']) + 'ms' if r.get('last') else ''}"
+                f"{'  确认页 ' + str(r['st3']['seg']) + (' 新连接' if r['st3'].get('newConn') else '') if r.get('st3') else ''}"
                 f"{'  ' + r['err'] if r.get('err') else ''}", tag="drill")
             if rnd != "warmup":
                 out["runs"].append(r)
@@ -229,17 +258,45 @@ async def main() -> None:
                 if r.get("last"):
                     lasts.setdefault(r["last"], []).append(r["last_margin"])
             row["last"] = {k: {"count": len(m), "median_margin": round(statistics.median(m))} for k, m in lasts.items()}
+            segs: dict = {}
+            for r in ok:
+                for k, x in ((r.get("st3") or {}).get("seg") or {}).items():
+                    segs.setdefault(k, []).append(x)
+            row["step3_seg"] = {k: {"p50": round(statistics.median(xs)), "p95": pct(xs, 0.95)} for k, xs in segs.items()}
+            row["step3_newconn"] = sum(bool((r.get("st3") or {}).get("newConn")) for r in ok)
+            row["step3_proto"] = sorted({(r.get("st3") or {}).get("proto") or "?" for r in ok if r.get("st3")})
             summ[v] = row
             fmt = lambda x: f"{x['p50']:5} / {x['p95']:5} / ±{x['spread']:<4}" if x else "-"   # noqa: E731
             log(f"{v:12} 就绪 {row['ok']}/{row['n']}（重试后就绪 {row['retry']}，失败 {row['fail']}，超时 {row['timeout']}，"
                 f"遇到验证 {row['cf']}）"
                 f"  加购完成 P50/P95/差 {fmt(row.get('add_done'))}  可以提交 {fmt(row.get('ready'))}"
                 f"  最后完成 {row['last']}", tag="drill")
+            if row["step3_seg"]:
+                log(f"{'':12} 确认页请求各段 P50/P95：" + "  ".join(f"{k} {x['p50']}/{x['p95']}" for k, x in row["step3_seg"].items())
+                    + f"  新建连接 {row['step3_newconn']} 次  协议 {row['step3_proto']}", tag="drill")
         out["summary"] = summ
         best = min((v for v in summ if summ[v].get("ready")),
                    key=lambda v: (-summ[v]["ok"], summ[v]["ready"]["p95"], summ[v]["ready"]["spread"]), default=None)
         if best:
-            log(f"成功率相同时 P95 最低的做法：{best}", tag="drill")
+            log(f"成功率相同时 P95 最低的做法：{best}（只是描述；差别是否可信看下面的逐轮对比）", tag="drill")
+        # 逐轮配对比较（同一轮里两种做法相邻运行，网络状况接近）+ 符号检验：差别是否超出随机波动
+        out["paired"] = {}
+        for i, va in enumerate(variants):
+            for vb in variants[i + 1:]:
+                ra = {r["round"]: r.get("ready") for r in out["runs"] if r["variant"] == va and r.get("ready")}
+                rb = {r["round"]: r.get("ready") for r in out["runs"] if r["variant"] == vb and r.get("ready")}
+                common = sorted(set(ra) & set(rb))
+                wa = sum(ra[k] < rb[k] for k in common)
+                wb = sum(rb[k] < ra[k] for k in common)
+                n = wa + wb
+                p = sign_test_p(wa, n)
+                diffs = [rb[k] - ra[k] for k in common]
+                med = round(statistics.median(diffs)) if diffs else 0
+                verdict = (f"{va if wa > wb else vb} 更快（p={p:.2f}）" if n and p < 0.1
+                           else f"差别不显著（p={p:.2f}），不足以据此切换默认")
+                out["paired"][f"{va} vs {vb}"] = {"rounds": len(common), "wins": [wa, wb], "median_diff": med, "p": round(p, 3)}
+                log(f"逐轮对比 {va} vs {vb}：{len(common)} 轮，各快 {wa} / {wb} 次，"
+                    f"中位差 {med:+}ms（正数 = {va} 快）→ {verdict}", tag="drill")
     finally:
         p = LOG_DIR / f"drill-{datetime.now():%Y%m%d-%H%M%S}.json"
         p.write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")

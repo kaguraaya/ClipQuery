@@ -160,7 +160,11 @@ class HttpMonitor:
             elif r.get("status") not in (200, 403, 404, 429) and not r.get("cf") and self.targets.get(iid):
                 # 店铺子域名 5xx 时用 booth.pm 再试一次（被限流时不重试，免得加重）
                 if self._backup_ok(iid, 1 - lane):
-                    r2 = await self.engine.item(iid, None, timeout=self.timeout, lane=1 - lane)
+                    self.inflight[(iid, 1 - lane)] = self.inflight.get((iid, 1 - lane), 0) + 1   # 同样计入在途上限
+                    try:
+                        r2 = await self.engine.item(iid, None, timeout=self.timeout, lane=1 - lane)
+                    finally:
+                        self.inflight[(iid, 1 - lane)] = max(0, self.inflight.get((iid, 1 - lane), 1) - 1)
                     if r2.get("status") == 200:
                         r = r2
         except Exception as e:
