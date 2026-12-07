@@ -208,15 +208,22 @@ async def _nav(page, coro_fn, timeout: float = 20000, wait_until: str = "domcont
         await coro_fn()
 
 
-async def _nav_create(page, coro_fn, timeout: float = 30000) -> None:
+async def _nav_create(page, coro_fn, timeout: float = 30000) -> int | None:
     """提交订单后的跳转：只等到新页面的响应头到达（URL 已确定 = 服务器已经处理完 create），
-    不等页面脚本加载，这样结果判断和后续动作更早开始。"""
-    async with page.expect_navigation(wait_until="commit", timeout=timeout):
+    不等页面脚本加载，这样结果判断和后续动作更早开始。返回新页面的 HTTP 状态码。"""
+    async with page.expect_navigation(wait_until="commit", timeout=timeout) as nav:
         await coro_fn()
+    status = None
+    try:
+        resp = await nav.value
+        status = resp.status if resp else None
+    except Exception:
+        pass
     try:   # 支付页需要它自己的脚本，给它一点时间（不影响结果判断）
         await page.wait_for_load_state("domcontentloaded", timeout=15000)
     except Exception:
         pass
+    return status
 
 
 async def submit_form(page, selector: str, action: str | None = None) -> None:
@@ -667,7 +674,8 @@ async def confirm_pixiv_payment(page, timeout: float = 20.0, max_clicks: int = 2
     return "unknown", f"点击 pixiv 支付确认后到了 {describe_state(st)}，请查看浏览器；快照 {p.name}"
 
 
-async def _after_create(page, T: dict, amount: int | None, cfg: Config | None = None) -> CheckoutResult:
+async def _after_create(page, T: dict, amount: int | None, cfg: Config | None = None,
+                        status: int | None = None) -> CheckoutResult:
     c = classify(page.url)
     if c == NEED_3DS and PIXIV_CARD_CONFIRM in page.url and (cfg is None or cfg.auto_confirm_payment):
         t0 = time.perf_counter()
@@ -685,10 +693,10 @@ async def _after_create(page, T: dict, amount: int | None, cfg: Config | None = 
         return CheckoutResult(FAILED, page.url, f"确认后回到结算步骤（库存不足或校验失败），快照 {p.name}", T, amount,
                               retryable=True)
     st = await page_state(page)
-    if st.get("error") or st.get("blank"):
+    if st.get("error") or st.get("blank") or (status or 0) >= 500:
         p = await snapshot(page, "create-error-page")
-        return CheckoutResult(NEED_HUMAN, page.url, f"提交后到了{describe_state(st)}，结果不明确；快照 {p.name}",
-                              T, amount, retryable=_pre_lock(cfg))
+        return CheckoutResult(NEED_HUMAN, page.url, f"提交后到了{describe_state(st)}（HTTP {status}），结果不明确；"
+                                                    f"快照 {p.name}", T, amount, retryable=_pre_lock(cfg))
     if c == CART_EMPTY:
         return CheckoutResult(FAILED, page.url, "确认后回到购物车（可能已售罄或支付失败）", T, amount)
     p = await snapshot(page, "create-result")
@@ -744,8 +752,8 @@ async def _fast_path(page, shop_uuid, cfg, *, tag, T, t0, token, expected_total,
         return None   # 需要人工点击：退回普通路线显示确认页
     log(f"快速提交订单（金额 {amount} 円；只提交一次）", tag=tag)
     try:
-        await _nav_create(page, lambda: page.evaluate(JS_POST_PAIRS_NAV,
-                                                      {"action": prep["action"], "pairs": prep["pairs"]}))
+        status = await _nav_create(page, lambda: page.evaluate(JS_POST_PAIRS_NAV,
+                                                               {"action": prep["action"], "pairs": prep["pairs"]}))
     except Exception as e:
         mark("create")
         p = await snapshot(page, "fast-create-timeout")
@@ -753,7 +761,7 @@ async def _fast_path(page, shop_uuid, cfg, *, tag, T, t0, token, expected_total,
                               f"快速提交后未检测到跳转（{type(e).__name__}），快照 {p.name}", T, amount,
                               retryable=_pre_lock(cfg))
     mark("create")
-    res = await _after_create(page, T, amount, cfg)
+    res = await _after_create(page, T, amount, cfg, status)
     res.detail = "[快速路线] " + res.detail
     return res
 
@@ -826,7 +834,7 @@ async def run_checkout(page, shop_uuid: str, cfg: Config, *, tag: str = "checkou
         pairs = form["pairs"] + [["g-recaptcha-response", tok["token"]]]
         go = lambda: page.evaluate(JS_POST_PAIRS_NAV, {"action": form["action"], "pairs": pairs})   # noqa: E731
     try:
-        await _nav_create(page, go)
+        status = await _nav_create(page, go)
     except Exception as e:
         T["create"] = round((time.perf_counter() - t0) * 1000)
         p = await snapshot(page, "create-timeout")
@@ -834,4 +842,4 @@ async def run_checkout(page, shop_uuid: str, cfg: Config, *, tag: str = "checkou
                               f"提交后未检测到跳转（{type(e).__name__}），快照 {p.name}", T, amount,
                               retryable=_pre_lock(cfg))
     T["create"] = round((time.perf_counter() - t0) * 1000)
-    return await _after_create(page, T, amount, cfg)
+    return await _after_create(page, T, amount, cfg, status)

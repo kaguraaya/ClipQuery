@@ -176,13 +176,13 @@ class MockBooth:
                     return await route.fulfill(status=500, body="error")
                 if self.create_500_n > 0:
                     self.create_500_n -= 1
-                    return await route.fulfill(status=500, content_type="text/html",
+                    return await route.fulfill(status=500, content_type="text/html; charset=utf-8",
                                                body="<html><head><title>エラー</title></head><body>"
                                                     "<img src='/paper.png'>エラーが発生しました</body></html>")
             if path == "/checkout/step3" and self.step3_500_n > 0:
                 self.step3_500_n -= 1
                 self.log.append("STEP3-500")
-                return await route.fulfill(status=500, content_type="text/html",
+                return await route.fulfill(status=500, content_type="text/html; charset=utf-8",
                                            body="<html><head><title>エラー</title></head><body>"
                                                 "<img src='/paper.png'>エラーが発生しました</body></html>")
             if path == "/checkout/step3" or (path == "/checkout/create" and self.create_reject > 0):
