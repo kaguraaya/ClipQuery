@@ -26,6 +26,7 @@ ITEM, VID, PRICE = 111, 999, 1000
 WARM_ITEM, WARM_VID = 222, 888
 LEFTOVER_VID = 777
 VID2, VID3 = 1001, 1002
+VID_SAME_PRICE = 1003          # 同价格的另一个购买项（只看金额发现不了）
 SHIPPING = 500
 RC_KEY = "6LfF1dcZAAAAAOHQX8v16MX5SktDwmQINVD_6mBF"
 
@@ -34,7 +35,13 @@ class MockBooth:
     def __init__(self, *, available_after=3, cf_once=False, leftover=False, sticky_leftover=False,
                  two_vars=False, lp_challenge=False, create_reject=0, create_500=False,
                  http_write_cf=False, card=False, pay_error_loads=0, create_500_n=0, step3_500_n=0,
-                 cart_abort_n=0, mon_503=False, unpublished_polls=0):
+                 cart_abort_n=0, mon_503=False, unpublished_polls=0, cart_read_fail_n=0, cart_swap=False,
+                 cart_double=False, check_amount=False):
+        self.cart_read_fail_n = cart_read_fail_n    # 读购物车前 N 次返回 503（读不到）
+        self.cart_swap = cart_swap                  # 加购时实际进购物车的是另一个同价购买项
+        self.cart_double = cart_double              # 加购时数量变成 2
+        self.check_amount = check_amount            # create 校验金额：不对就重新显示确认页（拒绝，不成交）
+        self.step3_requests = 0
         self.pay_error_loads = pay_error_loads      # pixiv 支付确认页前 N 次加载是错误页（没有按钮）
         self.create_500_n = create_500_n            # create 前 N 次返回 500（网络/服务器错误，未成交）
         self.step3_500_n = step3_500_n              # step3 前 N 次返回 500 错误页
@@ -124,7 +131,9 @@ class MockBooth:
                 if form.get("authenticity_token") != "CSRF" and "cf_passed" not in form:
                     return await route.fulfill(status=422, body="bad token")
                 v = int(form["cart_item[variation_id]"])
-                self.cart[v] = self.cart.get(v, 0) + 1
+                if self.cart_swap and v == VID:
+                    v = VID_SAME_PRICE
+                self.cart[v] = self.cart.get(v, 0) + (2 if self.cart_double else 1)
                 return await html("<h1>cart</h1>")
             if path == "/cart.json" and m == "PUT":
                 j = json.loads(request.post_data)["cart_item"]
@@ -135,6 +144,10 @@ class MockBooth:
                 else:
                     self.cart[j["variation_id"]] = j["quantity"]
                 return await route.fulfill(status=200, content_type="application/json", body="{}")
+            if path == "/cart.json" and self.cart_read_fail_n > 0:
+                self.cart_read_fail_n -= 1
+                self.log.append("CART-READ-FAIL")
+                return await route.fulfill(status=503, content_type="text/html", body="busy")
             if path == "/cart.json":
                 items = [{"id": 1, "quantity": q, "variation": {"id": v, "full_name": f"v{v}"}}
                          for v, q in self.cart.items()]
@@ -185,8 +198,14 @@ class MockBooth:
                 return await route.fulfill(status=500, content_type="text/html; charset=utf-8",
                                            body="<html><head><title>エラー</title></head><body>"
                                                 "<img src='/paper.png'>エラーが発生しました</body></html>")
-            if path == "/checkout/step3" or (path == "/checkout/create" and self.create_reject > 0):
-                if path == "/checkout/create":
+            if path == "/checkout/step3":
+                self.step3_requests += 1
+            bad_amount = (path == "/checkout/create" and self.check_amount
+                          and form.get("amount_of_customer_payment") != str(self.amount()))
+            if bad_amount:
+                self.log.append(f"CREATE-BAD-AMOUNT {form.get('amount_of_customer_payment')}")
+            if path == "/checkout/step3" or (path == "/checkout/create" and (self.create_reject > 0 or bad_amount)):
+                if path == "/checkout/create" and not bad_amount:
                     self.create_reject -= 1          # 服务器拒绝：重新显示确认页，不成交
                 return await html(
                     f"<form class=recaptcha-form data-action='booth/checkout_order' data-site-key='{RC_KEY}' "
@@ -344,8 +363,106 @@ async def pay_confirm_unit(error_loads: int = 0) -> bool:
     return state == "locked" and m.pay_clicks == 1 and "paypal.com" in p.url
 
 
+async def _browser():
+    from playwright.async_api import async_playwright
+    pw = await async_playwright().start()
+    kw = {}
+    cands = sorted(Path("/opt/pw-browsers").glob("chromium-*/chrome-linux*/chrome"))
+    if cands:
+        kw["executable_path"] = str(cands[-1])
+    return pw, await pw.chromium.launch(**kw)
+
+
+async def slow_dom_unit() -> tuple[bool, str]:
+    """提交后：响应头很快到达（commit），但页面脚本很慢（DOM 1.5 秒后才就绪）。
+    新行为在 commit 就返回；旧行为（legacy_dom_wait）要等 DOM。两个时刻都输出。"""
+    from booth.checkout import _nav_create, make_marker
+    pw, browser = await _browser()
+    ctx = await browser.new_context()
+
+    async def handle(route, request):
+        u = urlparse(request.url)
+        if u.path == "/robots.txt":
+            return await route.fulfill(status=200, content_type="text/plain", body="User-agent: *")
+        if u.path == "/checkout/create":
+            return await route.fulfill(status=200, content_type="text/html; charset=utf-8",
+                                       body="<html><head><script src='/slow.js'></script></head><body>pay</body></html>")
+        if u.path == "/slow.js":
+            await asyncio.sleep(1.5)
+            return await route.fulfill(status=200, content_type="application/javascript", body="1")
+        return await route.fulfill(status=404, body="")
+    await ctx.route("**/*", handle)
+    out = {}
+    for legacy in (False, True):
+        p = await ctx.new_page()
+        await p.goto("https://checkout.booth.pm/robots.txt")
+        T: dict = {}
+        t0 = time.perf_counter()
+        mark = make_marker(T, t0)
+        js = ("() => { const f = document.createElement('form'); f.method = 'post'; "
+              "f.action = '/checkout/create'; document.body.appendChild(f); f.submit(); }")
+        await _nav_create(p, lambda: p.evaluate(js), mark=mark, legacy_dom_wait=legacy)
+        T["returned"] = round((time.perf_counter() - t0) * 1000)
+        out["legacy" if legacy else "new"] = T
+        await p.close()
+    await browser.close()
+    await pw.stop()
+    new, old = out["new"], out["legacy"]
+    msg = (f"新：发出 {new.get('create_sent')}ms → commit {new.get('create_commit')}ms → 返回 {new['returned']}ms；"
+           f"旧：commit {old.get('create_commit')}ms → DOM {old.get('create_dom')}ms → 返回 {old['returned']}ms")
+    print("[慢脚本支付页]", msg)
+    ok = ("create_sent" in new and new["returned"] < 800 and old["returned"] >= 1400
+          and new["create_sent"] <= new["create_commit"])
+    return ok, msg
+
+
+async def beep_unit() -> bool:
+    """提示音放到后台线程：A 店铺响铃（模拟 750ms）期间，事件循环照常运行（B 店铺继续走流程）。"""
+    real = common._beep_blocking
+    common._beep_blocking = lambda: time.sleep(0.75)
+    try:
+        lag = 0.0
+        t_end = time.perf_counter() + 0.9
+        common.beep()
+        while time.perf_counter() < t_end:
+            t = time.perf_counter()
+            await asyncio.sleep(0.01)
+            lag = max(lag, time.perf_counter() - t - 0.01)
+        print(f"[提示音] 响铃期间事件循环最大卡顿 {lag * 1000:.0f}ms")
+        return lag < 0.1
+    finally:
+        common._beep_blocking = real
+
+
+async def poll_order_unit() -> bool:
+    """浏览器引擎轮询：A 店铺 100ms 返回、B 店铺 900ms 返回 → A 先处理；同店铺两件商品一起处理（一次）。"""
+    items = [common.ItemCfg(id=1), common.ItemCfg(id=2), common.ItemCfg(id=3)]
+    b = botmod.Bot(make_cfg(items=items))
+    subs = {1: "shopa", 2: "shopa", 3: "shopb"}
+    for st in b.items.values():
+        st.shop_sub = subs[st.cfg.id]
+    delay = {1: 0.1, 2: 0.12, 3: 0.9}
+    calls = []
+    t0 = time.perf_counter()
+
+    async def fetch_item(i, sub):
+        await asyncio.sleep(delay[i])
+        return {"status": 200, "data": None}
+
+    def handle_poll(pending, by_id, t):
+        calls.append((round((t - t0) * 1000), sorted(by_id)))
+    b.fetch_item, b.handle_poll = fetch_item, handle_poll
+    await b.poll_once()
+    print(f"[浏览器轮询] 处理顺序 {calls}")
+    return len(calls) == 2 and calls[0][1] == [1, 2] and calls[0][0] < 400 and calls[1][1] == [3]
+
+
 async def main() -> None:
     checks = []
+    import tempfile
+    import booth.checkout as ck
+    tmpd = Path(tempfile.mkdtemp())
+    ck.FORM_CACHE, ck.SHIPPING_CACHE = tmpd / "form.json", tmpd / "ship.json"   # 不写真实 logs/
 
     m = MockBooth()
     checks.append(("dry-run 标准链路（经店铺域名轮询）", await run_case("dry-run 标准链路", m) == READY
@@ -417,7 +534,7 @@ async def main() -> None:
     checks.append(("ucc 隐藏单选框不再报错（预热 + standard）", st == READY))
 
     # ------------------------------------------------------------ HTTP 引擎
-    H = {"engine": "http", "route": "direct_step3"}
+    H = {"engine": "http", "route": "direct_step3", "cart_via": "auto"}   # auto：先试 HTTP 加购
 
     def posts(m, frag):
         return sum(x.startswith("POST") and frag in x for x in m.log)
@@ -551,6 +668,86 @@ async def main() -> None:
     items = [common.ItemCfg(id=ITEM, variation_ids=[VID]), common.ItemCfg(id=ITEM, variation_ids=[424242])]
     st = await run_case("[http] 配置了不存在的购买项 → 跳过，不会一直等", m, items=items, dry_run=False, **H)
     checks.append(("[http] 配置了不存在的购买项 → 跳过，不会一直等", st == NEED_COBAN and m.created == 1))
+
+    # ------------------------------------------------------------ 第三轮：购物车核对 / 提交等待 / 跳过 step3
+    D = {"engine": "http", "route": "direct_step3", "fast_create": True, "dry_run": False}   # 默认：浏览器加购
+
+    m = MockBooth(http_write_cf=True)
+    st = await run_case("[默认] 浏览器加购 + 按需同步 Cookie", m, **D)
+    rep = "\n".join(m.bot.reports)
+    checks.append(("[默认] 浏览器加购（不做 HTTP 写测试）+ 加购后不逐件同步 Cookie",
+                   st == NEED_COBAN and m.created == 1 and m.bot.caps["cart"] is False
+                   and not any(x.startswith("HTTP-CF") and "/cart" in x for x in m.log)
+                   and len(m.bot.cookie_syncs) == 0
+                   and m.bot.moments and m.bot.moments[-1]["create_sent"] is not None))
+
+    m = MockBooth(http_write_cf=True, two_vars=True)
+    items = [common.ItemCfg(id=ITEM, variation_ids=[VID]), common.ItemCfg(id=ITEM, variation_ids=[VID2])]
+    st = await run_case("[默认] 同店铺两件 → 一次结算，Cookie 同步 0 次", m, items=items, **D)
+    checks.append(("[默认] 同店铺多件：一次结算，不拆单，Cookie 同步 0 次",
+                   st == NEED_COBAN and m.created == 1 and m.create_requests == 1 and len(m.bot.cookie_syncs) == 0))
+
+    m = MockBooth()
+    st = await run_case("[默认] 浏览器加购 → HTTP 结算：只同步 1 次 Cookie", m, engine="http", route="direct_step3",
+                        dry_run=False)
+    checks.append(("[默认] 浏览器加购后走 HTTP 结算：结算前同步 1 次 Cookie（计时）",
+                   st == NEED_COBAN and m.created == 1 and len(m.bot.cookie_syncs) == 1))
+
+    m = MockBooth(http_write_cf=True)
+    st = await run_case("[旧行为] 每件加购后同步 Cookie", m, legacy_cookie_sync=True, **D)
+    checks.append(("[对照] legacy_cookie_sync：每件加购后同步一次（计次）", st == NEED_COBAN
+                   and len(m.bot.cookie_syncs) == 1))
+
+    m = MockBooth(http_write_cf=True, cart_swap=True)
+    st = await run_case("购物车里是同价的另一个购买项", m, **D)
+    checks.append(("购物车核对：同价不同购买项 → 中止，不提交", st == ABORTED and m.create_requests == 0))
+
+    m = MockBooth(http_write_cf=True, cart_double=True)
+    st = await run_case("购物车数量变成 2", m, **D)
+    cf = getattr(m, "create_forms", [{}])[-1]
+    checks.append(("购物车核对：数量不对 → 修正为 1 → 刷新确认页后提交（金额正确）",
+                   st == NEED_COBAN and m.create_requests == 1
+                   and cf.get("amount_of_customer_payment") == str(PRICE + SHIPPING)))
+
+    m = MockBooth(http_write_cf=True, cart_read_fail_n=999)
+    st = await run_case("购物车一直读不到", m, **D)
+    checks.append(("购物车核对：连续读取失败 → 不提交（停在提交前，说明原因）",
+                   st not in (NEED_COBAN, LOCKED) and m.create_requests == 0 and m.log.count("CART-READ-FAIL") >= 3))
+
+    m = MockBooth(http_write_cf=True, cart_read_fail_n=2)
+    st = await run_case("购物车读失败 2 次后恢复", m, **D)
+    checks.append(("购物车核对：读失败后恢复 → 核对一致 → 提交一次",
+                   st == NEED_COBAN and m.create_requests == 1 and m.log.count("CART-READ-FAIL") == 2))
+
+    ok, _ = await slow_dom_unit()
+    checks.append(("提交后只等 commit：支付页脚本慢时不被拖住（同时输出 commit / DOM 两个时刻）", ok))
+    checks.append(("提示音在后台线程：响铃时事件循环不卡（另一店铺照常进行）", await beep_unit()))
+    checks.append(("浏览器引擎轮询：不同店铺谁先回来先处理，同店铺合并处理", await poll_order_unit()))
+
+    real_confirm = ck.confirm_pixiv_payment
+
+    async def stub_confirm2(page, *a, **k):
+        return "locked", "（测试桩）已进入 3D 验证页"
+    ck.confirm_pixiv_payment = stub_confirm2
+    try:
+        ck._write_json(ck.FORM_CACHE, {"action": "https://checkout.booth.pm/checkout/create",
+                                       "pairs": [["order[save_address]", ""], ["follow_shop", "true"],
+                                                 ["commit", "确认订单"]]})
+        SK = dict(D, payment_type="ucc", skip_step3=True)
+        m = MockBooth(http_write_cf=True, card=True, check_amount=True)
+        st = await run_case("跳过 step3：运费正确", m, items=[common.ItemCfg(id=ITEM, shipping=SHIPPING)], **SK)
+        r = m.bot.results[-1]
+        checks.append(("跳过 step3（运费正确）：不取确认页，直接提交一次 → 锁单",
+                       st == LOCKED and m.create_requests == 1 and m.step3_requests == 0
+                       and (r.timings or {}).get("skip_step3") == 1))
+
+        m = MockBooth(http_write_cf=True, card=True, check_amount=True)
+        st = await run_case("跳过 step3：运费写错", m, items=[common.ItemCfg(id=ITEM, shipping=SHIPPING - 200)], **SK)
+        checks.append(("跳过 step3（运费写错）：服务器拒绝（未成交）→ 自动取确认页再提交 → 锁单",
+                       st == LOCKED and m.create_requests == 2 and m.created == 1 and m.step3_requests == 1
+                       and any(x.startswith("CREATE-BAD-AMOUNT") for x in m.log)))
+    finally:
+        ck.confirm_pixiv_payment = real_confirm
 
     for n, ok in checks:
         print(("PASS " if ok else "FAIL ") + n)
