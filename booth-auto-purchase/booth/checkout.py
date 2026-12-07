@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 from urllib.parse import urlparse
 
-from .common import LOG_DIR, Config, is_cf_challenge_html, log, snapshot
+from .common import Config, is_cf_challenge_html, log, snapshot
 
 CHECKOUT = "https://checkout.booth.pm"
 # 「起跳页」：任意一个 checkout.booth.pm 域名下的轻量页面。从这里提交表单，请求来源与正常结算一致。
@@ -831,26 +831,15 @@ def _amount_bad(amount, expected_total, cfg) -> str | None:
 
 
 async def _fast_path(page, shop_uuid, cfg, *, tag, T, t0, token, expected_total, pre_create, stop,
-                     skip: dict | None = None):
+                     ):
     """返回 CheckoutResult；返回 None 表示快速路线走不通，需要退回普通路线（此时尚未下单）。"""
     mark = make_marker(T, t0)
-    if skip:
-        res = await _skip_step3(page, shop_uuid, cfg, tag=tag, T=T, mark=mark, token=token,
-                                expected_total=expected_total, pre_create=pre_create, stop=stop, skip=skip)
-        if res is not None and not (res.status == FAILED and "未成交" in res.detail):
-            return res
-        if res is not None:
-            log(f"跳过 step3 的提交被拒绝（{res.detail[:60]}），改为先取确认页再提交", tag=tag)
-            await _back_to_launchpad(page)
-            await preload_recaptcha(page)
-        pre_create = None if "cart_check_wait" in T else pre_create
 
     prep = await fast_prepare(page, shop_uuid, cfg.payment_type, token)
     mark("fast_prepare")
     if not prep.get("ok"):
         log(f"快速路线准备失败：{prep.get('err')}，退回普通路线", tag=tag)
         return None
-    save_form_cache(prep, shop_uuid, expected_total)
     T["fast_step3_ms"], T["fast_token_ms"] = prep.get("step3Ms"), prep.get("tokenMs")
     T["fast_tries"] = f"{prep.get('stTries', 1)}/{prep.get('tokTries', 1)}"
     if pre_create:
@@ -893,102 +882,11 @@ async def _submit_create(page, cfg, T, mark, action, pairs, amount, snap_name) -
     return await _after_create(page, T, amount, cfg, status, mark=mark)
 
 
-# ---- 跳过 step3（可选，默认关闭；先用 probe_checkout.py E7 验证）----
-# 订单字段除了金额、令牌、商店 uuid 以外，每次都一样（收货地址、支付方式、配送方式……）。
-# 上一次成功取到的确认页表单保存在 logs/checkout_form.json；开售时用它 + 已知运费算出的金额 + 新令牌直接提交，
-# 省掉一次 step3 往返（实测 0.5~1.1 秒）。服务器会校验金额：不对就回到结算步骤（银行卡在点 pixiv 确认前不锁单，
-# 没有成交），这时自动退回「先取确认页再提交」。只对银行卡（ucc）启用。
-FORM_CACHE = LOG_DIR / "checkout_form.json"
-SHIPPING_CACHE = LOG_DIR / "shipping_cache.json"
-_VOLATILE = {"amount_of_customer_payment", "g-recaptcha-response", "uuid", "authenticity_token"}
-
-
-def _read_json(p) -> dict:
-    import json
-    try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
-
-
-def _write_json(p, d: dict) -> None:
-    import json
-    try:
-        p.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
-    except Exception:
-        pass
-
-
-def save_form_cache(prep: dict, shop_uuid: str, expected_total: int | None) -> None:
-    """快速路线取到确认页后：保存订单表单（不含令牌）和这家店的运费（确认页金额 - 商品合计）。"""
-    pairs = [p for p in prep.get("pairs") or [] if p[0] not in _VOLATILE]
-    if pairs:
-        _write_json(FORM_CACHE, {"action": prep.get("action"), "pairs": pairs, "saved": time.time()})
-    amt = prep.get("amount")
-    if amt is not None and expected_total is not None and amt >= expected_total:
-        d = _read_json(SHIPPING_CACHE)
-        d[shop_uuid] = amt - expected_total
-        _write_json(SHIPPING_CACHE, d)
-
-
-def skip_plan(cfg: Config, shop_uuid: str, shipping: int | None) -> dict | None:
-    """能否跳过 step3：需要缓存的表单 + 已知运费（配置里的 shipping 优先，其次是上次实测的缓存）。"""
-    if not cfg.skip_step3 or cfg.payment_type != "ucc":
-        return None
-    form = _read_json(FORM_CACHE)
-    if not form.get("pairs") or not form.get("action"):
-        return None
-    if shipping is None:
-        shipping = _read_json(SHIPPING_CACHE).get(shop_uuid)
-    if shipping is None:
-        return None
-    pt = dict(form["pairs"]).get("order[payment_type]")
-    if pt and pt != cfg.payment_type:
-        return None
-    return {"form": form, "shipping": int(shipping)}
-
-
-async def _skip_step3(page, shop_uuid, cfg, *, tag, T, mark, token, expected_total, pre_create, stop, skip):
-    """返回 None = 条件不满足（尚未提交）；FAILED+未成交 = 服务器拒绝，调用方退回取确认页。"""
-    if expected_total is None:
-        return None
-    meta_csrf = await page.evaluate("() => (document.querySelector('meta[name=csrf-token]') || {}).content || ''")
-    csrf = token or meta_csrf
-    # 令牌：有开售窗口里滚动生成的新鲜令牌就直接用，否则现生成（与购物车核对并行）
-    tok_t = asyncio.ensure_future(recaptcha_token(page)) if not skip.get("token") else None
-    verdict = "ok"
-    if pre_create:
-        verdict = await pre_create()
-        mark("cart_check_wait")
-    tok = await tok_t if not skip.get("token") else {"ok": True, "token": skip["token"]}
-    if not skip.get("token"):
-        mark("token")
-    stop_r = verdict_stop(verdict, page.url, T)
-    if stop_r:
-        return stop_r
-    if verdict == "refresh" or not tok.get("ok") or not csrf:
-        return None
-    amount = expected_total + skip["shipping"]
-    T["skip_step3"] = 1
-    if stop:
-        return CheckoutResult(READY, page.url, f"dry-run（跳过 step3）：金额 {amount} 円、令牌已就绪，未提交", T, amount)
-    if not cfg.auto_click_create:
-        return None
-    pairs = [["authenticity_token", csrf], ["uuid", shop_uuid]] + [list(p) for p in skip["form"]["pairs"]]
-    pairs += [["amount_of_customer_payment", str(amount)], ["g-recaptcha-response", tok["token"]]]
-    log(f"跳过 step3 直接提交订单（金额 {amount} 円 = 商品 {expected_total} + 运费 {skip['shipping']}；只提交一次）",
-        tag=tag)
-    res = await _submit_create(page, cfg, T, mark, skip["form"]["action"], pairs, amount, "skip-create-timeout")
-    res.detail = "[跳过step3] " + res.detail
-    return res
-
-
 async def run_checkout(page, shop_uuid: str, cfg: Config, *, tag: str = "checkout",
                        route: str | None = None, profile: dict | None = None,
                        expected_total: int | None = None, pre_create: PreCreateHook | None = None,
                        stop_before_create: bool | None = None, token: str | None = None,
-                       fast: bool | None = None, skip: dict | None = None) -> CheckoutResult:
-    """skip：skip_plan() 的结果，非 None 时先尝试跳过 step3 直接提交。"""
+                       fast: bool | None = None) -> CheckoutResult:
     stop = cfg.dry_run if stop_before_create is None else stop_before_create
     route = route or cfg.route
     fast = cfg.fast_create if fast is None else fast
@@ -1005,7 +903,7 @@ async def run_checkout(page, shop_uuid: str, cfg: Config, *, tag: str = "checkou
     if fast and route == "direct_step3" and urlparse(page.url).netloc == "checkout.booth.pm":
         asyncio.ensure_future(launchpad_banner(page, "发现有货，正在结算…"))   # 不等它
         res = await _fast_path(page, shop_uuid, cfg, tag=tag, T=T, t0=t0, token=token,
-                               expected_total=expected_total, pre_create=pre_create, stop=stop, skip=skip)
+                               expected_total=expected_total, pre_create=pre_create, stop=stop)
         if res is not None:
             # 服务器明确拒绝（回到结算步骤 / 仍是确认页）时没有成交，可以安全地用普通路线再试一次
             if res.status == FAILED and "未成交" in res.detail:

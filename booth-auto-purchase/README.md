@@ -84,11 +84,13 @@ cross_origin 852~937 < skip_step2 1.5~1.66s < standard ≈2.05s。程序用的�
 现在 E3 先每条路线跑一遍热身（不计入），再按随机顺序交替跑（`--reps` 次），结果才可比。
 
 还能再快的地方：
-1. **跳过 step3**（`checkout.skip_step3`，默认关）：省掉一次取确认页（0.5~1.1s）。先跑 E7 验证服务器会校验金额。
-2. **预热 pixiv 支付页**（`pay_prewarm`，默认开）：提前建好到 payment.pixiv.net / recaptcha.net / paypal.com 的连接、
+1. ~~跳过 step3~~：已放弃。实测（E7a）金额少 1 円的提交也被服务器接受了，说明不能靠服务器拦住错误的订单字段，
+   程序永远只提交从当次确认页取到的字段。
+2. **加购不跟随跳转**（`checkout.cart_add_redirect: manual`）+ **浏览器标签页保活**（`polling.tab_keepalive`）：用 `probe_drill.py` 实测后再决定。
+3. **预热 pixiv 支付页**（`pay_prewarm`，默认开）：提前建好到 payment.pixiv.net / recaptcha.net / paypal.com 的连接、
    缓存可缓存的脚本，缩短「提交 → 能点确认」（你的 E5：提交后 4.5s 才锁单，其中 authorization3d 服务器约 1.7s 是省不掉的）。
-3. Cookie 同步不再放在每次加购之后（实测 `ctx.cookies()` 要几百毫秒~2.4 秒），只在 HTTP 引擎真正需要时同步一次。
-4. 监控 8 次/秒（你的实测 8 次/秒没有 429，10 次/秒出现过 1 次）；正在购买的商品暂停轮询，额度让给其它商品。
+4. Cookie 同步不再放在每次加购之后（实测 `ctx.cookies()` 要几百毫秒~2.4 秒），只在 HTTP 引擎真正需要时同步一次。
+5. 监控 8 次/秒（你的实测 8 次/秒没有 429，10 次/秒出现过 1 次）；正在购买的商品暂停轮询，额度让给其它商品。
 
 你的实测（不加购的部分）：确认页数据 340~881ms ∥ 令牌 235ms；监控单次请求 80~250ms。
 模拟测试的混合链路：发现 → 加购 16ms → 确认页数据∥令牌 184ms → 提交 688ms。
@@ -208,10 +210,13 @@ run.bat bot --drill 20
 # 4) （可选）真实下单一次：快速提交 + 自动点 pixiv 支付确认，手机 App 会收到确认请求（不想付就在 App 里拒绝）
 run.bat probe_checkout --item <测试商品ID> --payment ucc --create --fast
 
-# 5) 路线对比（热身 1 轮不计入 + 随机交替 --reps 轮）+ 验证「跳过 step3」（仅银行卡，需输入 YES；
-#    只发提交请求、不跟随跳转、不点 pixiv 确认 → 不锁单）。E7a 少 1 円应被拒绝，E7b 缓存字段应被接受，
-#    两个都对才可以在配置里开 checkout.skip_step3
-run.bat probe_checkout --item <测试商品ID> --payment ucc --reps 3 --skip-test
+# 5) 路线对比（热身 1 轮不计入 + 随机交替 --reps 轮）
+run.bat probe_checkout --item <测试商品ID> --payment ucc --reps 3
+
+# 6) 重复演练对比（不下单）：同一件有货商品，「发现有货 → 可以提交」按几种做法交替跑 --reps 轮，
+#    报告每种做法的 P50 / P95 / P95−P50、失败/超时、并行三项谁最后完成。报告：logs/drill-*.json
+#    做法：加购后跟随/不跟随跳转 × 浏览器连接热/闲置 --idle 秒。约 5~6 分钟
+run.bat probe_drill --item <测试商品ID> --payment ucc --reps 5 --idle 25
 
 # 其它（engine: browser 用 / 单项测试）
 run.bat probe_checkout --item <测试商品ID>

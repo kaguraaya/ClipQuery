@@ -41,8 +41,6 @@ warmup_item: 0
 # buy: all          = variation_ids 里的每个购买项各买 1 件
 # shop: 店铺子域名（可选）= 商品还没公开（链接打开是 404）时填上，程序会预先打开店铺页、建好连接；
 #                          公开后立即处理。已公开的商品不用填。
-# shipping: 运费（円，可选）= 只有开启 checkout.skip_step3 时才用：确认页金额 = 商品价格合计 + 运费。
-#                          不填时用上一次实测的（快速路线每次取确认页后会记录这家店的运费）。
 #
 # 商品状态：库存 0 时是 sold_out（售罄），店主把库存改成 1 后变成 addable_to_cart（可加入购物车）→ 立即下单。
 # 没公开 / 已删除时接口返回 404，程序会继续等。
@@ -74,6 +72,7 @@ polling:
   max_inflight: 3            # 每个商品同时在途的请求上限
   idle_interval: 60          # 窗口外的间隔（秒，最小 10）
   keepalive: 10              # 每隔几秒给结算域名/空闲店铺域名发一个极小请求，保持连接一直是热的（省掉 1~2 个往返的握手）
+  tab_keepalive: true        # 同时在预开的店铺页 / 起跳页里发（加购和结算走的是浏览器自己的连接）
                              # 遇到 429 时间隔临时放慢 1.5 倍 20 秒；Cloudflare 拦截/403 时加倍 60 秒；都会报警。
                              # 503（开售瞬间服务器繁忙）不降频。
 
@@ -108,15 +107,12 @@ checkout:
   #   总被 Cloudflare 要求验证，而且失败的 HTTP 请求之后浏览器加购也会被要求验证，白白多花几秒。
   #   auto = 启动时先探测（探测结果不一定代表真实加购），可用就走 HTTP。
   cart_via: browser
+  # 浏览器加购后是否跟随 302 跳转到购物车页：follow（默认，和手点一样）/ manual（不跟随，少一个往返 + 一次购物车页渲染）。
+  # 加购在服务器处理 POST 时就完成了，购物车内容由之后的核对确认。先用 probe_drill.py 实测两者再决定。
+  cart_add_redirect: follow
   # 预热 pixiv 支付确认页要加载的脚本和连接（payment.pixiv.net / recaptcha.net / paypal.com），
   # 让「提交订单 → 能点 pixiv 确认」更快。只是普通 GET，仅银行卡 + auto_confirm_payment 时生效。
   pay_prewarm: true
-  # 跳过 step3（默认关）：用缓存的订单表单 + 已知运费 + 新令牌直接提交，省掉一次取确认页（约 0.5~1.1 秒）。
-  # 金额不对时服务器会拒绝（银行卡在点 pixiv 确认前不锁单，没有成交），程序自动改为先取确认页再提交。
-  # 开之前先跑：python probe_checkout.py --item <有货测试商品> --payment ucc --skip-test
-  # （E7a 少 1 円被拒绝、E7b 缓存字段被接受，才说明可以开）。只对银行卡（ucc）生效。
-  skip_step3: false
-  rolling_token: true        # skip_step3 时：开售窗口里每 60 秒预先生成一个 reCAPTCHA 令牌备用（省约 0.27 秒）
   # 对照测试用，平时保持 false：
   legacy_dom_wait: false     # true = 旧行为：提交订单后无条件等新页面 DOM 加载完
   legacy_cookie_sync: false  # true = 旧行为：每件浏览器加购后都把 Cookie 同步给 HTTP 引擎（一次几百毫秒~2 秒）

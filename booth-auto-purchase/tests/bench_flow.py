@@ -265,9 +265,6 @@ async def main() -> None:
     ctx = await browser.new_context()
     mock = Mock()
     await ctx.route("**/*", mock.handle)
-    import tempfile
-    tmpd = Path(tempfile.mkdtemp())
-    ck.FORM_CACHE, ck.SHIPPING_CACHE = tmpd / "f.json", tmpd / "s.json"
 
     print(f"模拟延迟（秒）：{LAT}；Cookie 同步 {a.cookie_ms:.0f}ms；每组 {a.n} 次（三组交替运行）")
     print("单位 ms，格式「中位数 / P95」，起点 = 收到有货响应\n")

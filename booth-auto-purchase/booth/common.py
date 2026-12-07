@@ -41,7 +41,6 @@ class ItemCfg:
     variation_ids: list[int] = field(default_factory=list)  # 空 = 任意可购买规格
     label: str = ""
     shop: str = ""        # 可选：店铺子域名。商品还没公开（404）时，用它预先打开店铺页、建好连接
-    shipping: int | None = None   # 可选：运费（円）。skip_step3 用来算订单金额；不填就用以前学到的
 
 
 @dataclass
@@ -77,10 +76,10 @@ class Config:
     http_proxy: str = "auto"       # HTTP 引擎的代理：auto = 跟随系统代理（和 Chrome 一样）；none = 直连；或 http://host:port
     serverchan_sendkey: str = ""   # Server酱（³ 或 Turbo）的 SendKey，留空 = 不用
     notify_events: list = field(default_factory=lambda: ["all"])   # 哪些事件推送到手机（见 config.example.yaml）
+    cart_add_redirect: str = "follow"   # follow / manual（加购后不跟随跳转，省一个往返；先用 probe_drill 对比）
+    tab_keepalive: bool = True         # 定时在预开的店铺页 / 起跳页里发极小请求，保持浏览器到这些域名的连接是热的
     cart_via: str = "browser"      # 加购走哪里：browser（默认，实测 HTTP 加购总被 Cloudflare 拦截）/ auto（先探测）
-    skip_step3: bool = False       # 不取确认页，直接用缓存的订单字段 + 已知金额提交（先用 probe_checkout --e7 验证）
     pay_prewarm: bool = True       # 银行卡：预先建立到 pixiv 支付页 / PayPal / reCAPTCHA 的连接、缓存脚本
-    rolling_token: bool = True     # 开售窗口内每 60 秒预先生成一个 reCAPTCHA 令牌（2 分钟有效），提交时直接用
     # 对照测试用（bench）：恢复旧行为
     legacy_dom_wait: bool = False      # 提交后总是等页面 DOMContentLoaded 再继续
     legacy_cookie_sync: bool = False   # 浏览器每加购一件都把 Cookie 同步回 HTTP 引擎
@@ -130,8 +129,6 @@ def load_config(path: str | os.PathLike) -> Config:
             for x in items:
                 if x.id == int(it["id"]):
                     x.shop = str(it.get("shop", "") or "").strip()
-                    if it.get("shipping") is not None:
-                        x.shipping = int(it["shipping"])
     w = raw.get("window", {}) or {}
     poll = raw.get("polling", {}) or {}
     co = raw.get("checkout", {}) or {}
@@ -165,9 +162,9 @@ def load_config(path: str | os.PathLike) -> Config:
         serverchan_sendkey=str(nt.get("serverchan_sendkey", "") or "").strip(),
         notify_events=[str(x) for x in (nt.get("events") or ["all"])],
         cart_via=str(co.get("cart_via", raw.get("cart_via", "browser")) or "browser").lower(),
-        skip_step3=bool(co.get("skip_step3", False)),
+        cart_add_redirect=str(co.get("cart_add_redirect", "follow") or "follow").lower(),
+        tab_keepalive=bool(poll.get("tab_keepalive", True)),
         pay_prewarm=bool(co.get("pay_prewarm", True)),
-        rolling_token=bool(co.get("rolling_token", True)),
         legacy_dom_wait=bool(co.get("legacy_dom_wait", False)),
         legacy_cookie_sync=bool(co.get("legacy_cookie_sync", False)),
         discord_webhook=nt.get("discord_webhook", "") or "",
@@ -333,8 +330,10 @@ async (url) => {
 
 # 在店铺子域名的页面里（同源）发起加入购物车请求。
 # 参数与浏览器点击「加入购物车」按钮时提交的表单完全一致。
+# manual=true：不跟随加购后的 302 跳转（跳转后的购物车页面要服务器再渲染一次、多一个往返）。
+# 加购在服务器处理 POST 时就完成了；购物车内容由之后的购物车核对确认。
 JS_CART_ADD = """
-async ({vid}) => {
+async ({vid, manual}) => {
   const form = document.querySelector('form[action*="/cart"] input[name="authenticity_token"]');
   const meta = document.querySelector('meta[name="csrf-token"]');
   const token = (form && form.value) || (meta && meta.content);
@@ -349,13 +348,15 @@ async ({vid}) => {
     const ac = new AbortController(); const tm = setTimeout(() => ac.abort(), 5000);
     try {
       return await fetch('/cart?added_to_cart=true&via=market', {
-        method: 'POST', body, credentials: 'include', redirect: 'follow', signal: ac.signal});
+        method: 'POST', body, credentials: 'include', redirect: manual ? 'manual' : 'follow', signal: ac.signal});
     } finally { clearTimeout(tm); }
   };
   let retried = false;
   for (;;) {
     try {
       const r = await once();
+      if (r.type === 'opaqueredirect')      // 不跟随跳转时：302 = 服务器已接受加购
+        return {status: 302, ms: performance.now() - t0, retried, cf: null, url: r.url, manual: true};
       return {status: r.status, ms: performance.now() - t0, retried,
               cf: r.headers.get('cf-mitigated'), url: r.url};
     } catch (e) {

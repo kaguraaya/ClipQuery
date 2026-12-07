@@ -23,10 +23,6 @@
   E5  （--create）用最快可行路线真实点击确认订单，记录跳转位置（加 --fast 用快速下单路线）
   E6  快速下单路线演练：起跳页预加载 reCAPTCHA → 并行取确认页数据+生成令牌 → 拼出订单字段，
       与真实确认页的字段逐一对比；不提交
-  E7  （--skip-test，仅银行卡 ucc，需输入 YES）验证「跳过 step3」：
-        a) 金额故意少 1 円提交 → 服务器应拒绝；b) 用缓存的表单字段 + 正确金额 + 新令牌提交 → 服务器应接受。
-        只发 create 请求、不跟随跳转、不点 pixiv 支付确认 → 不会锁单（之后商品可能从购物车转入待支付订单，
-        不付款即可，测试结束会尝试移出购物车）
   E8  （--conn-test）空闲 90 秒后的冷连接延迟 vs 热连接延迟
 结果：logs/probe-*.json（不含 Cookie / 地址 / 令牌，可以直接发给我）
 """
@@ -60,81 +56,6 @@ def field_variants(base: dict, payment: str) -> list[tuple[str, dict]]:
     return v
 
 
-# 只发 create 请求、不跟随跳转：302 = 服务器接受（会跳去 pixiv 支付确认页，但我们不过去、也不点确认 → 不锁单），
-# 200 = 服务器重新显示了表单（拒绝）
-JS_CREATE_MANUAL = """
-async ({action, pairs}) => {
-  const t0 = performance.now();
-  try {
-    const r = await fetch(action, {method: 'POST', body: new URLSearchParams(pairs), credentials: 'include',
-                                   redirect: 'manual'});
-    let back = '';
-    if (r.type !== 'opaqueredirect') { const h = await r.text(); back = h.includes('recaptcha-form') ? '仍是确认页' : h.slice(0, 80); }
-    return {type: r.type, status: r.status, accepted: r.type === 'opaqueredirect', back, ms: Math.round(performance.now() - t0)};
-  } catch (e) { return {err: String(e), ms: Math.round(performance.now() - t0)}; }
-}
-"""
-
-
-async def e7_skip_test(ctx, cfg, uuid: str, price: int, ck_token, shop, vid) -> dict:
-    from booth.checkout import (FORM_CACHE, _VOLATILE, recaptcha_token, save_form_cache)
-    out: dict = {}
-    if cfg.payment_type != "ucc":
-        log("E7 只对银行卡（ucc）做：其它支付方式提交后可能直接锁单，跳过", tag="probe")
-        return {"skipped": "payment_type != ucc"}
-    ans = input("E7 会向 BOOTH 发送 2~3 次订单提交请求（不跟随跳转、不点 pixiv 支付确认 → 不锁单、不扣款），输入 YES 继续: ")
-    if ans.strip() != "YES":
-        return {"skipped": "not confirmed"}
-    lp = await ctx.new_page()
-    try:
-        if not await open_launchpad_page(lp):
-            return {"err": "起跳页打不开"}
-        await warm_recaptcha(lp)
-        prep = await fast_prepare(lp, uuid, cfg.payment_type, ck_token)
-        if not prep.get("ok"):
-            return {"err": f"取确认页失败 {prep.get('err')}"}
-        save_form_cache(prep, uuid, price or None)
-        amount = prep.get("amount")
-        out["real_amount"], out["shipping"] = amount, (amount - price) if (amount and price) else None
-        log(f"E7 确认页金额 {amount} 円（商品 {price} → 运费 {out['shipping']}），表单已缓存到 {FORM_CACHE.name}",
-            tag="probe")
-        meta = await lp.evaluate("() => (document.querySelector('meta[name=csrf-token]') || {}).content || ''")
-        cached = [p for p in prep["pairs"] if p[0] not in _VOLATILE]
-
-        async def build(amt: int) -> list:
-            tok = await recaptcha_token(lp)
-            return ([["authenticity_token", ck_token or meta], ["uuid", uuid]] + cached
-                    + [["amount_of_customer_payment", str(amt)], ["g-recaptcha-response", tok.get("token", "")]])
-        # a) 金额少 1 円：应被拒绝
-        r = await lp.evaluate(JS_CREATE_MANUAL, {"action": prep["action"], "pairs": await build(amount - 1)})
-        out["a_wrong_amount"] = r
-        log(f"E7a 金额少 1 円 → {'✘ 服务器接受了（不校验金额！不要开 skip_step3）' if r.get('accepted') else '✔ 被拒绝'} {r}",
-            tag="probe")
-        if r.get("accepted"):
-            return out
-        await asyncio.sleep(1)
-        # b) 缓存字段 + 正确金额：应被接受
-        r = await lp.evaluate(JS_CREATE_MANUAL, {"action": prep["action"], "pairs": await build(amount)})
-        out["b_constructed"] = r
-        log(f"E7b 缓存字段 + 正确金额 → {'✔ 服务器接受（可以开 skip_step3）' if r.get('accepted') else '✘ 被拒绝'} {r}",
-            tag="probe")
-        if not r.get("accepted"):     # 对照：用刚取到的真实字段（换新令牌）
-            pairs = [list(p) for p in prep["pairs"]]
-            tok = await recaptcha_token(lp)
-            for p in pairs:
-                if p[0] == "g-recaptcha-response":
-                    p[1] = tok.get("token", "")
-            r = await lp.evaluate(JS_CREATE_MANUAL, {"action": prep["action"], "pairs": pairs})
-            out["c_real_fields"] = r
-            log(f"E7c 对照（真实字段）→ {'接受' if r.get('accepted') else '拒绝'} {r}", tag="probe")
-        out["verdict"] = "skip_step3 可用" if out["b_constructed"].get("accepted") else "skip_step3 不可用"
-        log("E7 结束：服务器接受的那次会生成一个待支付的订单（还没点 pixiv 确认，不会锁单）；"
-            "不付款即可，它会自动失效。若商品还在购物车，测试结束时会移出", tag="probe")
-        return out
-    finally:
-        await lp.close()
-
-
 async def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="config.yaml")
@@ -143,7 +64,6 @@ async def main() -> None:
     ap.add_argument("--extra-item", type=int, default=0, help="同店铺另一件有货商品，用于测试购物车清理")
     ap.add_argument("--payment", default="")
     ap.add_argument("--repeat", "--reps", type=int, default=3, help="E3/E6 每条路线计入结果的次数")
-    ap.add_argument("--skip-test", action="store_true", help="E7：验证跳过 step3 直接提交（仅 ucc，不点 pixiv 确认）")
     ap.add_argument("--create", action="store_true", help="E5：真实点击确认订单（会产生订单）")
     ap.add_argument("--fast", action="store_true", help="E5 使用快速下单路线（fast_create）")
     ap.add_argument("--conn-test", action="store_true", help="E8：测量冷/热连接延迟差（约多花 2 分钟）")
@@ -345,10 +265,6 @@ async def main() -> None:
                 await asyncio.sleep(1)
         rep["E6_fast_create_dry"] = e6
         await lp.close()
-
-        # ---- E7 跳过 step3 验证（仅 ucc）
-        if a.skip_test:
-            rep["E7_skip_step3"] = await e7_skip_test(ctx, cfg, uuid, price, ck_token, shop, vid)
 
         # ---- E8 冷/热连接
         if a.conn_test:

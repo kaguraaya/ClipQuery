@@ -31,7 +31,7 @@ from booth.checkout import (ABORTED, CART_EMPTY, CHECKOUT, FAILED, LAUNCHPAD, LO
                             NEED_LOGIN, PIXIV_CARD_CONFIRM, READY, RECAPTCHA_ACTION, RECAPTCHA_SITE_KEY,
                             RECAPTCHA_SRC, SUCCESS, CheckoutResult, _amount_bad, _pre_lock, capture_profile, classify,
                             confirm_pixiv_payment, open_launchpad_page, post_nav, recaptcha_token, run_checkout,
-                            skip_plan, step3_fields, verdict_stop, warm_recaptcha)
+                            step3_fields, verdict_stop, warm_recaptcha)
 from booth.common import (JS_CART_ADD, JS_CART_ADD_FORM, JS_CART_ENSURE, JS_CART_REMOVE, LOG_DIR,
                           Config, ItemCfg, beep, connect, dump, fetch_json, fmt_ms,
                           flush_notify, is_cf_challenge_html, load_config, log, notify, pick_variations,
@@ -122,7 +122,6 @@ class Shop:
     launch_bad: bool = False         # 起跳页不可用（如被 Cloudflare 拦截）→ 该店铺直接走 skip_step2
     csrf: str | None = None          # HTTP 引擎：店铺页上的 CSRF 令牌（结算域名同样接受）
     busy: bool = False
-    shipping: int | None = None      # 本次购买的运费（配置里写了才有；跳过 step3 用）
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -152,9 +151,9 @@ class Bot:
         self.watch_seconds = 330.0        # 锁单后观察支付页的时长（5 分钟时限 + 余量）
         self.cookies_stale = False        # 浏览器做过写操作（加购/结算），HTTP 引擎的 Cookie 可能旧了
         self.cookie_syncs: list[float] = []   # 每次「浏览器 → HTTP」Cookie 同步的耗时（ms）
-        self.rolling: tuple[str, float] | None = None   # 开售窗口里滚动生成的 reCAPTCHA 令牌（令牌, 生成时刻）
         self.pay_page = None              # 预热 pixiv 支付页资源用的标签页
         self.moments: list[dict] = []     # 每次下单的 5 个关键时间点
+        self.last_add: dict = {}           # 最近一次浏览器加购的结果（用来打「加购请求发出」的点）
 
     def spawn(self, coro) -> asyncio.Task:
         t = asyncio.create_task(coro)
@@ -442,26 +441,14 @@ class Bot:
         if tl:
             tl.mark("同步浏览器 Cookie → HTTP 引擎", f"第 {len(self.cookie_syncs)} 次", start=t, quiet=True)
 
-    def take_rolling_token(self) -> str | None:
-        """取一个 90 秒内生成的新鲜令牌（只用一次）。"""
-        r, self.rolling = self.rolling, None
-        if r and time.perf_counter() - r[1] < 90:
-            return r[0]
-        return None
-
-    async def rolling_token_loop(self) -> None:
-        """开售窗口内每 60 秒在起跳页用官方脚本生成一个令牌备用（令牌约 2 分钟有效）。
-        只有「跳过 step3」需要它：普通快速路线里令牌和确认页数据本来就是并行生成的，不在关键路径上。"""
-        while not self.all_done():
-            try:
-                if (self.hmon and self.hmon.fast and self.token_page and not self.token_page.is_closed()
-                        and self.caps["token"]):
-                    t = await recaptcha_token(self.token_page)
-                    if t.get("ok"):
-                        self.rolling = (t["token"], time.perf_counter())
-            except Exception:
-                pass
-            await asyncio.sleep(60)
+    @staticmethod
+    async def _tab_ping(page) -> None:
+        try:
+            await asyncio.wait_for(page.evaluate(
+                "() => fetch('/robots.txt', {method: 'HEAD', cache: 'no-store', credentials: 'include'})"
+                ".then(r => r.status).catch(() => 0)"), 5)
+        except Exception:
+            pass
 
     async def open_pay_prewarm(self, tl: Timeline | None = None) -> None:
         """预热 pixiv 支付确认页要用的资源和连接：在一个 pixiv.net 的标签页里（浏览器按顶级站点分区缓存和连接池，
@@ -624,6 +611,10 @@ class Bot:
                     await self.pay_page.evaluate(JS_PAY_PREWARM, PAY_PREWARM_URLS)
                 except Exception:
                     pass
+            if self.cfg.tab_keepalive:     # 浏览器自己的连接（加购、结算走的是浏览器，不是上面的 HTTP 连接）
+                tabs = [p for s in self.shops.values() for p in (s.page, s.launch)
+                        if p is not None and not p.is_closed()]
+                await asyncio.gather(*[self._tab_ping(p) for p in tabs])
 
     # ================================================================== HTTP 引擎：下单
     async def purchase_http(self, shop: Shop, picks: list[tuple[ItemState, dict]], det: Detection) -> None:
@@ -660,8 +651,6 @@ class Bot:
             expected = {str(v["id"]): 1 for _, v in added}
             expected_total = sum(int(v.get("price") or 0) for _, v in added) or None
             names = ", ".join(str(s.cfg.id) for s, _ in added)
-            ships = {s.cfg.shipping for s, _ in added if s.cfg.shipping is not None}
-            shop.shipping = ships.pop() if len(ships) == 1 else None
             ensure_task = self.spawn(self.cart_ensure(shop, expected, tl))
             res = await self.checkout_once(shop, http_checkout, ensure_task, tok_task, expected, expected_total, tl)
             # 银行卡在锁单（点 pixiv 支付确认）之前商品一直在购物车里：网络错误 / 错误页 / 提交被拒绝 / 结果不明确
@@ -719,7 +708,7 @@ class Bot:
         m = {"tag": tag, "status": res.status, "cart_done": round((t_cart - t_det) * 1000),
              "create_call": rel("create_call"), "create_sent": rel("create_sent"),
              "create_commit": rel("create_commit"), "pay_ready": rel("pay_ready"), "locked": rel("pay_locked"),
-             "skip_step3": bool(T.get("skip_step3")), "cookie_syncs": list(self.cookie_syncs)}
+             "cookie_syncs": list(self.cookie_syncs)}
         self.moments.append(m)
         log("关键时间点（ms，从收到有货响应算起）：加购完成 {cart_done} → 提交发出 {create_sent} → "
             "提交响应 {create_commit} → 支付按钮可点 {pay_ready} → 锁单 {locked}".format(**m), tag=tag)
@@ -764,8 +753,13 @@ class Bot:
         if not self.caps["cart"]:
             await self.ensure_shop_page(shop)
             t = time.perf_counter()
+            self.last_add = {}
             ok = await self.add_to_cart(shop, vid, tl.name, verify=False)
-            tl.mark(f"加入购物车（浏览器）vid={vid}", "✔" if ok else "✘", start=t)
+            la = self.last_add
+            if la.get("ms") is not None and la.get("t_done"):
+                tl.mark(f"加购请求发出 vid={vid}", "（页面内 fetch 开始）", at=la["t_done"] - la["ms"] / 1000, quiet=True)
+            tl.mark(f"加入购物车（浏览器）vid={vid}", ("✔" if ok else "✘") +
+                    (" 不跟随跳转" if la.get("manual") else ""), start=t)
             self.cookies_stale = True
             if self.cfg.legacy_cookie_sync:     # 旧行为（对照测试用）：每件加购后都同步一次
                 await self.http_cookies_fresh(tl)
@@ -813,6 +807,7 @@ class Bot:
             return {"error": err, "before": [], "after": [], "clean": False, "changed": False, "verified": False}
         tl.mark("购物车检查/清理", f"原有={[(i['vid'], i['qty']) for i in res['before']]} "
                 f"修正后={[(i['vid'], i['qty']) for i in res['after']]}", start=t)
+        res["t_end"] = time.perf_counter()
         return res
 
     @staticmethod
@@ -975,11 +970,8 @@ class Bot:
         route = None if urlparse(page.url).netloc == "checkout.booth.pm" else "skip_step2"
         t1 = time.perf_counter()
         try:
-            skip = skip_plan(self.cfg, shop.uuid, shop.shipping) if route is None else None
-            if skip and self.cfg.rolling_token:
-                skip["token"] = self.take_rolling_token()
             res = await run_checkout(page, shop.uuid, self.cfg, tag=tl.name, route=route, pre_create=pre_create,
-                                     expected_total=expected_total, token=shop.csrf, skip=skip)
+                                     expected_total=expected_total, token=shop.csrf)
         except Exception as e:
             await snapshot(page, "checkout-exception")
             res = CheckoutResult(FAILED, page.url, f"浏览器结算异常: {e!r}"[:200], retryable=_pre_lock(self.cfg))
@@ -989,7 +981,7 @@ class Bot:
                  "create_commit": "收到提交的响应（commit，不代表已付款）", "create_dom": "新页面 DOM 加载完（旧行为）",
                  "pay_ready": "pixiv 支付确认按钮可点", "pay_locked": "进入 3D 验证页 = 已锁单",
                  "token": "生成令牌", "direct_step3": "跳转到确认页", "launchpad": "打开起跳页",
-                 "pay_confirm_ms": None, "fast_step3_ms": None, "fast_token_ms": None, "skip_step3": None}
+                 "pay_confirm_ms": None, "fast_step3_ms": None, "fast_token_ms": None}
         tm = res.timings or {}
         for k, ms in tm.items():
             label = names.get(k.rstrip("'"), k)
@@ -1000,6 +992,22 @@ class Bot:
                 if k == "fast_prepare":
                     note = f"确认页 {tm.get('fast_step3_ms')}ms ∥ 令牌 {tm.get('fast_token_ms')}ms"
                 tl.mark(f"浏览器：{label}", note, at=t1 + ms / 1000, quiet=True)
+        # 并行的三项（购物车核对 / 确认页数据 / 令牌）各自何时完成、最后完成的是谁、比倒数第二晚多少
+        try:
+            ens = ensure_task.result() if ensure_task.done() else {}
+            ends = {"购物车核对": ens.get("t_end")}
+            if tm.get("fast_step3_ms") is not None:
+                ends["确认页数据"] = t1 + tm["fast_step3_ms"] / 1000
+            if tm.get("fast_token_ms") is not None:
+                ends["令牌"] = t1 + tm["fast_token_ms"] / 1000
+            ends = {k: v for k, v in ends.items() if v}
+            if len(ends) >= 2:
+                order = sorted(ends.items(), key=lambda kv: kv[1])
+                (last, t_last), (_, t_2nd) = order[-1], order[-2]
+                tl.mark("并行三项完成", " / ".join(f"{k} +{tl.rel(v):.0f}ms" for k, v in order) +
+                        f" → 最后完成：{last}，比倒数第二晚 {(t_last - t_2nd) * 1000:.0f}ms", at=t_last, quiet=True)
+        except Exception:
+            pass
         if tm.get("pay_confirm_ms"):
             tl.mark("点击 pixiv 支付确认" + (" → 已锁单" if res.status == LOCKED else "（未确认锁单）"),
                     start=time.perf_counter() - tm["pay_confirm_ms"] / 1000, quiet=True)
@@ -1057,7 +1065,6 @@ class Bot:
         self.hmon.fast = bool(self.drill) or not cfg.window_start
         self.hmon.start(targets)
         ka = asyncio.create_task(self.keepalive_http())
-        rt = asyncio.create_task(self.rolling_token_loop()) if (cfg.skip_step3 and cfg.rolling_token) else None
         announced = False
         try:
             while not self.all_done():
@@ -1079,8 +1086,6 @@ class Bot:
                 await asyncio.sleep(0.2)
         finally:
             ka.cancel()
-            if rt:
-                rt.cancel()
             await self.hmon.stop()
         if self.tasks:
             await asyncio.gather(*self.tasks, return_exceptions=True)
@@ -1227,7 +1232,9 @@ class Bot:
         for i in range(4):
             page = shop.page
             try:
-                r = await page.evaluate(JS_CART_ADD, {"vid": vid})
+                r = await page.evaluate(JS_CART_ADD, {"vid": vid, "manual": self.cfg.cart_add_redirect == "manual"})
+                r["t_done"] = time.perf_counter()
+                self.last_add = r
             except Exception as e:
                 r = {"status": 0, "err": f"页面异常 {e!r}"[:120]}
                 if page.is_closed() or "closed" in repr(e).lower() or "crash" in repr(e).lower():
@@ -1268,7 +1275,7 @@ class Bot:
                 await snapshot(page, "cf-timeout")
                 return False
             verify = True
-        elif r.get("status") != 200:
+        elif not (200 <= (r.get("status") or 0) < 400):     # 302 = 不跟随跳转时的成功
             return False
         if not verify:
             return True

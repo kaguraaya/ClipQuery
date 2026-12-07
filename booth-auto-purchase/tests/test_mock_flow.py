@@ -36,7 +36,8 @@ class MockBooth:
                  two_vars=False, lp_challenge=False, create_reject=0, create_500=False,
                  http_write_cf=False, card=False, pay_error_loads=0, create_500_n=0, step3_500_n=0,
                  cart_abort_n=0, mon_503=False, unpublished_polls=0, cart_read_fail_n=0, cart_swap=False,
-                 cart_double=False, check_amount=False):
+                 cart_double=False, check_amount=False, cart_302=False):
+        self.cart_302 = cart_302                    # 加购成功后像真实网站一样 302 跳到购物车页
         self.cart_read_fail_n = cart_read_fail_n    # 读购物车前 N 次返回 503（读不到）
         self.cart_swap = cart_swap                  # 加购时实际进购物车的是另一个同价购买项
         self.cart_double = cart_double              # 加购时数量变成 2
@@ -134,6 +135,9 @@ class MockBooth:
                 if self.cart_swap and v == VID:
                     v = VID_SAME_PRICE
                 self.cart[v] = self.cart.get(v, 0) + (2 if self.cart_double else 1)
+                if self.cart_302:
+                    self.log.append("CART-302")
+                    return await redirect(f"https://{SHOP}.booth.pm/cart")
                 return await html("<h1>cart</h1>")
             if path == "/cart.json" and m == "PUT":
                 j = json.loads(request.post_data)["cart_item"]
@@ -459,10 +463,6 @@ async def poll_order_unit() -> bool:
 
 async def main() -> None:
     checks = []
-    import tempfile
-    import booth.checkout as ck
-    tmpd = Path(tempfile.mkdtemp())
-    ck.FORM_CACHE, ck.SHIPPING_CACHE = tmpd / "form.json", tmpd / "ship.json"   # 不写真实 logs/
 
     m = MockBooth()
     checks.append(("dry-run 标准链路（经店铺域名轮询）", await run_case("dry-run 标准链路", m) == READY
@@ -719,35 +719,18 @@ async def main() -> None:
     checks.append(("购物车核对：读失败后恢复 → 核对一致 → 提交一次",
                    st == NEED_COBAN and m.create_requests == 1 and m.log.count("CART-READ-FAIL") == 2))
 
+    m = MockBooth(http_write_cf=True, cart_302=True)
+    st = await run_case("加购不跟随跳转（manual）", m, cart_add_redirect="manual", **D)
+    rep = "\n".join(m.bot.reports)
+    checks.append(("加购不跟随 302 跳转：识别为成功，不去加载购物车页；链路表有「加购请求发出」「并行三项完成」",
+                   st == NEED_COBAN and m.created == 1 and "CART-302" in m.log
+                   and not any(x == f"GET {SHOP}.booth.pm/cart" for x in m.log)
+                   and "加购请求发出" in rep and "并行三项完成" in rep and "最后完成" in rep))
+
     ok, _ = await slow_dom_unit()
     checks.append(("提交后只等 commit：支付页脚本慢时不被拖住（同时输出 commit / DOM 两个时刻）", ok))
     checks.append(("提示音在后台线程：响铃时事件循环不卡（另一店铺照常进行）", await beep_unit()))
     checks.append(("浏览器引擎轮询：不同店铺谁先回来先处理，同店铺合并处理", await poll_order_unit()))
-
-    real_confirm = ck.confirm_pixiv_payment
-
-    async def stub_confirm2(page, *a, **k):
-        return "locked", "（测试桩）已进入 3D 验证页"
-    ck.confirm_pixiv_payment = stub_confirm2
-    try:
-        ck._write_json(ck.FORM_CACHE, {"action": "https://checkout.booth.pm/checkout/create",
-                                       "pairs": [["order[save_address]", ""], ["follow_shop", "true"],
-                                                 ["commit", "确认订单"]]})
-        SK = dict(D, payment_type="ucc", skip_step3=True)
-        m = MockBooth(http_write_cf=True, card=True, check_amount=True)
-        st = await run_case("跳过 step3：运费正确", m, items=[common.ItemCfg(id=ITEM, shipping=SHIPPING)], **SK)
-        r = m.bot.results[-1]
-        checks.append(("跳过 step3（运费正确）：不取确认页，直接提交一次 → 锁单",
-                       st == LOCKED and m.create_requests == 1 and m.step3_requests == 0
-                       and (r.timings or {}).get("skip_step3") == 1))
-
-        m = MockBooth(http_write_cf=True, card=True, check_amount=True)
-        st = await run_case("跳过 step3：运费写错", m, items=[common.ItemCfg(id=ITEM, shipping=SHIPPING - 200)], **SK)
-        checks.append(("跳过 step3（运费写错）：服务器拒绝（未成交）→ 自动取确认页再提交 → 锁单",
-                       st == LOCKED and m.create_requests == 2 and m.created == 1 and m.step3_requests == 1
-                       and any(x.startswith("CREATE-BAD-AMOUNT") for x in m.log)))
-    finally:
-        ck.confirm_pixiv_payment = real_confirm
 
     for n, ok in checks:
         print(("PASS " if ok else "FAIL ") + n)

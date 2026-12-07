@@ -1,0 +1,210 @@
+"""真实网站上的重复演练（不下单）：比较几种做法下「发现有货 → 可以提交」的耗时分布。
+
+    python probe_drill.py --item <有货的测试商品ID> [--variation <购买项ID>] [--reps 5] [--idle 25]
+
+每一次演练和正式抢购的关键路径完全一样，停在「可以提交」：
+  加入购物车（预开的店铺页）→ 并行：购物车核对 ∥ 取确认页数据 ∥ 生成令牌（预开的起跳页）→ 核对一致、金额正确 = 可以提交
+然后把测试商品移出购物车。不会提交订单。
+
+对比的做法（--variants 可选，默认全部）：
+  follow-warm   加购后跟随跳转（现在的默认），浏览器连接是热的（开售前持续保活）
+  manual-warm   加购后不跟随跳转（少一个往返），连接是热的
+  follow-cold   跟随跳转，开始前浏览器到店铺/结算域名闲置 --idle 秒（没有保活时的情况）
+  manual-cold   不跟随跳转 + 闲置
+先跑一轮热身（不计入），之后每轮按随机顺序把各做法各跑一次，共 --reps 轮。
+
+报告：每种做法的成功数、P50、P95、P95−P50、失败/超时，以及并行三项里最后完成的是谁、比倒数第二晚多少；
+逐次结果和汇总保存在 logs/drill-*.json（不含 Cookie / 地址 / 令牌）。
+样本少时 P95 ≈ 最慢的一次，请结合逐次结果看。
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import random
+import statistics
+import time
+from datetime import datetime
+
+from booth.checkout import _amount_bad, fast_prepare, open_launchpad_page, warm_recaptcha
+from booth.common import (JS_CART_ADD, JS_CART_ENSURE, JS_CART_REMOVE, LOG_DIR, connect, fetch_json, load_config,
+                          log, pick_variations)
+
+ALL = ["follow-warm", "manual-warm", "follow-cold", "manual-cold"]
+PING = ("() => fetch('/robots.txt', {method: 'HEAD', cache: 'no-store', credentials: 'include'})"
+        ".then(r => r.status).catch(() => 0)")
+
+
+def pct(xs, q):
+    xs = sorted(xs)
+    return xs[min(len(xs) - 1, int(round(q * (len(xs) - 1))))]
+
+
+async def one(shop, lp, cfg, uuid, vid, price, csrf, variant: str, idle: float) -> dict:
+    manual = variant.startswith("manual")
+    if variant.endswith("cold"):
+        await asyncio.sleep(idle)                     # 不发任何请求，让浏览器的连接闲置
+    else:
+        await asyncio.gather(shop.evaluate(PING), lp.evaluate(PING))   # 相当于开售前的保活
+        await asyncio.sleep(0.5)
+    r: dict = {"variant": variant}
+    t0 = time.perf_counter()                          # = 收到「有货」响应
+    try:
+        add = await asyncio.wait_for(shop.evaluate(JS_CART_ADD, {"vid": vid, "manual": manual}), 15)
+    except Exception as e:
+        return {**r, "result": "timeout" if isinstance(e, asyncio.TimeoutError) else "fail", "err": repr(e)[:100]}
+    t_add = time.perf_counter()
+    r["add_sent"] = round((t_add - t0) * 1000 - (add.get("ms") or 0))
+    r["add_done"] = round((t_add - t0) * 1000)
+    r["add_status"] = add.get("status")
+    if not (200 <= (add.get("status") or 0) < 400) or add.get("cf"):
+        return {**r, "result": "fail", "err": f"加购 {add.get('status')} cf={add.get('cf')}"}
+
+    async def cart():
+        res = await shop.evaluate(JS_CART_ENSURE, {"expected": {str(vid): 1}})
+        return res, time.perf_counter()
+
+    async def prep():
+        p = await fast_prepare(lp, uuid, cfg.payment_type, csrf)
+        return p, time.perf_counter()
+    try:
+        (ens, t_cart), (p, t_prep) = await asyncio.wait_for(asyncio.gather(cart(), prep()), 20)
+    except Exception as e:
+        return {**r, "result": "timeout" if isinstance(e, asyncio.TimeoutError) else "fail", "err": repr(e)[:100]}
+    t_prep0 = t_prep - (p.get("totalMs") or 0) / 1000
+    ends = {"购物车核对": t_cart}
+    if p.get("step3Ms") is not None:
+        ends["确认页数据"] = t_prep0 + p["step3Ms"] / 1000
+    if p.get("tokenMs") is not None:
+        ends["令牌"] = t_prep0 + p["tokenMs"] / 1000
+    order = sorted(ends.items(), key=lambda kv: kv[1])
+    r["branches"] = {k: round((v - t0) * 1000) for k, v in order}
+    if len(order) >= 2:
+        r["last"], r["last_margin"] = order[-1][0], round((order[-1][1] - order[-2][1]) * 1000)
+    r["step3_tries"] = p.get("stTries")
+    if not ens.get("clean"):
+        return {**r, "result": "fail", "err": f"购物车核对不一致 {ens.get('after')}"}
+    if not p.get("ok"):
+        return {**r, "result": "fail", "err": f"确认页数据 {p.get('err')}"}
+    bad = _amount_bad(p.get("amount"), price or None, cfg)
+    if bad:
+        return {**r, "result": "fail", "err": bad}
+    r["ready"] = round((max(t_cart, t_prep) - t0) * 1000)
+    r["amount"] = p.get("amount")
+    r["result"] = "ready" if (r.get("step3_tries") or 1) == 1 else "ready_after_retry"
+    return r
+
+
+async def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", default="config.yaml")
+    ap.add_argument("--item", type=int, required=True, help="有货的测试商品 ID（便宜的实体商品）")
+    ap.add_argument("--variation", type=int, default=0)
+    ap.add_argument("--payment", default="")
+    ap.add_argument("--reps", type=int, default=5, help="每种做法计入结果的次数")
+    ap.add_argument("--idle", type=float, default=25, help="cold 做法开始前闲置的秒数")
+    ap.add_argument("--variants", default=",".join(ALL))
+    a = ap.parse_args()
+    cfg = load_config(a.config)
+    if a.payment:
+        cfg.payment_type = a.payment
+    variants = [v.strip() for v in a.variants.split(",") if v.strip() in ALL]
+    pw, browser, ctx = await connect(cfg.cdp_url)
+    shop = lp = None
+    vid = None
+    out: dict = {"time": datetime.now().isoformat(), "item": a.item, "payment": cfg.payment_type,
+                 "reps": a.reps, "idle": a.idle, "variants": variants, "runs": []}
+    try:
+        mon = await ctx.new_page()
+        await mon.goto("https://booth.pm/ja", wait_until="domcontentloaded")
+        d = (await fetch_json(mon, f"https://booth.pm/ja/items/{a.item}.json")).get("data") or {}
+        await mon.close()
+        picks = pick_variations(d, [a.variation] if a.variation else [])
+        if not picks:
+            log("测试商品当前不可购买（或 --item 填的不是商品 ID）", tag="drill")
+            return
+        sub, uuid = d["shop"]["subdomain"], d["shop"]["uuid"]
+        vid, price = picks[0]["id"], int(picks[0].get("price") or 0)
+        shop = await ctx.new_page()
+        await shop.goto(f"https://{sub}.booth.pm/items/{a.item}", wait_until="domcontentloaded")
+        csrf = await shop.evaluate("() => document.querySelector('meta[name=csrf-token]')?.content")
+        lp = await ctx.new_page()
+        if not await open_launchpad_page(lp):
+            log("起跳页打不开（Cloudflare 验证？）", tag="drill")
+            return
+        w = await warm_recaptcha(lp)
+        log(f"准备完成：店铺 {sub}，购买项 {vid}（{price}円），reCAPTCHA 首个令牌 {w.get('first_token_ms')}ms", tag="drill")
+        await shop.evaluate(JS_CART_REMOVE, {"vid": vid})
+
+        plan = [("warmup", "follow-warm")]
+        for i in range(a.reps):
+            vs = list(variants)
+            random.shuffle(vs)
+            plan += [(i + 1, v) for v in vs]
+        est = sum(a.idle for _, v in plan if v.endswith("cold")) + 4 * len(plan)
+        log(f"共 {len(plan)} 次演练（含 1 次热身），预计约 {est / 60:.0f} 分钟；不会提交订单", tag="drill")
+        for rnd, v in plan:
+            try:
+                r = await one(shop, lp, cfg, uuid, vid, price, csrf, v, a.idle)
+            except Exception as e:
+                r = {"variant": v, "result": "fail", "err": repr(e)[:120]}
+            try:
+                await shop.evaluate(JS_CART_REMOVE, {"vid": vid})
+            except Exception:
+                pass
+            r["round"] = rnd
+            label = "热身（不计入）" if rnd == "warmup" else f"#{rnd}"
+            log(f"{v:12} {label}: {r['result']}  加购发出 {r.get('add_sent')} 完成 {r.get('add_done')} → "
+                f"可以提交 {r.get('ready')}ms  {r.get('branches', '')}"
+                f"{'  最后：' + r['last'] + ' +' + str(r['last_margin']) + 'ms' if r.get('last') else ''}"
+                f"{'  ' + r['err'] if r.get('err') else ''}", tag="drill")
+            if rnd != "warmup":
+                out["runs"].append(r)
+            await asyncio.sleep(1.5)
+
+        log("===== 汇总（ms，起点 = 收到有货响应；P95 在样本少时 ≈ 最慢一次）=====", tag="drill")
+        summ = {}
+        for v in variants:
+            rs = [r for r in out["runs"] if r["variant"] == v]
+            ok = [r for r in rs if r["result"].startswith("ready")]
+            row = {"n": len(rs), "ok": len(ok),
+                   "retry": sum(r["result"] == "ready_after_retry" for r in rs),
+                   "fail": sum(r["result"] == "fail" for r in rs), "timeout": sum(r["result"] == "timeout" for r in rs)}
+            for k in ("add_done", "ready"):
+                xs = [r[k] for r in ok if r.get(k) is not None]
+                if xs:
+                    row[k] = {"p50": round(statistics.median(xs)), "p95": pct(xs, 0.95),
+                              "spread": pct(xs, 0.95) - round(statistics.median(xs))}
+            lasts = {}
+            for r in ok:
+                if r.get("last"):
+                    lasts.setdefault(r["last"], []).append(r["last_margin"])
+            row["last"] = {k: {"count": len(m), "median_margin": round(statistics.median(m))} for k, m in lasts.items()}
+            summ[v] = row
+            fmt = lambda x: f"{x['p50']:5} / {x['p95']:5} / ±{x['spread']:<4}" if x else "-"   # noqa: E731
+            log(f"{v:12} 就绪 {row['ok']}/{row['n']}（页面内重试后就绪 {row['retry']}，失败 {row['fail']}，超时 {row['timeout']}）"
+                f"  加购完成 P50/P95/差 {fmt(row.get('add_done'))}  可以提交 {fmt(row.get('ready'))}"
+                f"  最后完成 {row['last']}", tag="drill")
+        out["summary"] = summ
+        best = min((v for v in summ if summ[v].get("ready")),
+                   key=lambda v: (-summ[v]["ok"], summ[v]["ready"]["p95"], summ[v]["ready"]["spread"]), default=None)
+        if best:
+            log(f"成功率相同时 P95 最低的做法：{best}", tag="drill")
+    finally:
+        p = LOG_DIR / f"drill-{datetime.now():%Y%m%d-%H%M%S}.json"
+        p.write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
+        log(f"报告已保存: {p}", tag="drill")
+        for pg in (shop, lp):
+            try:
+                if pg and vid and pg is shop:
+                    await pg.evaluate(JS_CART_REMOVE, {"vid": vid})
+                if pg:
+                    await pg.close()
+            except Exception:
+                pass
+        await pw.stop()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
