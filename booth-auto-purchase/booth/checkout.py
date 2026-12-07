@@ -198,6 +198,35 @@ async def read_amount(page) -> int | None:
         return None
 
 
+JS_SET_PAYMENT = """
+(value) => {
+  const r = document.querySelector(`input[name="order[payment_type]"][value="${value}"]`);
+  if (!r) return false;
+  // 有些支付方式（如 ucc）的单选框在页面上是隐藏的，直接设置选中状态并触发页面脚本
+  r.checked = true;
+  r.dispatchEvent(new Event('input', {bubbles: true}));
+  r.dispatchEvent(new Event('change', {bubbles: true}));
+  return true;
+}
+"""
+
+JS_RC_TOKEN = """
+async ({siteKey, action}) => {
+  const t0 = performance.now();
+  const g = window.grecaptcha && window.grecaptcha.enterprise;
+  if (!g) return {ok: false, err: 'recaptcha 未加载'};
+  try {
+    const t = await new Promise((res, rej) => g.ready(() => g.execute(siteKey, {action}).then(res, rej)));
+    return {ok: true, token: t, ms: performance.now() - t0};
+  } catch (e) { return {ok: false, err: String(e), ms: performance.now() - t0}; }
+}
+"""
+
+
+async def set_payment(page, value: str) -> bool:
+    return await page.evaluate(JS_SET_PAYMENT, value)
+
+
 async def capture_profile(page, uuid: str, payment_type: str) -> dict | None:
     """需要该店铺购物车里有商品：走 step1 → step2，读取已保存的地址字段。页面停在 step2（checkout 域名）。"""
     await page.goto(f"{CHECKOUT}/checkout/step1?uuid={uuid}", wait_until="domcontentloaded")
@@ -205,7 +234,7 @@ async def capture_profile(page, uuid: str, payment_type: str) -> dict | None:
         return None
     radio = f'input[name="order[payment_type]"][value="{payment_type}"]'
     if await page.query_selector(radio):
-        await page.check(radio, force=True)
+        await set_payment(page, payment_type)
     await submit_form(page, "form#new_order")
     return await read_profile(page)
 
@@ -247,7 +276,7 @@ async def goto_step3(page, uuid: str, cfg: Config, route: str, profile: dict | N
         if not await page.query_selector(radio):
             return CheckoutResult(FAILED, page.url,
                                   f"没有支付方式 {cfg.payment_type}，可选: {await payment_options(page)}", T)
-        await page.check(radio, force=True)
+        await set_payment(page, cfg.payment_type)
         await submit_form(page, "form#new_order", "/checkout/step3" if route == "skip_step2" else None)
         mark("step1->3" if route == "skip_step2" else "step2")
         if route == "standard" and _path(page.url)[1].endswith("/checkout/step2") \
@@ -363,6 +392,14 @@ async def preload_recaptcha(page) -> dict:
     """在起跳页加载官方 reCAPTCHA 脚本（开售前做，顺便预热到 google 的连接）。"""
     try:
         return await page.evaluate(JS_PRELOAD_RECAPTCHA, {"src": RECAPTCHA_SRC})
+    except Exception as e:
+        return {"ok": False, "err": repr(e)}
+
+
+async def recaptcha_token(page) -> dict:
+    """在已预加载 reCAPTCHA 的起跳页上，用官方脚本生成一次令牌（与确认页按钮触发的完全相同）。"""
+    try:
+        return await page.evaluate(JS_RC_TOKEN, {"siteKey": RECAPTCHA_SITE_KEY, "action": RECAPTCHA_ACTION})
     except Exception as e:
         return {"ok": False, "err": repr(e)}
 

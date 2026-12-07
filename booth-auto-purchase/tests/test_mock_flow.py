@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import time
 from pathlib import Path
 from urllib.parse import parse_qsl, urlparse
 
@@ -16,7 +17,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import booth.common as common  # noqa: E402
 import bot as botmod  # noqa: E402
-from booth.checkout import ABORTED, NEED_COBAN, READY  # noqa: E402
+import httpx  # noqa: E402
+
+from booth.checkout import ABORTED, NEED_COBAN, NEED_HUMAN, READY  # noqa: E402
 
 SHOP, UUID = "testshop", "00000000-0000-0000-0000-000000000001"
 ITEM, VID, PRICE = 111, 999, 1000
@@ -29,7 +32,10 @@ RC_KEY = "6LfF1dcZAAAAAOHQX8v16MX5SktDwmQINVD_6mBF"
 
 class MockBooth:
     def __init__(self, *, available_after=3, cf_once=False, leftover=False, sticky_leftover=False,
-                 two_vars=False, lp_challenge=False):
+                 two_vars=False, lp_challenge=False, create_reject=0, create_500=False):
+        self.create_reject = create_reject
+        self.create_500 = create_500
+        self.create_requests = 0
         self.two_vars = two_vars
         self.lp_challenge = lp_challenge
         self.polls = 0
@@ -129,7 +135,9 @@ class MockBooth:
             if not self.cart and path in ("/checkout/step1", "/checkout/step3"):
                 return await redirect(f"https://{SHOP}.booth.pm/cart")
             if path == "/checkout/step1":
-                radios = "".join(f"<input type=radio name='order[payment_type]' value='{p}'>"
+                # 真实页面上 ucc 的单选框是隐藏的（之前 page.check 在这里报 Element is not visible）
+                radios = "".join(f"<input type=radio name='order[payment_type]' value='{p}'"
+                                 f"{' style=display:none' if p == 'ucc' else ''}>"
                                  for p in ("pixivcoban", "ucc", "econtext"))
                 return await html(f"<form id=new_order class=new_order action='https://checkout.booth.pm/checkout/step2' "
                                   f"method=post><input type=hidden name=authenticity_token value='CSRF'>"
@@ -142,7 +150,13 @@ class MockBooth:
                                   "<input type=hidden name='shipping_address[name]' value='TEST'>"
                                   "<input type=hidden name='save_address' value=''>"
                                   "<button name=button type=submit>next</button></form>")
-            if path == "/checkout/step3":
+            if path == "/checkout/create":
+                self.create_requests += 1
+                if self.create_500:
+                    return await route.fulfill(status=500, body="error")
+            if path == "/checkout/step3" or (path == "/checkout/create" and self.create_reject > 0):
+                if path == "/checkout/create":
+                    self.create_reject -= 1          # 服务器拒绝：重新显示确认页，不成交
                 return await html(
                     f"<form class=recaptcha-form data-action='booth/checkout_order' data-site-key='{RC_KEY}' "
                     "action='/checkout/create' method=post>"
@@ -174,18 +188,45 @@ class MockBooth:
         return await route.fulfill(status=404, body="")
 
 
+class _Req:
+    """把 httpx 请求包装成 MockBooth.handle 需要的样子（与 Playwright 的 route.request 相同的字段）。"""
+    def __init__(self, req: httpx.Request):
+        self.url = str(req.url)
+        self.method = req.method
+        self.post_data = req.content.decode() if req.content else None
+
+
+class _Route:
+    resp: httpx.Response | None = None
+
+    async def fulfill(self, status=200, headers=None, content_type=None, body=""):
+        h = dict(headers or {})
+        if content_type:
+            h["content-type"] = content_type
+        self.resp = httpx.Response(status, headers=h, content=body.encode() if isinstance(body, str) else body)
+
+
+def transport_for(mock: "MockBooth") -> httpx.MockTransport:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.01)
+        r = _Route()
+        await mock.handle(r, _Req(request))
+        return r.resp
+    return httpx.MockTransport(handler)
+
+
 def make_cfg(**over) -> common.Config:
     cfg = common.Config(cdp_url="", items=over.pop("items", None) or [common.ItemCfg(id=ITEM)], window_start=None, window_end=None,
                         lead_seconds=0, poll_interval=0.5, idle_poll_interval=10, payment_type="pixivcoban",
                         route="standard", warmup_item=0, max_extra_yen=3000, dry_run=True,
                         auto_click_create=True, fast_create=False, keepalive_seconds=10, discord_webhook="", telegram_bot_token="",
-                        telegram_chat_id="", raw={})
+                        telegram_chat_id="", raw={}, engine="browser", time_sync=False)
     for k, v in over.items():
         setattr(cfg, k, v)
     return cfg
 
 
-async def run_case(name: str, mock: MockBooth, **over) -> str:
+async def run_case(name: str, mock: MockBooth, drill: float = 0.0, **over) -> str:
     from playwright.async_api import async_playwright
     pw = await async_playwright().start()
     kw = {}
@@ -209,9 +250,14 @@ async def run_case(name: str, mock: MockBooth, **over) -> str:
         results.append(r)
         return r
     botmod.run_checkout = spy
-    await asyncio.wait_for(botmod.Bot(make_cfg(**over)).run(assume_yes=True), timeout=60)
+    botmod.HTTP_TRANSPORT = transport_for(mock)
+    bot = botmod.Bot(make_cfg(**over), drill=drill)
+    t0 = time.perf_counter()
+    await asyncio.wait_for(bot.run(assume_yes=True), timeout=60)
+    mock.elapsed = time.perf_counter() - t0
     botmod.run_checkout = orig
-    r = results[-1] if results else None
+    mock.bot = bot
+    r = bot.results[-1] if bot.results else (results[-1] if results else None)
     print(f"[{name}] polls={mock.polls} created={mock.created} result={r and r.status} "
           f"amount={r and r.amount} timings={r and r.timings}")
     return r.status if r else "NONE"
@@ -284,6 +330,77 @@ async def main() -> None:
     st = await run_case("buy: all（同一商品两个购买项）", m, items=items, dry_run=False)
     checks.append(("buy: all（同一商品两个购买项）",
                    st == NEED_COBAN and m.created == 1 and seen == {VID: 1, VID2: 1}))
+
+    m = MockBooth(leftover=True)
+    st = await run_case("ucc（隐藏单选框）+ 预热读取地址", m, payment_type="ucc", warmup_item=WARM_ITEM)
+    checks.append(("ucc 隐藏单选框不再报错（预热 + standard）", st == READY))
+
+    # ------------------------------------------------------------ HTTP 引擎
+    H = {"engine": "http", "route": "direct_step3"}
+
+    def posts(m, frag):
+        return sum(x.startswith("POST") and frag in x for x in m.log)
+
+    m = MockBooth()
+    st = await run_case("[http] dry-run", m, **H)
+    await asyncio.sleep(0)
+    checks.append(("[http] dry-run：经店铺域名高频轮询 → HTTP 加购/确认页，未下单",
+                   st == READY and m.created == 0 and getattr(m, "shop_polls", 0) >= 3
+                   and posts(m, "checkout/step3") >= 1 and m.create_requests == 0))
+
+    m = MockBooth(leftover=True)
+    st = await run_case("[http] live + coban + 清理残留", m, dry_run=False, **H)
+    cf = getattr(m, "create_forms", [{}])[-1]
+    checks.append(("[http] live + coban + 清理残留（令牌来自浏览器起跳页）",
+                   st == NEED_COBAN and m.created == 1 and LEFTOVER_VID not in m.cart
+                   and cf.get("amount_of_customer_payment") == str(PRICE + SHIPPING) and cf.get("commit") == "确认订单"
+                   and any(x.startswith("GET coban.pixiv.net") for x in m.log)
+                   and not any("checkout/step1" in x for x in m.log)))
+
+    m = MockBooth(cf_once=True)
+    st = await run_case("[http] 加购被 Cloudflare 拦截 → 浏览器兜底", m, dry_run=False, **H)
+    checks.append(("[http] 加购被 Cloudflare 拦截 → 浏览器兜底", st == NEED_COBAN and m.created == 1
+                   and m.bot.caps["cart"] is False))
+
+    m = MockBooth(lp_challenge=True)
+    st = await run_case("[http] 结算域名拦截 HTTP → 浏览器结算", m, dry_run=False, **H)
+    checks.append(("[http] 结算域名拦截 HTTP → 浏览器结算（skip_step2）", st == NEED_COBAN and m.created == 1
+                   and m.bot.caps["checkout"] is False and any("checkout/step1" in x for x in m.log)))
+
+    m = MockBooth(leftover=True, sticky_leftover=True)
+    st = await run_case("[http] 残留无法移除 → 中止", m, dry_run=False, **H)
+    checks.append(("[http] 残留无法移除 → 中止", st == ABORTED and m.created == 0 and m.create_requests == 0))
+
+    m = MockBooth(create_reject=1)
+    st = await run_case("[http] create 被拒绝（未成交）→ 浏览器再试一次", m, dry_run=False, **H)
+    checks.append(("[http] create 被拒绝（未成交）→ 浏览器再试一次",
+                   st == NEED_COBAN and m.created == 1 and m.create_requests == 2))
+
+    m = MockBooth(create_500=True)
+    st = await run_case("[http] create 结果不明确 → 不重试", m, dry_run=False, **H)
+    checks.append(("[http] create 结果不明确（500）→ 不重试，交给人工", st == NEED_HUMAN and m.create_requests == 1))
+
+    m = MockBooth(two_vars=True)
+    items = [common.ItemCfg(id=ITEM, variation_ids=[VID]), common.ItemCfg(id=ITEM, variation_ids=[VID2])]
+    seen.clear()
+    orig_h = m.handle
+
+    async def spy_handle2(route, request):
+        if request.url.endswith("/checkout/create"):
+            seen.update(m.cart)
+        return await orig_h(route, request)
+    m.handle = spy_handle2
+    st = await run_case("[http] buy: all", m, items=items, dry_run=False, **H)
+    checks.append(("[http] buy: all（同一商品两个购买项，一次结算）",
+                   st == NEED_COBAN and m.created == 1 and seen == {VID: 1, VID2: 1}))
+
+    m = MockBooth(available_after=0)
+    st = await run_case("[http] 演练 --drill 1.5", m, drill=1.5, warmup_item=WARM_ITEM, **H)
+    rep = "\n".join(m.bot.reports)
+    checks.append(("[http] 演练：解锁后才触发、链路表完整、演练后移出购物车、预热演练",
+                   st == READY and m.created == 0 and not m.cart and m.elapsed >= 1.5
+                   and "模拟开售" in rep and "reCAPTCHA 令牌" in rep and "确认页数据" in rep
+                   and len(m.bot.reports) == 2))
 
     for n, ok in checks:
         print(("PASS " if ok else "FAIL ") + n)

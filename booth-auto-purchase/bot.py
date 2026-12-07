@@ -1,13 +1,19 @@
-"""BOOTH 自动下单主程序（集成版）。
+"""BOOTH 自动下单主程序（监控 + 下单一体）。
 
 用法:
-    python bot.py --config config.yaml            # 按配置运行（默认 dry_run: true）
-    python bot.py --config config.yaml --live     # 真实下单（会点击「确认订单」）
+    python bot.py --config config.yaml              # 按配置运行（默认 dry_run: true）
+    python bot.py --config config.yaml --live       # 真实下单
+    python bot.py --config config.yaml --drill 20   # 演练：前 20 秒把商品当作「未开售」，之后当作开售，
+                                                    # 测量「开售 → 发现 → 加购 → 确认页 → 令牌」全链路耗时（不下单）
 
-流程:
-    预检(登录/购物车/结算会话) → 预热(Cloudflare 放行 + 读取地址 + 打开结算标签页)
-    → 等待开售窗口 → 轮询商品 JSON → 发现可购买
-    → 加入购物车 → [并行] 购物车检查/清理  +  进入最终确认页 → 金额校验 → 确认订单 → 通知
+两种引擎（config.yaml 里的 engine）:
+  http（默认）: 监控、加入购物车、购物车检查、取确认页、提交订单都走 HTTP/2 长连接（使用你 Chrome 的登录 Cookie
+               和 User-Agent），不打开商品页/结算页，不受页面卡顿和白屏影响。
+               浏览器只做三件事：用官方脚本生成 reCAPTCHA 令牌、显示支付页（coban / 3D 验证）、出问题时兜底。
+               任一步被 Cloudflare 拦截或结果不明确，都会自动改用浏览器继续（下单前的步骤可以安全重试）。
+  browser     : 和之前一样，全部在浏览器页面里完成。
+
+「确认订单」只提交一次：提交后结果不明确（超时/5xx）时绝不重试，通知你人工确认。
 """
 from __future__ import annotations
 
@@ -21,14 +27,39 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
-from booth.checkout import (ABORTED, open_launchpad_page, preload_recaptcha, CART_EMPTY, FAILED, NEED_3DS, NEED_COBAN, NEED_HUMAN,
-                            NEED_LOGIN, READY, SUCCESS, capture_profile, run_checkout)
+from booth.checkout import (ABORTED, CART_EMPTY, CHECKOUT, FAILED, LAUNCHPAD, NEED_3DS, NEED_COBAN, NEED_HUMAN,
+                            NEED_LOGIN, READY, RECAPTCHA_ACTION, RECAPTCHA_SITE_KEY, RECAPTCHA_SRC, SUCCESS,
+                            CheckoutResult, _amount_bad, capture_profile, classify, open_launchpad_page,
+                            post_nav, preload_recaptcha, recaptcha_token, run_checkout, step3_fields)
 from booth.common import (JS_CART_ADD, JS_CART_ADD_FORM, JS_CART_ENSURE, JS_CART_REMOVE, LOG_DIR,
                           Config, ItemCfg, beep, connect, dump, fetch_json, fmt_ms,
                           is_cf_challenge_html, load_config, log, notify, pick_variations, snapshot)
+from booth.http_engine import HttpEngine
+from booth.monitor import HttpMonitor
+from booth.timeline import Timeline, wall
+from booth.timesync import Clock, date_offset, describe, ntp_offset
 
 MAX_ATTEMPTS_PER_ITEM = 3
 PROFILE_FILE = LOG_DIR / "checkout_profile.json"   # 本地保存的地址字段（logs/ 不会被提交）
+HTTP_TRANSPORT = None                              # 测试时替换为模拟的 httpx transport
+
+STATUS_MSG = {
+    SUCCESS: "✔ 下单完成",
+    READY: "🧪 dry-run 已到最终确认（未下单）",
+    NEED_COBAN: "💰 订单已提交，请在 Chrome 中完成 coban 支付确认",
+    NEED_3DS: "💳 订单已提交，请在 Chrome 中完成银行卡 3D 验证",
+    NEED_HUMAN: "👀 需要人工查看",
+    NEED_LOGIN: "🔑 需要重新登录",
+    ABORTED: "⛔ 已中止（购物车或金额异常，未下单）",
+    CART_EMPTY: "✘ 购物车为空（可能已被抢光）",
+    FAILED: "✘ 结算失败",
+}
+
+JS_KEEPALIVE_PAGE = """
+(src) => Promise.all([
+  fetch('/robots.txt', {method: 'HEAD', cache: 'no-store', credentials: 'include'}).then(r => r.status).catch(() => 0),
+  fetch(src, {mode: 'no-cors', cache: 'no-store'}).then(() => 1).catch(() => 0)])
+"""
 
 
 @dataclass
@@ -40,20 +71,38 @@ class ItemState:
     last_status: str = ""
     attempts: int = 0
     done: bool = False
+    # HTTP 监控用：按「请求发出时刻」排序的最新状态（并发请求可能乱序返回）
+    latest_sent: float = 0.0
+    latest_pick: dict | None = None
+    pos: "Detection | None" = None
+    neg_sent: float = 0.0
+    neg_recv: float = 0.0
+
+
+@dataclass
+class Detection:
+    item_id: int
+    sent: float           # 有货响应对应的请求发出时刻（perf_counter）
+    recv: float           # 收到有货响应的时刻
+    neg_sent: float       # 上一次无货响应的请求发出时刻（0 = 没有）
+    neg_recv: float
+    http: str = ""
 
 
 @dataclass
 class Shop:
     sub: str
     uuid: str
-    page: object = None              # 店铺子域名上的标签页（加入购物车用，同源）
+    page: object = None              # 店铺子域名上的标签页（浏览器加购用，同源）
     launch: object = None            # 预先打开的 checkout 域名起跳页（direct_step3 用）
     launch_bad: bool = False         # 起跳页不可用（如被 Cloudflare 拦截）→ 该店铺直接走 skip_step2
+    csrf: str | None = None          # HTTP 引擎：店铺页上的 CSRF 令牌（结算域名同样接受）
+    busy: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 class Bot:
-    def __init__(self, cfg: Config):
+    def __init__(self, cfg: Config, *, drill: float = 0.0):
         self.cfg = cfg
         self.items: dict[int, ItemState] = {i: ItemState(it) for i, it in enumerate(cfg.items)}
         self.shops: dict[str, Shop] = {}
@@ -63,8 +112,619 @@ class Bot:
         self.profile: dict | None = None
         self.ck_token: str | None = None  # 结算域名页面上的 CSRF 令牌（预热时读取）
         self.tasks: set[asyncio.Task] = set()
+        # HTTP 引擎
+        self.engine: HttpEngine | None = None
+        self.hmon: HttpMonitor | None = None
+        self.token_page = None
+        self.caps = {"cart": True, "checkout": True, "token": True}
+        self.clock = Clock(0.0)
+        self.drill = drill
+        self.drill_until = 0.0
+        self.reports: list[str] = []
+        self.results: list[CheckoutResult] = []
 
-    # ------------------------------------------------------------------ preflight
+    def spawn(self, coro) -> asyncio.Task:
+        t = asyncio.create_task(coro)
+        self.tasks.add(t)
+        t.add_done_callback(self.tasks.discard)
+        return t
+
+    def pending(self) -> list[ItemState]:
+        return [s for s in self.items.values() if not s.done and s.attempts < MAX_ATTEMPTS_PER_ITEM]
+
+    def all_done(self) -> bool:
+        return not self.pending()
+
+    # ================================================================== HTTP 引擎：预检
+    async def time_sync(self) -> bool:
+        if not self.cfg.time_sync:
+            return True
+        t = time.perf_counter()
+        off = await asyncio.to_thread(ntp_offset)
+        if off.get("ok"):
+            self.clock = Clock(off["offset"])
+            log(f"时间同步：{describe(off)}（{(time.perf_counter() - t) * 1000:.0f}ms）", tag="time")
+        return bool(off.get("ok"))
+
+    async def time_sync_http(self) -> None:
+        """NTP 不通时：用几次 HTTP 请求的 Date 头粗略校准（只纠正 1.5 秒以上的偏差）。"""
+        samples = []
+        for _ in range(3):
+            t1 = time.time()
+            r = await self.engine.ping(LAUNCHPAD)
+            t2 = time.time()
+            if r.get("date"):
+                samples.append((t1, t2, r["date"]))
+        off = date_offset(samples)
+        if off.get("ok"):
+            self.clock = Clock(off["offset"])
+        log(f"时间同步：{describe(off)}", tag="time")
+
+    async def open_token_page(self, tl: Timeline | None = None) -> bool:
+        t = time.perf_counter()
+        p = self.token_page if self.token_page and not self.token_page.is_closed() else await self.ctx.new_page()
+        self.token_page = p
+        if not await open_launchpad_page(p, timeout=20):
+            self.caps["token"] = False
+            log("结算域名起跳页打不开（Cloudflare 验证未通过？）：下单改用浏览器页面结算", tag="preflight")
+            return False
+        if tl:
+            tl.mark("浏览器：打开结算域名起跳页", start=t)
+        t = time.perf_counter()
+        rc = await preload_recaptcha(p)
+        self.caps["token"] = bool(rc.get("ok"))
+        if tl:
+            tl.mark("浏览器：加载 reCAPTCHA 脚本", "✔" if rc.get("ok") else f"✘ {rc}", start=t)
+        return self.caps["token"]
+
+    async def preflight_http(self) -> bool:
+        cfg = self.cfg
+        tl = Timeline("preflight")
+        ok = True
+        ntp_ok = await self.time_sync()
+        tl.mark("NTP 时间同步", "✔" if ntp_ok else "✘")
+        await self.open_token_page(tl)
+        t = time.perf_counter()
+        self.engine = await HttpEngine.from_browser(self.ctx, self.token_page, transport=HTTP_TRANSPORT)
+        tl.mark("从浏览器导出 Cookie / UA", f"{len(self.engine.store.items)} 个 Cookie", start=t)
+
+        # 商品信息（booth.pm，冷连接）
+        ids = sorted({s.cfg.id for s in self.items.values()})
+        t = time.perf_counter()
+        rs = await asyncio.gather(*[self.engine.item(i) for i in ids])
+        tl.mark(f"读取 {len(ids)} 个商品信息（booth.pm，含建连）", " ".join(fmt_ms(r["ms"]) for r in rs), start=t)
+        data = dict(zip(ids, rs))
+        for st in self.items.values():
+            r = data[st.cfg.id]
+            d = r.get("data")
+            if not d:
+                log(f"商品 {st.cfg.id} 读取失败 status={r.get('status')} cf={r.get('cf')} {r.get('error', '')}",
+                    tag="preflight")
+                ok = False
+                continue
+            st.name = (d.get("name") or "")[:40]
+            st.shop_sub, st.shop_uuid = d["shop"]["subdomain"], d["shop"]["uuid"]
+            log(f"商品 {st.cfg.id} 「{st.name}」 店铺={st.shop_sub}", tag="preflight")
+            for v in d.get("variations") or []:
+                want = "→ 目标" if (not st.cfg.variation_ids or v["id"] in st.cfg.variation_ids) else ""
+                log(f"    购买项 {v['id']}  {v.get('name') or '-'}  {v.get('price')}円  {v.get('status')} {want}",
+                    tag="preflight")
+            if st.cfg.variation_ids:
+                missing = set(st.cfg.variation_ids) - {v["id"] for v in d.get("variations") or []}
+                if missing:
+                    log(f"  ⚠ 配置的购买项 {missing} 不在该商品里", tag="preflight")
+            self.shops.setdefault(st.shop_sub, Shop(st.shop_sub, st.shop_uuid))
+
+        # 店铺：登录状态 + CSRF + 购物车（同时把店铺域名的连接建好）
+        async def shop_check(shop: Shop) -> bool:
+            first = next(s for s in self.items.values() if s.shop_sub == shop.sub)
+            t = time.perf_counter()
+            m = await self.engine.page_meta(f"https://{shop.sub}.booth.pm/items/{first.cfg.id}")
+            tl.mark(f"店铺 {shop.sub}：读取页面（登录状态/CSRF，含建连）", f"{m['status']} {m.get('http')}", start=t)
+            if m.get("cf"):
+                log(f"店铺 {shop.sub}：HTTP 请求被 Cloudflare 拦截（{m['cf']}）→ 加入购物车改用浏览器", tag="preflight")
+                self.caps["cart"] = False
+                return True
+            shop.csrf = m.get("csrf")
+            if not m.get("signed_in"):
+                log(f"店铺 {shop.sub}：HTTP 请求显示未登录（Cookie 没有生效？）→ 加入购物车改用浏览器", tag="preflight")
+                self.caps["cart"] = False
+                return False
+            items, _ = await self.engine.cart_items(shop.sub)
+            if items:
+                log(f"店铺 {shop.sub}：购物车里已有 {[(i['vid'], i['name']) for i in items]}，下单时会自动移除",
+                    tag="preflight")
+            return True
+        ok &= all(await asyncio.gather(*[shop_check(s) for s in self.shops.values()]))
+
+        # 结算域名
+        t = time.perf_counter()
+        r = await self.engine.ping(LAUNCHPAD)
+        tl.mark("结算域名 checkout.booth.pm（含建连）", f"{r['status']} {r.get('http')} cf={r.get('cf')}", start=t)
+        if r.get("cf") or r["status"] in (0, 403, 503):
+            self.caps["checkout"] = False
+            log(f"结算域名的 HTTP 请求不被接受（status={r['status']} cf={r.get('cf')}）→ 结算改用浏览器页面",
+                tag="preflight")
+
+        if cfg.time_sync and not ntp_ok:
+            await self.time_sync_http()
+        if cfg.warmup_item:
+            await self.warmup_http()
+        if not self.caps["cart"]:
+            for shop in self.shops.values():
+                await self.ensure_shop_page(shop)
+        tl.print_table()
+        log(f"引擎=http  能力：加购={'HTTP' if self.caps['cart'] else '浏览器'}  "
+            f"结算={'HTTP' if self.caps['checkout'] and self.caps['token'] else '浏览器'}  "
+            f"令牌={'起跳页' if self.caps['token'] else '确认页'}；支付={cfg.payment_type} dry_run={cfg.dry_run}；"
+            f"预检{'通过' if ok else '未通过'}", tag="preflight")
+        return ok
+
+    async def warmup_http(self) -> None:
+        """用一件有货商品把 HTTP 链路完整演练一遍（不下单）：加购 → [购物车读取 ∥ 确认页 ∥ 令牌] → 移出。
+        同时验证 Cloudflare 是否接受 HTTP 引擎的请求，并打印全链路耗时。"""
+        tag = "warmup"
+        r = await self.engine.item(self.cfg.warmup_item)
+        d = r.get("data") or {}
+        picks = pick_variations(d, [])
+        if not picks:
+            log(f"预热商品 {self.cfg.warmup_item} 当前不可购买，跳过预热", tag=tag)
+            return
+        sub, uuid, vid = d["shop"]["subdomain"], d["shop"]["uuid"], picks[0]["id"]
+        m = await self.engine.page_meta(f"https://{sub}.booth.pm/items/{self.cfg.warmup_item}")
+        csrf = m.get("csrf")
+        if m.get("cf") or not csrf:
+            log(f"预热：店铺页 HTTP 请求异常 status={m['status']} cf={m.get('cf')}", tag=tag)
+            self.caps["cart"] = False
+            return
+        tl = Timeline("warmup")
+        tok = self.spawn(self.get_token()) if self.caps["token"] else None
+        t = time.perf_counter()
+        ca = await self.engine.cart_add(sub, vid, csrf, self.cfg.warmup_item)
+        tl.mark("加入购物车（HTTP）", f"{ca['status']} {ca.get('http')}", start=t)
+        if ca.get("cf") or not ca.get("ok"):
+            log(f"预热：HTTP 加购失败 status={ca['status']} cf={ca.get('cf')} → 加购改用浏览器", tag=tag)
+            self.caps["cart"] = False
+            return
+        t = time.perf_counter()
+
+        async def cart_read():
+            items, _ = await self.engine.cart_items(sub)
+            tl.mark("读取购物车（HTTP）", f"{len(items)} 件", start=t)
+            return items
+
+        async def s3():
+            s = await self.engine.step3(uuid, self.cfg.payment_type, csrf)
+            c = s["confirm"]
+            tl.mark("确认页数据 step3（HTTP）", f"{s['status']} 金额={c.get('amount')} 字段={len(c.get('pairs') or [])}",
+                    start=t)
+            return s
+        _, s = await asyncio.gather(cart_read(), s3())
+        if tok:
+            tr = await tok
+            tl.mark("reCAPTCHA 令牌（浏览器，并行）", "✔" if tr.get("ok") else f"✘ {tr.get('err')}",
+                    start=tr["t0"], at=tr["t1"])
+        if s.get("cf"):
+            self.caps["checkout"] = False
+            log("预热：结算 HTTP 请求被 Cloudflare 拦截 → 结算改用浏览器页面", tag=tag)
+        elif not s["confirm"].get("ok"):
+            self.caps["checkout"] = False
+            p = LOG_DIR / f"{time.strftime('%H%M%S')}-warmup-step3.html"
+            p.write_text(s["resp"].text if s.get("resp") is not None else "", encoding="utf-8")
+            log(f"预热：HTTP step3 没有拿到确认页（{s['status']} {s.get('location')}），快照 {p.name} → 结算改用浏览器",
+                tag=tag)
+        else:
+            c = s["confirm"]
+            if c.get("site_key") not in (None, RECAPTCHA_SITE_KEY) or c.get("rc_action") not in (None, RECAPTCHA_ACTION):
+                log(f"⚠ 确认页的 reCAPTCHA 参数变了：{c.get('site_key')} {c.get('rc_action')} → 结算改用浏览器", tag=tag)
+                self.caps["checkout"] = False
+        t = time.perf_counter()
+        st = await self.engine.cart_set(sub, vid, 0, csrf)
+        tl.mark("移出购物车（HTTP）", str(st), start=t)
+        tl.print_table()
+        self.reports.append(tl.table())
+
+    async def ensure_shop_page(self, shop: Shop) -> None:
+        if shop.page and not shop.page.is_closed():
+            return
+        await self.engine.push_cookies(self.ctx)
+        first = next(s for s in self.items.values() if s.shop_sub == shop.sub)
+        shop.page = await self.ctx.new_page()
+        await shop.page.goto(f"https://{shop.sub}.booth.pm/items/{first.cfg.id}", wait_until="domcontentloaded")
+
+    async def get_token(self) -> dict:
+        t0 = time.perf_counter()
+        if not self.token_page or self.token_page.is_closed():
+            await self.open_token_page()
+        r = await recaptcha_token(self.token_page) if self.caps["token"] else {"ok": False, "err": "起跳页不可用"}
+        r["t0"], r["t1"] = t0, time.perf_counter()
+        return r
+
+    # ================================================================== HTTP 引擎：监控
+    def on_result(self, iid: int, r: dict, sent: float, recv: float) -> None:
+        d = r.get("data")
+        if not d:
+            return
+        touched = set()
+        for st in self.pending():
+            if st.cfg.id != iid or sent < st.latest_sent:
+                continue          # 比已处理的响应更早发出的请求（乱序返回），忽略
+            st.latest_sent = sent
+            summary = ",".join(f"{v['id']}:{v.get('status')}" for v in d.get("variations") or []
+                               if not st.cfg.variation_ids or v["id"] in st.cfg.variation_ids)
+            if summary != st.last_status:
+                log(f"商品 {st.cfg.id}{(' ' + st.cfg.label) if st.cfg.label else ''} 状态变化: "
+                    f"{st.last_status or '-'} → {summary}（请求发出 {wall_of(sent)}，耗时 {(recv - sent) * 1000:.0f}ms）",
+                    tag="poll")
+                st.last_status = summary
+            picks = pick_variations(d, st.cfg.variation_ids)
+            if self.drill_until and sent < self.drill_until:
+                picks = []        # 演练：解锁前一律当作未开售
+            if picks:
+                st.latest_pick = picks[0]
+                if st.pos is None:
+                    st.pos = Detection(iid, sent, recv, st.neg_sent, st.neg_recv, r.get("http", ""))
+                touched.add(st.shop_sub)
+            else:
+                st.latest_pick, st.pos = None, None
+                st.neg_sent, st.neg_recv = sent, recv
+        for sub in touched:
+            self.kick(self.shops[sub])
+
+    def kick(self, shop: Shop) -> None:
+        if shop.busy:
+            return
+        picks = [(st, st.latest_pick) for st in self.pending() if st.shop_sub == shop.sub and st.latest_pick]
+        if not picks:
+            return
+        dets = [st.pos for st, _ in picks if st.pos]
+        if not dets:
+            return
+        shop.busy = True
+        det = min(dets, key=lambda d: d.recv)
+        log(f"🚀 发现可购买: {[(s.cfg.id, v['id']) for s, v in picks]}", tag="poll")
+        self.spawn(self._purchase_entry(shop, picks, det))
+
+    async def _purchase_entry(self, shop: Shop, picks, det: Detection) -> None:
+        try:
+            await self.purchase_http(shop, picks, det)
+        except Exception as e:
+            log(f"下单流程异常: {e!r}", tag=f"buy:{shop.sub}")
+            await notify(self.cfg, f"✘ [{shop.sub}] 下单流程异常，请人工检查: {e!r}")
+        finally:
+            for st, _ in picks:
+                st.pos, st.latest_pick = None, None   # 失败重试要等新的「有货」响应
+            shop.busy = False
+            if not self.all_done():
+                self.kick(shop)   # 同店铺在这期间又有别的商品上架
+
+    async def keepalive_http(self) -> None:
+        """定时给结算域名、空闲的店铺域名发 HEAD，保持 TCP/TLS/HTTP2 连接一直是热的；
+        起跳页同时保持到结算域名和 google（reCAPTCHA）的连接。"""
+        ka = self.cfg.keepalive_seconds
+        while not self.all_done():
+            await asyncio.sleep(ka)
+            now = time.monotonic()
+            urls = [LAUNCHPAD] + [f"https://{s.sub}.booth.pm/robots.txt" for s in self.shops.values()
+                                  if now - self.engine.last_used.get(f"{s.sub}.booth.pm", 0) > ka]
+            rs = await asyncio.gather(*[self.engine.ping(u) for u in urls])
+            for u, r in zip(urls, rs):
+                if r.get("cf") and u == LAUNCHPAD and self.caps["checkout"]:
+                    self.caps["checkout"] = False
+                    log("⚠ 结算域名开始拦截 HTTP 请求 → 结算改用浏览器页面", tag="keepalive")
+            if self.token_page and not self.token_page.is_closed():
+                try:
+                    await self.token_page.evaluate(JS_KEEPALIVE_PAGE, RECAPTCHA_SRC)
+                except Exception:
+                    pass
+
+    # ================================================================== HTTP 引擎：下单
+    async def purchase_http(self, shop: Shop, picks: list[tuple[ItemState, dict]], det: Detection) -> None:
+        cfg, tag = self.cfg, f"buy:{shop.sub}"
+        tl = Timeline(tag, t0_perf=det.recv)
+        if self.drill_until:
+            tl.mark("（演练）模拟开售时刻", at=self.drill_until, quiet=True)
+        if det.neg_sent:
+            tl.mark("上一次「无货」轮询：发出", at=det.neg_sent, quiet=True)
+            tl.mark("上一次「无货」轮询：收到", at=det.neg_recv, start=det.neg_sent, quiet=True)
+        tl.mark("「有货」轮询：发出", at=det.sent, quiet=True)
+        tl.mark("发现有货（起点）", f"轮询 HTTP/{det.http[-3:] if det.http else '?'}", start=det.sent, at=det.recv)
+        if det.neg_sent:
+            log(f"检测窗口：上架发生在 {wall_of(det.neg_sent)} ~ {wall_of(det.recv)} 之间，"
+                f"最坏检测延迟 ≤ {(det.recv - det.neg_sent) * 1000:.0f}ms", tag=tag)
+        if self.drill_until:
+            log(f"（演练）模拟开售 → 发现有货：{(det.recv - self.drill_until) * 1000:.0f}ms", tag=tag)
+
+        async with shop.lock:
+            http_checkout = self.caps["checkout"] and self.caps["token"]
+            tok_task = self.spawn(self.get_token()) if http_checkout else None   # 令牌与加购/确认页并行
+
+            added: list[tuple[ItemState, dict]] = []
+            for st, v in picks:
+                if st.done:
+                    continue
+                st.attempts += 1
+                if await self.cart_add(shop, v["id"], st.cfg.id, tl):
+                    added.append((st, v))
+            if not added:
+                tl.print_table()
+                return
+            expected = {str(v["id"]): 1 for _, v in added}
+            expected_total = sum(int(v.get("price") or 0) for _, v in added) or None
+            names = ", ".join(str(s.cfg.id) for s, _ in added)
+            ensure_task = self.spawn(self.cart_ensure(shop, expected, tl))
+
+            if http_checkout:
+                res = await self.checkout_http(shop, ensure_task, tok_task, expected, expected_total, tl)
+            else:
+                res = await self.checkout_browser(shop, ensure_task, expected, expected_total, tl, "配置/预检决定")
+
+        log(f"结算结果 {res.status} 金额={res.amount} {res.detail}", tag=tag)
+        self.results.append(res)
+        if res.status in (SUCCESS, READY, NEED_COBAN, NEED_3DS, NEED_HUMAN, ABORTED, CART_EMPTY):
+            for s, _ in added:
+                s.done = True
+        if self.drill and res.status == READY:
+            t = time.perf_counter()
+            sts = await asyncio.gather(*[self.engine.cart_set(shop.sub, v["id"], 0, shop.csrf) for _, v in added])
+            tl.mark("（演练）移出购物车", str(sts), start=t)
+        tl.print_table()
+        self.reports.append(tl.table())
+        tl.save()
+        if res.status != SUCCESS and not self.drill:
+            beep()
+        await notify(cfg, f"{STATUS_MSG.get(res.status, res.status)} [{shop.sub}] 商品 {names} 金额 {res.amount}\n"
+                          f"{res.detail}\n{res.url}")
+
+    async def cart_add(self, shop: Shop, vid: int, item_id: int, tl: Timeline) -> bool:
+        if not self.caps["cart"]:
+            await self.ensure_shop_page(shop)
+            t = time.perf_counter()
+            ok = await self.add_to_cart(shop, vid, tl.name, verify=False)
+            tl.mark(f"加入购物车（浏览器）vid={vid}", "✔" if ok else "✘", start=t)
+            await self.engine.refresh_cookies(self.ctx)
+            return ok
+        for attempt in range(2):
+            t = time.perf_counter()
+            r = await self.engine.cart_add(shop.sub, vid, shop.csrf or "", item_id)
+            tl.mark(f"加入购物车（HTTP）vid={vid}", f"{r['status']} {r.get('http', '')} {(r.get('location') or '')[:50]}"
+                    f"{' cf=' + str(r['cf']) if r.get('cf') else ''}{' ' + r['error'][:60] if r.get('error') else ''}",
+                    start=t)
+            if r.get("ok"):
+                return True
+            if r.get("cf"):
+                log("加入购物车被 Cloudflare 拦截 → 改用浏览器（如有验证请在 Chrome 中完成）", tag=tl.name)
+                self.caps["cart"] = False
+                return await self.cart_add(shop, vid, item_id, tl)
+            if (r.get("location") or "").startswith("https://accounts"):
+                log("加入购物车被重定向到登录页：登录已失效", tag=tl.name)
+                return False
+            if r["status"] == 422:     # CSRF 失效：重新读取一次
+                m = await self.engine.page_meta(f"https://{shop.sub}.booth.pm/items/{item_id}")
+                shop.csrf = m.get("csrf") or shop.csrf
+                continue
+            if r["status"] == 0:       # 网络错误：重发一次（重复加购会被购物车检查修正为 1 件）
+                continue
+            return False
+        return False
+
+    async def cart_ensure(self, shop: Shop, expected: dict, tl: Timeline) -> dict:
+        t = time.perf_counter()
+        if not self.caps["cart"] and shop.page:
+            res = await shop.page.evaluate(JS_CART_ENSURE, {"expected": expected})
+        else:
+            res = await self.engine.cart_ensure(shop.sub, expected, shop.csrf or "")
+        tl.mark("购物车检查/清理", f"原有={[(i['vid'], i['qty']) for i in res['before']]} "
+                f"修正后={[(i['vid'], i['qty']) for i in res['after']]}", start=t)
+        return res
+
+    @staticmethod
+    def _ensure_verdict(res: dict, expected: dict) -> str:
+        if not res["clean"]:
+            missing = [v for v in expected if v not in {str(i["vid"]) for i in res["after"]}]
+            why = f"（{missing} 不在购物车：可能已被抢走）" if missing else ""
+            return f"abort: 购物车与预期不符 {res['after']}（预期 {expected}）{why}"
+        return "refresh" if res["changed"] else "ok"
+
+    async def checkout_http(self, shop: Shop, ensure_task, tok_task, expected, expected_total,
+                            tl: Timeline) -> CheckoutResult:
+        cfg, tag = self.cfg, tl.name
+
+        async def step3(label: str) -> tuple[dict, CheckoutResult | None, str | None]:
+            t = time.perf_counter()
+            s = await self.engine.step3(shop.uuid, cfg.payment_type, shop.csrf or "")
+            c = s["confirm"]
+            tl.mark(label, f"{s['status']} {s.get('http', '')} 金额={c.get('amount')} 字段={len(c.get('pairs') or [])}"
+                    f"{' cf=' + str(s['cf']) if s.get('cf') else ''}", start=t)
+            if s.get("cf"):
+                self.caps["checkout"] = False
+                return s, None, "确认页请求被 Cloudflare 拦截"
+            if s["status"] in (301, 302, 303):
+                k = classify(s.get("location") or "")
+                if k == CART_EMPTY:
+                    return s, CheckoutResult(CART_EMPTY, s["location"], "确认页跳回购物车（可能已售罄）"), None
+                if k == NEED_LOGIN:
+                    return s, CheckoutResult(NEED_LOGIN, s["location"], "结算需要重新登录"), None
+                return s, None, f"确认页被重定向到 {s.get('location')}"
+            if not c.get("ok"):
+                p = LOG_DIR / f"{time.strftime('%H%M%S')}-http-step3.html"
+                try:
+                    p.write_text(s["resp"].text if s.get("resp") is not None else "", encoding="utf-8")
+                except OSError:
+                    pass
+                return s, None, f"确认页没有订单表单（{s['status']}），快照 {p.name}"
+            if c.get("site_key") not in (None, RECAPTCHA_SITE_KEY) or c.get("rc_action") not in (None, RECAPTCHA_ACTION):
+                return s, None, f"reCAPTCHA 参数变化 {c.get('site_key')} {c.get('rc_action')}"
+            return s, None, None
+
+        s, res, why = await step3("确认页数据 step3（HTTP）")
+        if res:
+            return res
+        if why:
+            return await self.checkout_browser(shop, ensure_task, expected, expected_total, tl, why)
+        ens = await ensure_task
+        verdict = self._ensure_verdict(ens, expected)
+        if verdict.startswith("abort"):
+            return CheckoutResult(ABORTED, "", verdict)
+        if verdict == "refresh":
+            s, res, why = await step3("确认页数据（购物车修正后刷新）")
+            if res:
+                return res
+            if why:
+                return await self.checkout_browser(shop, ensure_task, expected, expected_total, tl, why)
+        conf = s["confirm"]
+        amount = conf.get("amount")
+        bad = _amount_bad(amount, expected_total, cfg)
+        tl.mark("金额校验", f"{amount} 円（商品合计 {expected_total}）{' ✘ ' + bad if bad else ' ✔'}", quiet=bool(bad))
+        if bad:
+            return CheckoutResult(ABORTED, "", bad, amount=amount)
+
+        tok = await tok_task
+        tl.mark("reCAPTCHA 令牌（浏览器，并行）", "✔" if tok.get("ok") else f"✘ {tok.get('err')}",
+                start=tok["t0"], at=tok["t1"])
+        if cfg.dry_run or not cfg.auto_click_create:
+            if not self.drill:
+                self.spawn(self.show_confirm_page(shop))
+            st = READY if cfg.dry_run else NEED_HUMAN
+            return CheckoutResult(st, f"{CHECKOUT}/checkout/step3",
+                                  f"{'dry-run' if cfg.dry_run else '等待人工确认'}：确认页数据（{len(conf['pairs'])} 个字段）"
+                                  f"和令牌已就绪，未提交{'；浏览器中打开了确认页' if not self.drill else ''}", amount=amount)
+        if not tok.get("ok"):
+            return await self.checkout_browser(shop, ensure_task, expected, expected_total, tl,
+                                               f"令牌生成失败 {tok.get('err')}")
+
+        pairs = [(k, v) for k, v in conf["pairs"] if k != "g-recaptcha-response"] + \
+                [("g-recaptcha-response", tok["token"])]
+        log(f"提交订单（HTTP，金额 {amount} 円；只提交一次）", tag=tag)
+        t = time.perf_counter()
+        cr = await self.engine.create(conf["action"], pairs)
+        loc = cr.get("location") or ""
+        tl.mark("提交订单 create（HTTP）", f"{cr['status']} → {loc[:70]}{' cf=' + str(cr['cf']) if cr.get('cf') else ''}"
+                f"{' ' + cr['error'][:60] if cr.get('error') else ''}", start=t)
+
+        # ---- 解读结果（只有确定「没有成交」时才允许改用浏览器再试）
+        if cr.get("cf"):
+            self.caps["checkout"] = False
+            return await self.checkout_browser(shop, ensure_task, expected, expected_total, tl,
+                                               "提交被 Cloudflare 拦截（请求未到达 BOOTH，未成交）")
+        if cr["status"] in (301, 302, 303) and loc:
+            k = classify(loc)
+            host, path = urlparse(loc).netloc, urlparse(loc).path
+            if k in (NEED_COBAN, NEED_3DS):
+                await self.open_in_browser(loc, tl, "支付页")
+                return CheckoutResult(k, loc, "订单已提交（HTTP），请在浏览器中完成支付确认", amount=amount)
+            if host == "checkout.booth.pm" and path.startswith("/checkout/step"):
+                return await self.checkout_browser(shop, ensure_task, expected, expected_total, tl,
+                                                   "提交后被退回结算步骤（服务器拒绝，未成交）")
+            if k == CART_EMPTY:
+                await self.open_in_browser(loc, tl, "购物车")
+                return CheckoutResult(FAILED, loc, "提交后回到购物车（可能已售罄或支付失败），请检查", amount=amount)
+            await self.open_in_browser(loc, tl, "结果页")
+            ok = any(x in path for x in ("complete", "thank", "orders"))
+            return CheckoutResult(SUCCESS if ok else NEED_HUMAN, loc, "提交后跳转到此页面，请确认", amount=amount)
+        if cr["status"] == 200 and cr.get("resp") is not None and parse_ok(cr["resp"].text):
+            return await self.checkout_browser(shop, ensure_task, expected, expected_total, tl,
+                                               "提交后仍是确认页（校验未通过，未成交）")
+        if cr["status"] in (403, 422):
+            return await self.checkout_browser(shop, ensure_task, expected, expected_total, tl,
+                                               f"提交被拒绝 {cr['status']}（令牌/CSRF 校验失败，未成交）")
+        # 超时 / 5xx / 其它：结果不明确，绝不重试
+        await self.open_in_browser("https://accounts.booth.pm/orders", tl, "订单列表")
+        return CheckoutResult(NEED_HUMAN, loc, f"提交后结果不明确（status={cr['status']} {cr.get('error', '')}），"
+                                               f"请在订单列表确认是否成交（不会自动重试）", amount=amount)
+
+    async def checkout_browser(self, shop: Shop, ensure_task, expected, expected_total, tl: Timeline,
+                               reason: str) -> CheckoutResult:
+        log(f"改用浏览器结算：{reason}", tag=tl.name)
+        t = time.perf_counter()
+        await self.engine.push_cookies(self.ctx)
+        page = await self.ctx.new_page()
+
+        async def pre_create() -> str:
+            return self._ensure_verdict(await ensure_task, expected)
+        route = "skip_step2" if (self.cfg.route == "direct_step3" and not self.caps["token"]) else None
+        try:
+            res = await run_checkout(page, shop.uuid, self.cfg, tag=tl.name, route=route, pre_create=pre_create,
+                                     expected_total=expected_total, token=shop.csrf, fast=False)
+        except Exception as e:
+            await snapshot(page, "checkout-exception")
+            res = CheckoutResult(FAILED, page.url, f"浏览器结算异常: {e!r}")
+        tl.mark("浏览器结算", f"{res.status} {res.timings}", start=t)
+        if res.status not in (SUCCESS,):
+            try:
+                await page.bring_to_front()
+            except Exception:
+                pass
+        await self.engine.refresh_cookies(self.ctx)
+        return res
+
+    async def open_in_browser(self, url: str, tl: Timeline, what: str) -> None:
+        t = time.perf_counter()
+        try:
+            await self.engine.push_cookies(self.ctx)
+            p = await self.ctx.new_page()
+            await p.goto(url, wait_until="domcontentloaded", timeout=30000)
+            await p.bring_to_front()
+            tl.mark(f"浏览器打开{what}", p.url[:70], start=t)
+        except Exception as e:
+            tl.mark(f"浏览器打开{what}失败", repr(e)[:80], start=t)
+            log(f"请手动打开: {url}", tag=tl.name)
+
+    async def show_confirm_page(self, shop: Shop) -> None:
+        """dry-run / 人工确认：在浏览器里显示同一个确认页（关键路径之外）。"""
+        try:
+            await self.engine.push_cookies(self.ctx)
+            p = await self.ctx.new_page()
+            if await open_launchpad_page(p, timeout=10):
+                await post_nav(p, f"{CHECKOUT}/checkout/step3", step3_fields(shop.uuid, None, self.cfg.payment_type),
+                               token=shop.csrf)
+                await p.bring_to_front()
+        except Exception as e:
+            log(f"在浏览器中显示确认页失败（不影响结果）: {e!r}", tag=f"buy:{shop.sub}")
+
+    async def run_http(self) -> None:
+        cfg = self.cfg
+        targets = {s.cfg.id: s.shop_sub or None for s in self.pending()}
+        self.hmon = HttpMonitor(self.engine, interval=cfg.poll_interval, idle_interval=cfg.idle_poll_interval,
+                                max_rps=cfg.max_rps, timeout=cfg.poll_timeout, max_inflight=cfg.max_inflight,
+                                on_result=self.on_result)
+        n = len(targets)
+        eff = max(cfg.poll_interval, n / cfg.max_rps)
+        log(f"监控：{n} 个商品，每个每 {eff:.2f}s 一次（合计 ≈{n / eff:.1f} 次/秒，上限 {cfg.max_rps}），"
+            f"在途上限 {cfg.max_inflight}，超时 {cfg.poll_timeout}s；预计平均发现延迟 ≈ {eff / 2 * 1000:.0f}ms + 一次请求",
+            tag="main")
+        if self.drill:
+            self.drill_until = time.perf_counter() + self.drill
+            log(f"（演练）{self.drill:g}s 后模拟开售：{wall_of(self.drill_until)}", tag="main")
+        self.hmon.fast = bool(self.drill) or not cfg.window_start
+        self.hmon.start(targets)
+        ka = asyncio.create_task(self.keepalive_http())
+        announced = False
+        try:
+            while not self.all_done():
+                if cfg.window_start and not self.drill:
+                    now = self.clock.now()
+                    t_fast = cfg.window_start.timestamp() - cfg.lead_seconds
+                    in_win = now >= t_fast and (cfg.window_end is None or now <= cfg.window_end.timestamp())
+                    if in_win != self.hmon.fast:
+                        self.hmon.fast = in_win
+                        log("进入开售窗口：高频监控" if in_win else "开售窗口外：低频监控", tag="main")
+                    if not announced and not in_win and now < t_fast:
+                        announced = True
+                        log(f"等待到 {cfg.window_start:%Y-%m-%d %H:%M:%S} 前 {cfg.lead_seconds:.0f}s 开始高频监控"
+                            f"（已用 NTP 校准，偏差 {self.clock.offset * 1000:+.0f}ms）；在此之前每 "
+                            f"{cfg.idle_poll_interval:.0f}s 检查一次，连接持续保活", tag="main")
+                for iid in list(self.hmon.targets):
+                    if not any(s.cfg.id == iid for s in self.pending()):
+                        self.hmon.drop(iid)
+                await asyncio.sleep(0.2)
+        finally:
+            ka.cancel()
+            await self.hmon.stop()
+        if self.tasks:
+            await asyncio.gather(*self.tasks, return_exceptions=True)
+
+    # ================================================================== 浏览器引擎（原流程）
     async def preflight(self) -> bool:
         cfg = self.cfg
         self.monitor = await self.ctx.new_page()
@@ -132,7 +792,7 @@ class Bot:
             good = [s.sub for s in self.shops.values() if s.launch]
             log(f"direct_step3：起跳页就绪 {len(good)}/{len(self.shops)}，令牌来源="
                 f"{'结算页(预热)' if self.ck_token else '店铺页'}（失败时自动退回 skip_step2）", tag="preflight")
-        log(f"预检{'通过' if ok else '未通过'}；支付={cfg.payment_type} 路线={cfg.route} "
+        log(f"预检{'通过' if ok else '未通过'}；引擎=browser 支付={cfg.payment_type} 路线={cfg.route} "
             f"dry_run={cfg.dry_run}", tag="preflight")
         return ok
 
@@ -202,7 +862,6 @@ class Bot:
         log("预热完成：Cloudflare 放行有效，结算标签页已就绪", tag=tag)
         return True
 
-    # ------------------------------------------------------------------ cart
     async def add_to_cart(self, shop: Shop, vid: int, tag: str, verify: bool = True) -> bool:
         page = shop.page
         r = await page.evaluate(JS_CART_ADD, {"vid": vid})
@@ -240,18 +899,21 @@ class Bot:
         log(f"购物车校验 vid={vid}: {'✔' if ok else '✘ 不在购物车'}", tag=tag)
         return ok
 
-    # ------------------------------------------------------------------ purchase
-    async def purchase(self, shop: Shop, picks: list[tuple[ItemState, dict]]) -> None:
+    async def purchase(self, shop: Shop, picks: list[tuple[ItemState, dict]], t_detect: float) -> None:
         tag = f"buy:{shop.sub}"
+        tl = Timeline(tag, t0_perf=t_detect)
+        tl.mark("发现有货（起点）", at=t_detect, quiet=True)
         async with shop.lock:
             added: list[tuple[ItemState, dict]] = []
             for st, v in picks:
                 if st.done:
                     continue
                 st.attempts += 1
+                t = time.perf_counter()
                 # 快速路径：只看 POST 是否成功，购物车内容交给下面的并行检查
                 if await self.add_to_cart(shop, v["id"], tag, verify=False):
                     added.append((st, v))
+                tl.mark(f"加入购物车（浏览器）vid={v['id']}", start=t, quiet=True)
             if not added:
                 return
             expected = {str(v["id"]): 1 for _, v in added}
@@ -265,9 +927,7 @@ class Bot:
                 res = await ensure_task
                 log(f"购物车检查 {fmt_ms(res.get('ms'))} 原有={[(i['vid'], i['qty']) for i in res['before']]} "
                     f"修正后={[(i['vid'], i['qty']) for i in res['after']]}", tag=tag)
-                if not res["clean"]:
-                    return f"abort: 购物车与预期不符 {res['after']}（预期 {expected}）"
-                return "refresh" if res["changed"] else "ok"
+                return self._ensure_verdict(res, expected)
 
             token = None
             if self.warm_checkout and not self.warm_checkout.is_closed():
@@ -278,6 +938,7 @@ class Bot:
             else:
                 page = await self.ctx.new_page()
                 token = await self.token_for(shop)
+            t = time.perf_counter()
             try:
                 route = "skip_step2" if (self.cfg.route == "direct_step3" and shop.launch_bad
                                          and urlparse(page.url).netloc != "checkout.booth.pm") else None
@@ -288,36 +949,31 @@ class Bot:
                 log(f"结算异常: {e!r}", tag=tag)
                 await notify(self.cfg, f"✘ [{shop.sub}] 商品 {names} 结算异常，请人工检查: {e!r}")
                 return
+            for k, ms in (res.timings or {}).items():
+                if isinstance(ms, (int, float)) and not k.endswith("_ms"):
+                    tl.mark(f"结算：{k}", at=t + ms / 1000, quiet=True)
+            tl.mark("结算结束", res.status, start=t, quiet=True)
             log(f"结算结果 {res.status} 金额={res.amount} 耗时={res.timings} {res.detail}", tag=tag)
+            self.results.append(res)
+            tl.print_table()
+            self.reports.append(tl.table())
             if self.cfg.route == "direct_step3":   # 为下一次下单补一个起跳页（关键路径之后再做）
-                t = asyncio.create_task(self.open_launchpad(shop))
-                self.tasks.add(t)
-                t.add_done_callback(self.tasks.discard)
+                self.spawn(self.open_launchpad(shop))
             if res.status in (SUCCESS, READY, NEED_COBAN, NEED_3DS, NEED_HUMAN, ABORTED):
                 for s, _ in added:
                     s.done = True
             if res.status not in (SUCCESS,):
                 await page.bring_to_front()
                 beep()
-            msg = {
-                SUCCESS: "✔ 下单完成",
-                READY: "🧪 dry-run 已到最终确认页（未下单）",
-                NEED_COBAN: "💰 订单已提交，请在 Chrome 中完成 coban 支付确认",
-                NEED_3DS: "💳 订单已提交，请在 Chrome 中完成银行卡 3D 验证",
-                NEED_HUMAN: "👀 需要人工查看",
-                NEED_LOGIN: "🔑 结算需要重新登录",
-                ABORTED: "⛔ 已中止（购物车或金额异常，未下单）",
-                CART_EMPTY: "✘ 购物车为空（可能已被抢光）",
-                FAILED: "✘ 结算失败",
-            }.get(res.status, res.status)
-            await notify(self.cfg, f"{msg} [{shop.sub}] 商品 {names} 金额 {res.amount}\n{res.detail}\n{res.url}")
+            await notify(self.cfg, f"{STATUS_MSG.get(res.status, res.status)} [{shop.sub}] 商品 {names} "
+                                   f"金额 {res.amount}\n{res.detail}\n{res.url}")
 
-    # ------------------------------------------------------------------ monitor
     async def poll_once(self) -> None:
-        pending = [s for s in self.items.values() if not s.done and s.attempts < MAX_ATTEMPTS_PER_ITEM]
+        pending = self.pending()
         ids = sorted({s.cfg.id for s in pending})   # 同一商品的多个购买项只请求一次
         sub_of = {s.cfg.id: s.shop_sub for s in pending}
         rs = await asyncio.gather(*[self.fetch_item(i, sub_of.get(i)) for i in ids])
+        t_detect = time.perf_counter()
         by_id = dict(zip(ids, rs))
         found: dict[str, list] = defaultdict(list)
         for st in pending:
@@ -331,9 +987,12 @@ class Bot:
             summary = ",".join(f"{v['id']}:{v.get('status')}" for v in d.get("variations") or []
                                if not st.cfg.variation_ids or v["id"] in st.cfg.variation_ids)
             if summary != st.last_status:
-                log(f"商品 {st.cfg.id}{(' ' + st.cfg.label) if st.cfg.label else ''} 状态变化: {st.last_status or '-'} → {summary}", tag="poll")
+                log(f"商品 {st.cfg.id}{(' ' + st.cfg.label) if st.cfg.label else ''} 状态变化: "
+                    f"{st.last_status or '-'} → {summary}", tag="poll")
                 st.last_status = summary
             picks = pick_variations(d, st.cfg.variation_ids)
+            if self.drill_until and time.perf_counter() < self.drill_until:
+                picks = []
             if picks:
                 found[st.shop_sub].append((st, picks[0]))
         for sub, picks in found.items():
@@ -341,9 +1000,7 @@ class Bot:
             if shop.lock.locked():
                 continue
             log(f"🚀 发现可购买: {[(s.cfg.id, v['id']) for s, v in picks]}", tag="poll")
-            t = asyncio.create_task(self.purchase(shop, picks))
-            self.tasks.add(t)
-            t.add_done_callback(self.tasks.discard)
+            self.spawn(self.purchase(shop, picks, t_detect))
 
     async def fetch_item(self, item_id: int, sub: str | None) -> dict:
         """优先在店铺子域名的标签页里轮询（同源请求）：这样加入购物车要用的连接一直是热的。"""
@@ -358,8 +1015,7 @@ class Bot:
         return await fetch_json(self.monitor, f"https://booth.pm/ja/items/{item_id}.json")
 
     async def keepalive(self) -> None:
-        """开售窗口内定时给结算域名发一个极小的请求，保持 TCP/TLS/HTTP2 连接不被关闭，
-        避免开售时重新建立连接（握手要多花 1~2 个往返）。商品轮询本身会让店铺域名的连接保持热。"""
+        """定时给结算域名发一个极小的请求，保持 TCP/TLS/HTTP2 连接不被关闭。"""
         while not self.all_done():
             pages = [s.launch for s in self.shops.values() if s.launch and not s.launch.is_closed()]
             if self.warm_checkout and not self.warm_checkout.is_closed():
@@ -372,58 +1028,98 @@ class Bot:
                     pass
             await asyncio.sleep(self.cfg.keepalive_seconds)
 
-    def all_done(self) -> bool:
-        return all(s.done or s.attempts >= MAX_ATTEMPTS_PER_ITEM for s in self.items.values())
+    async def run_browser(self) -> None:
+        cfg = self.cfg
+        if self.drill:
+            self.drill_until = time.perf_counter() + self.drill
+        if cfg.window_start and not self.drill:
+            t_fast = cfg.window_start.timestamp() - cfg.lead_seconds
+            if self.clock.now() < t_fast:
+                log(f"等待到 {cfg.window_start:%Y-%m-%d %H:%M:%S} 前 {cfg.lead_seconds:.0f}s 开始高频轮询；"
+                    f"在此之前每 {cfg.idle_poll_interval:.0f}s 检查一次", tag="main")
+                while self.clock.now() < t_fast and not self.all_done():
+                    await self.poll_once()
+                    await asyncio.sleep(min(cfg.idle_poll_interval, max(0.0, t_fast - self.clock.now())))
+        ka = asyncio.create_task(self.keepalive())
+        n = 0
+        while not self.all_done():
+            in_window = cfg.window_end is None or self.clock.now() <= cfg.window_end.timestamp()
+            interval = max(0.5, cfg.poll_interval) if in_window else cfg.idle_poll_interval
+            t = time.perf_counter()
+            await self.poll_once()
+            n += 1
+            if n % 50 == 0:
+                log(f"已轮询 {n} 轮", tag="poll")
+            await asyncio.sleep(max(0.0, interval * random.uniform(0.85, 1.15) - (time.perf_counter() - t)))
+        ka.cancel()
+        if self.tasks:
+            await asyncio.gather(*self.tasks, return_exceptions=True)
 
+    # ================================================================== 入口
     async def run(self, assume_yes: bool = False) -> None:
         cfg = self.cfg
+        t_start = time.perf_counter()
+        log(f"启动：引擎={cfg.engine} dry_run={cfg.dry_run}{' 演练=' + str(self.drill) + 's' if self.drill else ''}",
+            tag="main")
         pw, browser, self.ctx = await connect(cfg.cdp_url)
+        log(f"已连接 Chrome（{(time.perf_counter() - t_start) * 1000:.0f}ms）", tag="main")
         try:
-            if not await self.preflight():
+            if cfg.engine == "http":
+                ok = await self.preflight_http()
+            else:
+                await self.time_sync()
+                ok = await self.preflight()
+            log(f"预检总耗时 {(time.perf_counter() - t_start) * 1000:.0f}ms", tag="main")
+            if not ok:
                 if assume_yes or input("预检未通过，仍然继续？(y/N) ").strip().lower() != "y":
                     return
-            await notify(cfg, f"BOOTH bot 已启动，监控 {len(self.items)} 个商品，dry_run={cfg.dry_run}")
-            if cfg.window_start:
-                t_fast = cfg.window_start.timestamp() - cfg.lead_seconds
-                if time.time() < t_fast:
-                    log(f"等待到 {cfg.window_start:%Y-%m-%d %H:%M:%S} 前 {cfg.lead_seconds:.0f}s 开始高频轮询；"
-                        f"在此之前每 {cfg.idle_poll_interval:.0f}s 检查一次", tag="main")
-                    while time.time() < t_fast and not self.all_done():
-                        await self.poll_once()
-                        await asyncio.sleep(min(cfg.idle_poll_interval, max(0.0, t_fast - time.time())))
-            ka = asyncio.create_task(self.keepalive())
-            n = 0
-            while not self.all_done():
-                in_window = cfg.window_end is None or time.time() <= cfg.window_end.timestamp()
-                interval = cfg.poll_interval if in_window else cfg.idle_poll_interval
-                t = time.perf_counter()
-                await self.poll_once()
-                n += 1
-                if n % 50 == 0:
-                    log(f"已轮询 {n} 轮", tag="poll")
-                await asyncio.sleep(max(0.0, interval * random.uniform(0.85, 1.15) - (time.perf_counter() - t)))
-            ka.cancel()
-            if self.tasks:
-                await asyncio.gather(*self.tasks, return_exceptions=True)
+            await notify(cfg, f"BOOTH bot 已启动，监控 {len(self.items)} 个商品，引擎={cfg.engine} dry_run={cfg.dry_run}")
+            if cfg.engine == "http":
+                await self.run_http()
+            else:
+                await self.run_browser()
+            if self.reports:
+                log("本次运行的链路耗时汇总：", tag="main")
+                for rep in self.reports:
+                    for line in rep.splitlines():
+                        log(line, tag="report")
             log("所有商品已处理完毕", tag="main")
             await notify(cfg, "BOOTH bot：所有商品已处理完毕")
         finally:
+            if self.engine:
+                await self.engine.close()
             await pw.stop()  # 只断开连接，不会关闭你的 Chrome
+
+
+def wall_of(perf: float) -> str:
+    return wall(time.time() - (time.perf_counter() - perf))
+
+
+def parse_ok(html: str) -> bool:
+    from booth.http_engine import parse_confirm
+    return bool(parse_confirm(html, CHECKOUT).get("ok"))
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="config.yaml")
     ap.add_argument("--live", action="store_true", help="真实下单（覆盖配置中的 dry_run）")
+    ap.add_argument("--engine", choices=["http", "browser"], help="覆盖配置中的 engine")
+    ap.add_argument("--drill", type=float, default=0.0, metavar="秒",
+                    help="演练：前 N 秒当作未开售，之后当作开售，测全链路耗时（强制 dry-run，商品需当前有货）")
     a = ap.parse_args()
     cfg = load_config(a.config)
-    if a.live:
+    if a.engine:
+        cfg.engine = a.engine
+    if a.live and not a.drill:
         cfg.dry_run = False
+    if a.drill:
+        cfg.dry_run = True
     if not cfg.items:
         sys.exit("config 里没有配置 items")
     if not cfg.dry_run:
-        log("⚠ LIVE 模式：将会真实点击「确认订单」", tag="main")
-    asyncio.run(Bot(cfg).run())
+        log("⚠ LIVE 模式：将会真实提交订单", tag="main")
+    asyncio.run(Bot(cfg, drill=a.drill).run())
 
 
 if __name__ == "__main__":

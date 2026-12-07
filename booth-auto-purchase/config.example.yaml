@@ -6,6 +6,16 @@ cdp_url: http://127.0.0.1:9222
 # true = 只走到最终确认页，不点击「确认订单」。正式抢购时改为 false 或用 --live
 dry_run: true
 
+# 引擎：
+#   http    （推荐）监控/加购/购物车检查/确认页/提交订单都走 HTTP/2 长连接，用你 Chrome 的登录 Cookie 和 UA；
+#           不打开商品页和结算页，不受页面卡顿/白屏影响。浏览器只用来生成 reCAPTCHA 令牌、显示支付页、兜底。
+#           任何一步被 Cloudflare 拦截都会自动改用浏览器。先用 python probe_http.py --item <ID> 确认能跑通。
+#   browser 全部在浏览器页面里完成（之前的方式）
+engine: http
+
+# 启动时用 NTP 校准本机时钟（不通时退回用 BOOTH 响应的 Date 头粗略校准）
+time_sync: true
+
 # 预热用的商品（任意店铺、有货、便宜的实体商品）。启动时会：加入购物车（如有 Cloudflare 验证，
 # 此时由你完成）→ 进入结算读取已保存地址 → 移出购物车 → 结算标签页保持打开。
 # 这样开售时既不会弹验证，又可以走最快的 direct_step3 路线。0 = 不预热
@@ -33,16 +43,23 @@ window:
   lead_seconds: 120          # 在 start 之前多少秒开始高频轮询
 
 polling:
-  interval: 1.0              # 窗口内每轮间隔（秒，最小 0.5）。每轮会并发请求所有商品。
-                             # 发现上架的平均延迟 ≈ 间隔/2 + 一次请求耗时；太小可能被限流
+  # 开售窗口内，每个商品每隔 interval 秒请求一次（最小 0.2）。请求不等上一次返回就发（同一条 HTTP/2 连接复用），
+  # 多个商品的节拍自动错开。实际间隔 = max(interval, 商品数 / max_rps)。
+  # 发现上架的平均延迟 ≈ 实际间隔/2 + 一次请求耗时（热连接约 80ms）
+  interval: 0.5
+  max_rps: 6                 # 所有商品合计每秒最多几次。用 python probe_ratelimit.py --item <ID> 测出上限后取一半左右
+  timeout: 3                 # 单次请求超时（秒）
+  max_inflight: 3            # 每个商品同时在途的请求上限
   idle_interval: 60          # 窗口外的间隔（秒，最小 10）
-  keepalive: 10              # 窗口内每隔几秒给结算域名发一个极小请求，保持连接（省掉开售时的握手）
+  keepalive: 10              # 每隔几秒给结算域名/空闲店铺域名发一个极小请求，保持连接一直是热的（省掉 1~2 个往返的握手）
+                             # 遇到 429/403 时会自动把间隔加倍 60 秒并报警
 
 checkout:
   # 可选值见 probe_checkout.py 输出：
   # pixivcoban（推荐，预先充值）/ ucc（银行卡，经 PayPal 3D 验证，需要人工）/
   # econtext（便利店）/ minna_no_ginko / pixivpay_paypal / rakutenpay_v2 / atone / atone_lite
   payment_type: pixivcoban
+  # 以下 route / fast_create 只用于 engine: browser 或 HTTP 被拦截后的浏览器兜底
   # 到达最终确认页的路线（用 probe_checkout.py 测试哪条可行、哪条最快）：
   #   standard     step1 → step2 → step3（与人工操作一致，最稳）
   #   skip_step2   step1 → step3

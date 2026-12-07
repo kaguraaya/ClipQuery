@@ -58,11 +58,16 @@ class Config:
     dry_run: bool
     auto_click_create: bool
     fast_create: bool              # 快速下单路线（需先用 probe_checkout.py --create --fast 真实验证）
-    keepalive_seconds: float       # 开售窗口内保持连接的间隔
+    keepalive_seconds: float       # 保持连接的间隔
     discord_webhook: str
     telegram_bot_token: str
     telegram_chat_id: str
     raw: dict
+    engine: str = "http"           # http = 监控/购物车/结算用 HTTP 长连接（浏览器只生成令牌和显示支付页）；browser = 全部在页面里
+    max_rps: float = 6.0           # 所有商品合计每秒最多请求几次（用 probe_ratelimit.py 测出的安全值）
+    poll_timeout: float = 3.0      # 单次轮询超时（秒）
+    max_inflight: int = 3          # 每个商品同时在途的轮询请求上限（不等上一次返回就发下一次）
+    time_sync: bool = True         # 启动时用 NTP 校准时间
 
 
 def _dt(v: Any) -> datetime | None:
@@ -101,7 +106,7 @@ def load_config(path: str | os.PathLike) -> Config:
         window_start=_dt(w.get("start")),
         window_end=_dt(w.get("end")),
         lead_seconds=float(w.get("lead_seconds", 120)),
-        poll_interval=max(0.5, float(poll.get("interval", 1.0))),
+        poll_interval=max(0.2, float(poll.get("interval", 0.5))),
         idle_poll_interval=max(10.0, float(poll.get("idle_interval", 60))),
         payment_type=co.get("payment_type", "pixivcoban"),
         route=co.get("route") or ("skip_step2" if co.get("skip_step2") else "direct_step3"),
@@ -110,7 +115,12 @@ def load_config(path: str | os.PathLike) -> Config:
         dry_run=bool(raw.get("dry_run", True)),
         auto_click_create=bool(co.get("auto_click_create", True)),
         fast_create=bool(co.get("fast_create", False)),
-        keepalive_seconds=float(poll.get("keepalive", 10)),
+        keepalive_seconds=max(3.0, float(poll.get("keepalive", 10))),
+        engine=str(raw.get("engine", "http")).lower(),
+        max_rps=min(20.0, max(0.5, float(poll.get("max_rps", 6)))),
+        poll_timeout=max(1.0, float(poll.get("timeout", 3))),
+        max_inflight=max(1, int(poll.get("max_inflight", 3))),
+        time_sync=bool(raw.get("time_sync", True)),
         discord_webhook=nt.get("discord_webhook", "") or "",
         telegram_bot_token=nt.get("telegram_bot_token", "") or "",
         telegram_chat_id=str(nt.get("telegram_chat_id", "") or ""),

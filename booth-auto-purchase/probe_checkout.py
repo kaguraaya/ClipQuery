@@ -136,52 +136,66 @@ async def main() -> None:
         ck_token = await page.evaluate("() => document.querySelector('meta[name=csrf-token]')?.content")
         e3 = {}
         routes = ("standard", "skip_step2", "direct_step3", "launchpad_ck", "launchpad_shop", "cross_origin")
+
+        async def one_run(route: str, i: int, page):
+            if route == "cross_origin":
+                # 在店铺页面上直接把表单提交到 checkout（不需要起跳页）
+                tmp = await ctx.new_page()
+                await tmp.goto(f"https://{sub}.booth.pm/items/{a.item}", wait_until="domcontentloaded")
+                t0 = asyncio.get_running_loop().time()
+                try:
+                    await post_nav(tmp, "https://checkout.booth.pm/checkout/step3",
+                                   step3_fields(uuid, None, cfg.payment_type), token=ck_token)
+                    okc = await tmp.query_selector("form.recaptcha-form") is not None
+                except Exception as e:
+                    okc = False
+                    log(f"cross_origin 异常 {e!r}", tag="probe")
+                ms = round((asyncio.get_running_loop().time() - t0) * 1000)
+                run = {"status": READY if okc else "FAILED", "timings": {"cross_step3": ms},
+                       "url": tmp.url.split("?")[0]}
+                await tmp.close()
+                return run
+            elif route.startswith("launchpad"):
+                # 预先打开的 checkout 域名轻量页 + 令牌，直接 POST step3
+                tmp = await ctx.new_page()
+                lp_ok = await open_launchpad_page(tmp)
+                lp_url = tmp.url if lp_ok else f"不可用（{tmp.url}）"
+                tok = ck_token if route == "launchpad_ck" else await shop.evaluate(
+                    "() => document.querySelector('meta[name=csrf-token]')?.content")
+                res = await run_checkout(tmp, uuid, replace(cfg, dry_run=True), tag=route, route="direct_step3",
+                                         expected_total=price or None, stop_before_create=True, token=tok,
+                                         fast=False)
+                fell_back = "step1" in (res.timings or {})
+                run = {"status": "FAILED(退回skip_step2)" if fell_back else res.status,
+                       "timings": res.timings, "amount": res.amount, "launchpad": lp_url,
+                       "url": res.url.split("?")[0]}
+                await tmp.close()
+                return run
+            else:
+                if route == "direct_step3" and "checkout.booth.pm" not in page.url:
+                    await page.goto(f"https://checkout.booth.pm/checkout/step1?uuid={uuid}",
+                                    wait_until="domcontentloaded")
+                res = await run_checkout(page, uuid, replace(cfg, dry_run=True), tag=route, route=route,
+                                         profile=profile, expected_total=price or None,
+                                         stop_before_create=True, fast=False)
+                st = res.status
+                if route == "direct_step3" and "step1" in (res.timings or {}):
+                    st = "FAILED(退回skip_step2)"
+                return {"status": st, "timings": res.timings, "amount": res.amount,
+                        "url": res.url.split("?")[0], "detail": res.detail[:160]}
+
         for route in routes:
             runs = []
             for i in range(a.repeat):
-                if route == "cross_origin":
-                    # 在店铺页面上直接把表单提交到 checkout（不需要起跳页）
-                    tmp = await ctx.new_page()
-                    await tmp.goto(f"https://{sub}.booth.pm/items/{a.item}", wait_until="domcontentloaded")
-                    t0 = asyncio.get_running_loop().time()
-                    try:
-                        await post_nav(tmp, "https://checkout.booth.pm/checkout/step3",
-                                       step3_fields(uuid, None, cfg.payment_type), token=ck_token)
-                        okc = await tmp.query_selector("form.recaptcha-form") is not None
-                    except Exception as e:
-                        okc = False
-                        log(f"cross_origin 异常 {e!r}", tag="probe")
-                    ms = round((asyncio.get_running_loop().time() - t0) * 1000)
-                    runs.append({"status": READY if okc else "FAILED", "timings": {"cross_step3": ms},
-                                 "url": tmp.url.split("?")[0]})
-                    await tmp.close()
-                elif route.startswith("launchpad"):
-                    # 预先打开的 checkout 域名轻量页 + 令牌，直接 POST step3
-                    tmp = await ctx.new_page()
-                    lp_ok = await open_launchpad_page(tmp)
-                    lp_url = tmp.url if lp_ok else f"不可用（{tmp.url}）"
-                    tok = ck_token if route == "launchpad_ck" else await shop.evaluate(
-                        "() => document.querySelector('meta[name=csrf-token]')?.content")
-                    res = await run_checkout(tmp, uuid, replace(cfg, dry_run=True), tag=route, route="direct_step3",
-                                             expected_total=price or None, stop_before_create=True, token=tok,
-                                             fast=False)
-                    fell_back = "step1" in (res.timings or {})
-                    runs.append({"status": "FAILED(退回skip_step2)" if fell_back else res.status,
-                                 "timings": res.timings, "amount": res.amount, "launchpad": lp_url,
-                                 "url": res.url.split("?")[0]})
-                    await tmp.close()
-                else:
-                    if route == "direct_step3" and "checkout.booth.pm" not in page.url:
-                        await page.goto(f"https://checkout.booth.pm/checkout/step1?uuid={uuid}",
-                                        wait_until="domcontentloaded")
-                    res = await run_checkout(page, uuid, replace(cfg, dry_run=True), tag=route, route=route,
-                                             profile=profile, expected_total=price or None,
-                                             stop_before_create=True, fast=False)
-                    st = res.status
-                    if route == "direct_step3" and "step1" in (res.timings or {}):
-                        st = "FAILED(退回skip_step2)"
-                    runs.append({"status": st, "timings": res.timings, "amount": res.amount,
-                                 "url": res.url.split("?")[0], "detail": res.detail[:160]})
+                # 每次单独计时和兜底：某一条路线卡住/页面崩溃不会拖垮整个测试
+                try:
+                    run = await asyncio.wait_for(one_run(route, i, page), timeout=45)
+                except Exception as e:
+                    run = {"status": f"ERROR {type(e).__name__}", "timings": None, "detail": repr(e)[:160]}
+                    log(f"E3 {route} #{i+1} 出错（继续下一项）: {e!r}", tag="probe")
+                    if page.is_closed():
+                        page = await ctx.new_page()
+                runs.append(run)
                 log(f"E3 {route} #{i+1}: {runs[-1]['status']} {runs[-1]['timings']}", tag="probe")
             e3[route] = runs
         rep["E3_routes"] = e3
@@ -220,7 +234,10 @@ async def main() -> None:
             real_fields = await page.evaluate(JS_CONFIRM_FIELDS)
         if rc.get("ok"):
             for i in range(a.repeat):
-                prep = await fast_prepare(lp, uuid, cfg.payment_type, ck_token)
+                try:
+                    prep = await asyncio.wait_for(fast_prepare(lp, uuid, cfg.payment_type, ck_token), timeout=30)
+                except Exception as e:
+                    prep = {"ok": False, "err": repr(e)[:120]}
                 names = [k for k, _ in prep.get("pairs", [])]
                 run = {"ok": prep.get("ok"), "err": prep.get("err"), "amount": prep.get("amount"),
                        "step3_ms": prep.get("step3Ms"), "token_ms": prep.get("tokenMs"),
