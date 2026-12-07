@@ -127,6 +127,7 @@ class Bot:
         self.results: list[CheckoutResult] = []
         self.http_wrote = False          # HTTP 引擎做过写操作（之后要把 Cookie 写回浏览器）
         self.egress_same: bool | None = None
+        self.watch_seconds = 330.0        # 锁单后观察支付页的时长（5 分钟时限 + 余量）
 
     def spawn(self, coro) -> asyncio.Task:
         t = asyncio.create_task(coro)
@@ -624,7 +625,7 @@ class Bot:
 
     async def watch_payment(self, page, tag: str, names: str) -> None:
         """锁单后观察支付页（最多约 5.5 分钟）：你在 App 里确认后页面会跳回 pixiv/BOOTH。"""
-        t_end = time.time() + 330
+        t_end = time.time() + self.watch_seconds
         while time.time() < t_end:
             await asyncio.sleep(1.0)
             try:

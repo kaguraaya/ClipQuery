@@ -311,6 +311,7 @@ async def run_case(name: str, mock: MockBooth, drill: float = 0.0, **over) -> st
     botmod.run_checkout = spy
     botmod.HTTP_TRANSPORT = transport_for(mock)
     bot = botmod.Bot(make_cfg(**over), drill=drill)
+    bot.watch_seconds = 1.5
     t0 = time.perf_counter()
     await asyncio.wait_for(bot.run(assume_yes=True), timeout=60)
     mock.elapsed = time.perf_counter() - t0
