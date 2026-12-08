@@ -27,7 +27,7 @@ func (e *Engine) dispatchLoop() {
 		case <-timer.C:
 		case <-e.outWake:
 		}
-		e.dispatchOnce(e.ctx)
+		e.safe("dispatch", func() { e.dispatchOnce(e.ctx) })
 		wait := 60 * time.Second
 		if n := e.Store.NextOutboxDue(e.ctx); !n.IsZero() {
 			if d := time.Until(n); d < wait {

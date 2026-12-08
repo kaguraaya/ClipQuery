@@ -93,7 +93,33 @@ func exeDir() string {
 	return filepath.Dir(exe)
 }
 
-func defaultDataDir() string { return filepath.Join(exeDir(), "data") }
+// defaultDataDir is <exe dir>\data (portable: the folder can be moved as a
+// whole). If that location is not writable (e.g. the exe sits in Program
+// Files), it falls back to the per-user local app data folder.
+func defaultDataDir() string {
+	d := filepath.Join(exeDir(), "data")
+	if writable(d) {
+		return d
+	}
+	if c, err := os.UserCacheDir(); err == nil { // %LocalAppData% on Windows
+		return filepath.Join(c, "xmonitor")
+	}
+	return d
+}
+
+func writable(dir string) bool {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return false
+	}
+	f, err := os.CreateTemp(dir, ".write-test-*")
+	if err != nil {
+		return false
+	}
+	name := f.Name()
+	f.Close()
+	os.Remove(name)
+	return true
+}
 
 type runOpts struct {
 	dataDir     string
@@ -194,6 +220,8 @@ func supervise(o runOpts, args []string) error {
 		}
 		done := make(chan error, 1)
 		go func() { done <- cmd.Wait() }()
+		stopWD := make(chan struct{})
+		go watchdog(o.listen, cmd, stopWD)
 		select {
 		case s := <-sig:
 			cmd.Process.Signal(s)
@@ -211,6 +239,7 @@ func supervise(o runOpts, args []string) error {
 				return errors.New("工作进程启动失败（端口被占用或数据目录不可用），请查看 data/logs")
 			}
 		}
+		close(stopWD)
 		first = false
 		now := time.Now()
 		restarts = append(restarts, now)
@@ -221,6 +250,45 @@ func supervise(o runOpts, args []string) error {
 			return errors.New("工作进程 10 分钟内崩溃超过 8 次，已停止自动重启，请查看 data/logs")
 		}
 		time.Sleep(time.Duration(len(restarts)) * 2 * time.Second)
+	}
+}
+
+// watchdog restarts a worker that is running but no longer working (e.g. a
+// deadlock): /healthz turns 503 when the scheduler stops ticking. Three
+// consecutive failures a minute apart, after a start-up grace period, kill
+// the child; the supervisor loop then restarts it like a crash.
+func watchdog(listen string, cmd *exec.Cmd, stop <-chan struct{}) {
+	c := &http.Client{Timeout: 10 * time.Second}
+	url := "http://" + displayAddr(listen) + "/healthz"
+	grace := time.NewTimer(90 * time.Second)
+	select {
+	case <-stop:
+		grace.Stop()
+		return
+	case <-grace.C:
+	}
+	tick := time.NewTicker(time.Minute)
+	defer tick.Stop()
+	fails := 0
+	for {
+		select {
+		case <-stop:
+			return
+		case <-tick.C:
+		}
+		ok := false
+		if resp, err := c.Get(url); err == nil {
+			ok = resp.StatusCode == http.StatusOK
+			resp.Body.Close()
+		}
+		if ok {
+			fails = 0
+			continue
+		}
+		if fails++; fails >= 3 {
+			cmd.Process.Kill()
+			return
+		}
 	}
 }
 
@@ -258,6 +326,20 @@ func serve(o runOpts, url string) error {
 		os.Exit(3)
 	}
 	eng := engine.New(st, box, log)
+	// The program folder was moved: re-point the login entry here so
+	// autostart keeps working (only when the old target no longer exists).
+	if platform.AutostartTargetMissing() {
+		if exe, err := os.Executable(); err == nil {
+			if err := platform.SetAutostart(true, exe, []string{"run", "--data-dir", o.dataDir, "--background"}); err == nil {
+				st.AddEvent(context.Background(), "info", "system", "程序位置已变化，已自动更新开机启动项")
+			}
+		}
+	}
+	// Development/testing only: point the Yahoo provider at a local fake.
+	if u := os.Getenv("XMONITOR_DEV_YAHOO_URL"); u != "" {
+		eng.SetYahooEndpoints(u, u)
+		log.Warn("using development Yahoo endpoint", "url", u)
+	}
 	if note := platform.LowerPriority(eng.Settings().EcoMode); note != "" {
 		log.Info("priority", "note", note)
 	}

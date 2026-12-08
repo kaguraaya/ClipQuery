@@ -14,6 +14,7 @@ import (
 
 	"xmonitor/internal/model"
 	"xmonitor/internal/notify"
+	"xmonitor/internal/platform"
 	"xmonitor/internal/provider"
 	"xmonitor/internal/provider/rsshub"
 	"xmonitor/internal/provider/yahoo"
@@ -45,6 +46,10 @@ type Engine struct {
 	started   time.Time
 	lastTick  time.Time
 	resumeGen int
+	gov       governor
+	// activeSince is when scheduling last (re)started: process start, manual
+	// un-pause or governor resume. Staleness alerts measure from here.
+	activeSince time.Time
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -87,6 +92,7 @@ func New(st *store.Store, box secret.Box, log *slog.Logger) *Engine {
 	e.yahoo.SetHTMLFallback(s.HTMLFallback)
 	e.rss = &rsshub.Provider{Client: httpc, Limiter: e.rLimit}
 	e.rss.SetBase(s.RSSHubURL)
+	e.gov.sampler = platform.NewLoadSampler().Sample
 	return e
 }
 
@@ -111,6 +117,9 @@ func (e *Engine) UpdateSettings(ctx context.Context, s Settings) error {
 	e.mu.Lock()
 	old := e.settings
 	e.settings = s
+	if old.Paused && !s.Paused {
+		e.activeSince = time.Now()
+	}
 	e.mu.Unlock()
 	e.yLimit.SetRate(s.YahooPerMin)
 	e.rLimit.SetRate(s.RSSHubPerMin)
@@ -131,6 +140,7 @@ func (e *Engine) UpdateSettings(ctx context.Context, s Settings) error {
 func (e *Engine) Start(parent context.Context) error {
 	e.ctx, e.cancel = context.WithCancel(parent)
 	e.started = time.Now()
+	e.activeSince = e.started
 	e.lastTick = time.Now()
 	rows, err := e.Store.ListTasks(e.ctx)
 	if err != nil {
@@ -154,10 +164,11 @@ func (e *Engine) Start(parent context.Context) error {
 	}
 	e.mu.Unlock()
 	e.Store.AddEvent(e.ctx, "info", "system", "服务已启动")
-	e.wg.Add(3)
+	e.wg.Add(4)
 	go e.schedulerLoop()
 	go e.dispatchLoop()
 	go e.healthLoop()
+	go e.governorLoop()
 	return nil
 }
 
@@ -323,6 +334,9 @@ func (e *Engine) dispatchDue(now time.Time) time.Duration {
 		if !st.row.Enabled || st.running {
 			continue
 		}
+		if e.gov.busy && !st.manual {
+			continue // held by the governor; resume reschedules everything
+		}
 		if !st.next.After(now) {
 			due = append(due, st)
 		} else if d := st.next.Sub(now); d < wait {
@@ -402,7 +416,8 @@ func (e *Engine) EstimateLoad(extra *model.Task) (yahooPerMin, rssPerMin float64
 	return estimate(tasks, s)
 }
 
-// reqCtx bounds one upstream request by the configured HTTP timeout.
+// reqCtx attaches the configured per-request timeout; providers apply it
+// after waiting for the rate limiter (see provider.WithRequestTimeout).
 func (e *Engine) reqCtx(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(ctx, time.Duration(e.Settings().HTTPTimeoutSec)*time.Second)
+	return provider.WithRequestTimeout(ctx, time.Duration(e.Settings().HTTPTimeoutSec)*time.Second), func() {}
 }

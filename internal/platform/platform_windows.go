@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"syscall"
 	"unsafe"
 
@@ -69,6 +70,25 @@ func AutostartEnabled() (bool, string) {
 	defer k.Close()
 	v, _, err := k.GetStringValue(appValue)
 	return err == nil && v != "", v
+}
+
+// AutostartTargetMissing reports whether the login entry exists but points
+// at an executable that is no longer there (the folder was moved).
+func AutostartTargetMissing() bool {
+	on, cmd := AutostartEnabled()
+	if !on {
+		return false
+	}
+	exe := cmd
+	if strings.HasPrefix(exe, `"`) {
+		if i := strings.Index(exe[1:], `"`); i >= 0 {
+			exe = exe[1 : i+1]
+		}
+	} else if i := strings.Index(exe, " "); i >= 0 {
+		exe = exe[:i]
+	}
+	_, err := os.Stat(exe)
+	return os.IsNotExist(err)
 }
 
 // SetAutostart adds/removes a per-user (no admin) login entry.

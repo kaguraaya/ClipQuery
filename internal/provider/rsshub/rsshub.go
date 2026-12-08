@@ -80,6 +80,8 @@ func (p *Provider) Fetch(ctx context.Context, r provider.Request) (*provider.Pag
 			return nil, err
 		}
 	}
+	ctx, cancel := provider.RequestContext(ctx)
+	defer cancel()
 	u := base + "/twitter/user/" + url.PathEscape(r.Query)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {

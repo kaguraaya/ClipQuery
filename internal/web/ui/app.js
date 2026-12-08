@@ -218,7 +218,11 @@ function updateChrome() {
   const srcWarn = (h.sources || []).some((s) => s.state === 'degraded');
   const d = $('#nav-health'); d.className = 'dot on ' + (srcBad ? 'bad' : srcWarn ? 'warn' : '');
   S.paused = h.paused;
-  const pa = $('#pause-all'); pa.classList.toggle('paused', h.paused); $('.pa-text', pa).textContent = h.paused ? '已暂停全部 · 点击恢复' : '运行中 · 点击暂停全部';
+  const g = h.governor || {};
+  const pa = $('#pause-all'); pa.classList.toggle('paused', h.paused || g.busy);
+  $('.pa-text', pa).textContent = h.paused ? '已暂停全部 · 点击恢复' : g.busy ? '系统繁忙 · 已自动暂停' : '运行中 · 点击暂停全部';
+  pa.title = g.busy ? '原因：' + g.reason + '。系统空闲后会自动继续；点击可手动暂停全部。' : '';
+  const gs = $('#gov-status'); if (gs) gs.innerHTML = governorLine(g);
 }
 $('#pause-all').addEventListener('click', async () => {
   const to = !S.paused;
@@ -469,13 +473,13 @@ async function paintDrawerBody() {
     body.innerHTML = '<div class="skeleton"></div>';
     const data = await api('GET', `/api/posts?task=${t.id}&limit=30`);
     body.innerHTML = data.posts.length ? `<div class="posts">${data.posts.map((p) => postCard(p)).join('')}</div>
-      ${data.total > 30 ? `<div class="load-more"><a class="btn" href="#/posts?task=${t.id}">查看全部 ${data.total} 条</a></div>` : ''}` :
+      ${data.total > 30 ? `<div class="load-more"><a class="btn" href="#/posts?task=${t.id}">查看全部 ${data.total > 10000 ? '10000+' : data.total} 条</a></div>` : ''}` :
       `<div class="empty"><div class="ill">${icon('bell')}</div><h3>暂无命中</h3><p>任务运行后，符合条件的帖子会出现在这里。</p></div>`;
   } else {
     body.innerHTML = '<div class="skeleton"></div>';
     const { runs } = await api('GET', `/api/tasks/${t.id}/runs`);
     body.innerHTML = runs.length ? `<div class="card table-wrap"><table class="tbl"><thead><tr><th>时间</th><th>结果</th><th class="num">请求</th><th class="num">获取</th><th class="num">新帖</th><th class="num">命中</th><th class="num">耗时</th><th>说明</th></tr></thead><tbody>
-      ${runs.map((r) => `<tr><td class="mono">${esc(fmtTime(r.started_at, true))}</td><td>${statusPill({ ok: 'ok', degraded: 'degraded', error: 'failed', ended: 'ended' }[r.status] || r.status)}</td>
+      ${runs.map((r) => `<tr><td class="mono">${esc(fmtTime(r.started_at, true))}${r.repeats > 1 ? `<div class="muted small">~${esc(fmtTime(r.finished_at, true))} · 合并 ${r.repeats} 次</div>` : ''}</td><td>${statusPill({ ok: 'ok', degraded: 'degraded', error: 'failed', ended: 'ended' }[r.status] || r.status)}</td>
         <td class="num">${r.requests}</td><td class="num">${r.fetched}</td><td class="num">${r.new_posts}</td><td class="num">${r.matches}${r.queued ? ` <span class="muted small">(推 ${r.queued})</span>` : ''}</td>
         <td class="num">${((new Date(r.finished_at) - new Date(r.started_at)) / 1000).toFixed(1)}s</td>
         <td class="wrap small">${r.deep ? '<span class="tag">深度</span> ' : ''}${r.gap ? '<span class="tag warn">缺口</span> ' : ''}${r.lag_ms > 2000 ? `<span class="tag warn">滞后 ${(r.lag_ms / 1000).toFixed(0)}s</span> ` : ''}${esc([r.note, r.error].filter(Boolean).join('；'))}</td></tr>`).join('')}
@@ -539,7 +543,8 @@ async function renderPosts(r) {
   $('#main').innerHTML = `
     <div class="page-head"><div><h1>消息历史</h1><p>所有命中的帖子都保存在本地数据库，可筛选与导出</p></div>
       <div class="head-actions"><button class="btn" id="toggle-img">${icon('image')}<span>${store.get('showImages', true) ? '隐藏图片' : '显示图片'}</span></button>
-      <button class="btn" data-export="csv">${icon('download')}导出 CSV</button><button class="btn" data-export="json">${icon('download')}JSON</button></div></div>
+      <button class="btn" data-export="csv">${icon('download')}导出 CSV</button><button class="btn" data-export="json">${icon('download')}JSON</button>
+      <button class="btn danger ghost" id="pf-delete" title="删除当前筛选条件下的消息">${icon('trash')}删除筛选结果</button></div></div>
     <div class="filters">
       <select class="select sm" id="pf-task"><option value="">全部任务</option>${opts.map((t) => `<option value="${t.id}" ${String(t.id) === String(PF.task) ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select>
       <div class="seg" id="pf-range">${[['24h', '24 小时'], ['7d', '7 天'], ['30d', '30 天'], ['all', '全部']].map(([k, l]) => `<button data-r="${k}" class="${PF.range === k ? 'on' : ''}">${l}</button>`).join('')}</div>
@@ -560,6 +565,14 @@ async function renderPosts(r) {
   $('#pf-range').onclick = (e) => { const b = e.target.closest('[data-r]'); if (!b) return; PF.range = b.dataset.r; $$('#pf-range button').forEach((x) => x.classList.toggle('on', x === b)); reload(); };
   $('#toggle-img').onclick = () => { store.set('showImages', !store.get('showImages', true)); renderPosts(); };
   $$('[data-export]').forEach((b) => { b.onclick = () => { location.href = '/api/export?format=' + b.dataset.export + '&' + postQuery(true); }; });
+  $('#pf-delete').onclick = async () => {
+    const span = { '24h': 864e5, '7d': 7 * 864e5, '30d': 30 * 864e5 }[PF.range];
+    const scope = { task_ids: PF.task ? [Number(PF.task)] : [], accounts: PF.account ? [PF.account] : [], q: PF.q.trim(),
+      from: span ? Math.floor((Date.now() - span) / 1000) : 0, source: PF.missing ? 'rsshub_only' : '' };
+    if (PF.source) { toast('“来源”筛选不支持批量删除，请改用其他条件', 'warn'); return; }
+    if (!scope.task_ids.length && !scope.accounts.length && !scope.q && !scope.from && !scope.source) { toast('请先设置筛选条件（不能一次删除全部消息）', 'warn'); return; }
+    if (await deleteFlow(scope, '删除筛选结果')) reload();
+  };
   loadPosts(false);
 }
 function postQuery(noPage) {
@@ -580,9 +593,10 @@ async function loadPosts(append) {
   const terms = PF.q ? [PF.q] : [];
   const html = data.posts.map((p) => postCard(p, { terms })).join('');
   if (append) list.insertAdjacentHTML('beforeend', html); else list.innerHTML = html || `<div class="empty"><div class="ill">${icon('search')}</div><h3>没有找到消息</h3><p>调整筛选条件，或等待任务运行后再来看看。</p></div>`;
-  $('#pf-count').textContent = `共 ${data.total} 条`;
+  const capped = data.total > 10000;
+  $('#pf-count').textContent = capped ? '超过 10000 条（可缩小筛选范围）' : `共 ${data.total} 条`;
   const shown = PF.offset + data.posts.length;
-  $('#post-more').innerHTML = shown < data.total ? `<button class="btn" id="more-btn">加载更多（剩余 ${data.total - shown}）</button>` : '';
+  $('#post-more').innerHTML = data.posts.length === 40 && (capped || shown < data.total) ? `<button class="btn" id="more-btn">加载更多${capped ? '' : `（剩余 ${data.total - shown}）`}</button>` : '';
   const mb = $('#more-btn'); if (mb) mb.onclick = () => { PF.offset = shown; loadPosts(true); };
 }
 
@@ -654,11 +668,15 @@ function paintHealth() {
       <div class="row" style="justify-content:space-between"><span>Yahoo 预计 <b>${load.toFixed(1)}</b> 次/分</span><span class="muted">预算 ${budget}</span></div>
       <div class="meter ${pct > 100 ? 'bad' : pct > 80 ? 'warn' : ''}"><i style="width:${pct}%"></i></div>
       <div class="muted small">按 Σ(60/间隔 × 查询数) + 深度复查摊销估算；超出预算时请求排队，不会擅自修改你的设定。</div>
+      ${h.capacity_per_min && load > h.capacity_per_min * 0.9 ? `<div class="callout warn" style="margin:10px 0 0">${icon('alert')}<span>按当前并发（${S.boot ? S.boot.settings.concurrency : ''}）和上游延迟，每分钟大约只能完成 ${Math.round(h.capacity_per_min)} 次请求，低于预计负载。任务会排队、实际间隔变长。可在“设置 → 采集与频率”调高并发，或放宽部分任务的间隔。</span></div>` : ''}
       <dl class="kv" style="margin-top:12px"><dt>RSSHub 预计</dt><dd>${h.load_rss_per_min.toFixed(1)} 次/分（预算 ${h.budget.rsshub}）</dd><dt>最近 1 小时请求</dt><dd>${h.requests_1h}</dd></dl></div>
     <div class="card card-pad"><h3>${icon('send')}推送健康</h3><dl class="kv">
       <dt>待发送</dt><dd>${ob.pending}</dd><dt>失败</dt><dd style="${ob.failed ? 'color:var(--bad)' : ''}">${ob.failed}</dd>
       <dt>24h 已送达</dt><dd>${ob.sent_24h}</dd><dt>最近成功</dt><dd>${ob.last_sent ? esc(rel(ob.last_sent)) : '—'}</dd>
       <dt>本次运行 成功/失败</dt><dd>${h.push_ok} / ${h.push_err}</dd></dl></div>
+    <div class="card card-pad"><h3>${icon('pause')}繁忙自动暂停<span style="flex:1"></span>${h.governor && h.governor.busy ? '<span class="status degraded">已暂停</span>' : h.governor && h.governor.enabled ? '<span class="status ok">监测中</span>' : '<span class="status idle">已关闭</span>'}</h3>
+      ${governorLine(h.governor)}<dl class="kv" style="margin-top:8px"><dt>本次运行自动暂停</dt><dd>${h.governor ? h.governor.pauses : 0} 次</dd></dl>
+      <div class="muted small" style="margin-top:6px"><a href="#/settings?s=busy">调整阈值</a></div></div>
     <div class="card card-pad"><h3>${icon('db')}服务进程</h3><dl class="kv">
       <dt>运行时长</dt><dd>${esc(h.uptime)}</dd><dt>内存（Go 运行时）</dt><dd>${h.mem_sys_mb.toFixed(1)} MB（堆 ${h.mem_heap_mb.toFixed(1)}）</dd>
       <dt>协程</dt><dd>${h.goroutines}</dd><dt>数据库</dt><dd>${h.db_size_mb.toFixed(2)} MB · ${h.counts.posts} 帖</dd>
@@ -679,13 +697,13 @@ async function renderSettings(r) {
   const sw = (k, label, hint) => `<div class="field"><label class="switch"><input type="checkbox" data-k="${k}" ${s[k] ? 'checked' : ''}><span class="track"></span><span>${label}</span></label>${hint ? `<span class="hint" style="padding-left:48px">${hint}</span>` : ''}</div>`;
   $('#main').innerHTML = `<div class="page-head"><div><h1>设置</h1><p>全局参数均为设计建议值，可按实际网络与需求调整</p></div></div>
     <div class="settings"><nav class="subnav" id="subnav">
-      <a href="#sec-targets" class="on">推送目标</a><a href="#sec-fetch">采集与频率</a><a href="#sec-backfill">补查策略</a><a href="#sec-rsshub">RSSHub</a><a href="#sec-alert">告警</a><a href="#sec-system">系统</a></nav>
+      <a href="#sec-targets" class="on">推送目标</a><a href="#sec-fetch">采集与频率</a><a href="#sec-backfill">补查策略</a><a href="#sec-rsshub">RSSHub</a><a href="#sec-alert">告警</a><a href="#sec-busy">繁忙暂停</a><a href="#sec-data">数据管理</a><a href="#sec-system">系统</a></nav>
     <div id="set-form">
       ${sec('targets', icon('key') + 'Server酱³ 推送目标', 'SendKey 在本机加密保存（' + esc(S.boot.platform.startsWith('windows') ? 'Windows DPAPI，仅当前用户可解密' : 'AES-GCM 本地密钥') + '），界面与日志中始终遮蔽。可添加多个目标，任务中按需选择。', `<div id="targets"></div><button class="btn" id="add-target">${icon('plus')}添加推送目标</button>
         <div class="muted small" style="margin-top:10px">获取 SendKey：<a href="https://sc3.ft07.com/" target="_blank" rel="noopener noreferrer">sc3.ft07.com</a> · Server酱³ 与 Turbo 版的 Key 不通用。</div>`)}
       ${sec('fetch', icon('radar') + '采集与频率', '每个任务的检索间隔在任务中单独设置；这里控制全局请求预算与并发。', `<div class="grid2">
         ${num('yahoo_per_min', 'Yahoo 请求预算', '超过预算的请求会排队等待，不会静默改变任务设定', 1, 600, '次 / 分钟')}
-        ${num('concurrency', '全局并发', '同时执行的任务数，低占用建议 1–2', 1, 8, '个')}
+        ${num('concurrency', '全局并发', '同时进行的检索数。检索主要是等待网络，CPU 占用很低；任务多时可适当调高', 1, 16, '个')}
         ${num('http_timeout_sec', 'HTTP 超时', '', 3, 60, '秒')}
         ${num('rsshub_per_min', 'RSSHub 请求预算', '', 1, 600, '次 / 分钟')}</div>
         ${sw('html_fallback', 'JSON 接口异常时使用 HTML 页面备用解析', '仅解析页面内嵌数据，不执行任何网页脚本')}`)}
@@ -704,15 +722,33 @@ async function renderSettings(r) {
         ${sw('daily_report', '发送每日运行报告', '')}
         <div class="field"><label>报告时间</label><input class="input" type="time" data-k="daily_report_at" value="${esc(s.daily_report_at)}" style="max-width:140px"></div>
         <div class="callout info">${icon('info')}<span>程序完全停止或电脑离线时无法自行告警；如需离线告警，可配合外部心跳监控访问 <code class="mono">/healthz</code>。</span></div>`)}
+      ${sec('busy', icon('pause') + '系统繁忙时自动暂停', '玩游戏、全屏或电脑负载很高时，暂停定时检索，把资源完全让给前台；系统恢复空闲并稳定一段时间后自动继续，并补查暂停期间的内容。已排队的推送照常发送，“立即运行”不受影响。', `
+        <div id="gov-status">${governorLine(S.health && S.health.governor)}</div>
+        ${sw('auto_pause', '启用自动暂停', '')}
+        ${sw('busy_fullscreen', '全屏游戏 / 全屏应用 / 演示模式时暂停', 'Windows 通知状态接口检测；全屏视频也会触发')}
+        <div class="grid2">
+          ${num('busy_cpu', '整机 CPU 占用高于', '0 表示不按 CPU 判断', 0, 100, '%')}
+          ${num('busy_mem_pct', '可用内存低于', '0 表示不按内存判断', 0, 50, '%')}
+          ${num('busy_hold_sec', '持续多久才暂停', '短暂峰值不会触发；全屏/指定程序最多 10 秒即暂停', 5, 600, '秒')}
+          ${num('calm_sec', '恢复空闲多久后继续', '避免在暂停与运行之间来回切换', 10, 1800, '秒')}</div>
+        <div class="field"><label>运行这些程序时暂停 <span class="opt">进程名，逗号或换行分隔，如 eldenring.exe</span></label>
+          <textarea class="input" rows="2" data-k="busy_apps" data-list="1" placeholder="eldenring.exe, obs64.exe">${esc((s.busy_apps || []).join(', '))}</textarea></div>`)}
+      ${sec('data', icon('db') + '数据管理', '查看占用、按任务/账号/时间等条件批量删除，或按建议清理。所有删除都需要你确认，只影响本程序自己的数据。', `
+        <div class="auth-box">
+          ${sw('auto_clean', '授权自动清理旧数据', '开启后，每 6 小时按下面的规则删除过旧的帖子命中记录（最近 7 天的数据永远不会被自动删除）。默认关闭。')}
+          <div class="grid2">${num('post_retention_days', '保留最近', '发布时间早于此的帖子会被清理', 7, 36500, '天')}${num('auto_clean_max_mb', '数据库大小上限', '0 = 不限；超出时从最旧的数据开始清理', 0, 1000000, 'MB')}</div>
+        </div>
+        <div id="data-panel"></div>`)}
       ${sec('system', icon('power') + '系统', '', `
         ${S.boot.autostartSupported ? `<div class="field"><label class="switch"><input type="checkbox" id="autostart" ${S.boot.autostart ? 'checked' : ''}><span class="track"></span><span>登录 Windows 时自动在后台启动</span></label><span class="hint" style="padding-left:48px">写入当前用户启动项，无需管理员权限；启动后仅驻留托盘，不打开浏览器。</span></div>` : `<div class="callout info">${icon('info')}<span>Linux 请使用 systemd 服务实现开机启动（见 README）。</span></div>`}
         ${sw('eco_mode', '效率模式（Windows 11 EcoQoS + 低于正常优先级）', '让系统优先调度前台应用，本程序只在空闲时间片运行；重启程序后生效')}
         ${sw('auto_open_browser', '手动启动时自动打开管理界面', '')}
-        <div class="grid2">${num('retention_days', '运行记录 / 日志保留', '', 1, 3650, '天')}${num('post_retention_days', '帖子保留', '0 = 长期保留', 0, 36500, '天')}</div>
+        <div class="grid2">${num('retention_days', '运行记录 / 日志保留', '运行记录、事件和已结束的推送记录', 1, 3650, '天')}</div>
         <div class="row" style="margin-top:4px"><button class="btn" id="backup-btn">${icon('db')}立即备份数据库</button><button class="btn danger" id="quit-btn">${icon('power')}退出后台服务</button></div>
         <div class="muted small" style="margin-top:10px">数据目录：<span class="mono">${esc(S.boot.dataDir)}</span> · 版本 ${esc(S.boot.version)} · ${esc(S.boot.platform)}</div>`)}
     </div></div>`;
   paintTargets();
+  loadDataPanel();
   const form = $('#set-form');
   const dirty = () => {
     if ($('#save-bar')) return;
@@ -732,7 +768,7 @@ async function renderSettings(r) {
 }
 async function saveSettings() {
   const s = { ...S.boot.settings };
-  $$('#set-form [data-k]').forEach((el) => { const k = el.dataset.k; s[k] = el.type === 'checkbox' ? el.checked : el.type === 'number' ? Number(el.value) : el.value.trim(); });
+  $$('#set-form [data-k]').forEach((el) => { const k = el.dataset.k; s[k] = el.dataset.list ? el.value.split(/[,，;\n]+/).map((x) => x.trim()).filter(Boolean) : el.type === 'checkbox' ? el.checked : el.type === 'number' ? Number(el.value) : el.value.trim(); });
   try { S.boot.settings = await api('PUT', '/api/settings', s); toast('设置已保存'); $('#save-bar') && $('#save-bar').remove(); }
   catch (e) { toast(e.message, 'bad', 5000); }
 }
@@ -783,6 +819,177 @@ function targetDialog(t) {
       if (fld) { fld.classList.add('invalid'); $('.err', fld).textContent = err.message; if (err.data.field === 'api_url') $('details', box).open = true; } else toast(err.message, 'bad');
     } finally { e.target.classList.remove('loading'); }
   };
+}
+
+// ---------- data management ----------
+const KIND_LABEL = { original: '原创', reply: '回复', quote: '引用', repost: '转发', unknown: '未知类型' };
+function fmtBytes(b) { if (!b) return '0 B'; const u = ['B', 'KB', 'MB', 'GB']; let i = 0; while (b >= 1024 && i < 3) { b /= 1024; i++; } return b.toFixed(i ? 1 : 0) + ' ' + u[i]; }
+function fmtDay(unix) { if (!unix) return '—'; const d = new Date(unix * 1000); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
+function scopeText(sc) {
+  const parts = [];
+  if (sc.task_ids && sc.task_ids.length) parts.push('任务：' + sc.task_ids.map((id) => (S.tasks.find((t) => t.id === id) || { name: '#' + id }).name).join('、'));
+  if (sc.accounts && sc.accounts.length) parts.push('账号：' + sc.accounts.map((a) => '@' + a.replace(/^@/, '')).join('、'));
+  if (sc.kinds && sc.kinds.length) parts.push('类型：' + sc.kinds.map((k) => KIND_LABEL[k] || k).join('、'));
+  if (sc.source === 'rsshub_only') parts.push('仅 RSSHub 发现（疑似漏帖）');
+  if (sc.q) parts.push('正文包含“' + sc.q + '”');
+  if (sc.from) parts.push('发布于 ' + fmtDay(sc.from) + ' 之后');
+  if (sc.to) parts.push('发布于 ' + fmtDay(sc.to) + ' 之前');
+  return parts.join('；');
+}
+// deleteFlow previews a scope, explains exactly what goes, and deletes only
+// after an explicit confirmation. Resolves to the delete result or null.
+async function deleteFlow(scope, title = '删除消息记录') {
+  let pv;
+  try { pv = await api('POST', '/api/data/preview', scope); } catch (e) { toast(e.message, 'bad'); return null; }
+  if (!pv.matches) { toast('没有符合条件的记录', 'warn'); return null; }
+  return new Promise((resolve) => {
+    const big = pv.matches >= 1000;
+    const box = openModal(`<div class="m-head"><h2>${icon('trash')}${esc(title)}</h2><button class="icon-btn" data-a="no" aria-label="关闭">${icon('x')}</button></div>
+      <div class="m-body">
+        <div class="callout warn">${icon('alert')}<span>删除只影响本程序数据库里的记录，不会删除电脑上的其他任何文件。删除后，近期帖子即使被再次检索到也不会重新出现或重复推送。</span></div>
+        <dl class="kv" style="margin-bottom:12px">
+          <dt>条件</dt><dd style="text-align:left">${esc(scopeText(scope))}</dd>
+          <dt>命中记录</dt><dd><b>${pv.matches.toLocaleString()}</b> 条${pv.truncated ? '以上' : ''}</dd>
+          <dt>随之删除的帖子</dt><dd>${pv.posts.toLocaleString()} 条 <span class="muted small">（其他任务仍命中的帖子会保留）</span></dd>
+          <dt>发布时间范围</dt><dd>${fmtDay(pv.oldest_at)} ~ ${fmtDay(pv.newest_at)}</dd>
+          <dt>约释放</dt><dd>${fmtBytes(pv.bytes)}</dd>
+          ${pv.pending ? `<dt>待发送推送</dt><dd style="color:var(--warn)">${pv.pending} 条将取消发送</dd>` : ''}
+        </dl>
+        <label class="check"><input type="checkbox" id="del-backup" ${big ? 'checked' : ''}>删除前先备份数据库（data\\backups）</label>
+      </div>
+      <div class="m-foot"><button class="btn" data-a="no">取消</button><button class="btn danger" data-a="yes">${icon('trash')}确认删除 ${pv.matches.toLocaleString()} 条</button></div>`);
+    S.confirmResolve = () => resolve(null);
+    box.addEventListener('click', async (e) => {
+      const a = e.target.closest('[data-a]'); if (!a) return;
+      if (a.dataset.a === 'no') { closeModal(); resolve(null); return; }
+      a.classList.add('loading'); a.disabled = true;
+      try {
+        const r = await api('POST', '/api/data/delete', { scope, backup: $('#del-backup').checked });
+        closeModal(); toast(`已删除 ${r.deleted.toLocaleString()} 条记录` + (r.backup ? `（已备份为 ${r.backup}）` : ''), 'ok', 5000); resolve(r);
+      } catch (err) { a.classList.remove('loading'); a.disabled = false; toast(err.message, 'bad', 6000); }
+    });
+  });
+}
+
+async function loadDataPanel() {
+  const el = $('#data-panel'); if (!el) return;
+  el.innerHTML = '<div class="skeleton"></div>';
+  if (!S.tasks.length) S.tasks = (await api('GET', '/api/tasks')).tasks;
+  let d;
+  try { d = await api('GET', '/api/data'); } catch (e) { el.innerHTML = `<div class="callout bad">${icon('alert')}<span>${esc(e.message)}</span></div>`; return; }
+  const st = d.storage;
+  const TL = { posts: '帖子正文', task_matches: '任务命中', observations: '检索观测（增量边界）', outbox: '推送记录', runs: '运行记录', events: '事件日志', tombstones: '删除标记', checkpoints: '检索进度' };
+  const total = st.tables.reduce((a, t) => a + t.bytes, 0) || 1;
+  const sized = st.tables.some((t) => t.bytes > 0);
+  el.innerHTML = `
+    <div class="data-sum">
+      <div><span class="k">数据库文件</span><b>${fmtBytes(st.file_bytes)}</b></div>
+      <div><span class="k">可回收空间</span><b>${fmtBytes(st.free_bytes)}</b></div>
+      <div><span class="k">WAL 日志</span><b>${fmtBytes(st.wal_bytes)}</b></div>
+      <div><span class="k">备份</span><b>${d.backups.length} 份 · ${fmtBytes(d.backups.reduce((a, b) => a + b.size, 0))}</b></div>
+    </div>
+    <table class="tbl compact"><thead><tr><th>类别</th><th class="num">条数</th>${sized ? '<th class="num">占用</th><th style="width:30%"></th>' : ''}</tr></thead><tbody>
+      ${st.tables.map((t) => `<tr><td>${esc(TL[t.name] || t.name)}</td><td class="num">${t.rows.toLocaleString()}</td>${sized ? `<td class="num">${fmtBytes(t.bytes)}</td><td><div class="meter" style="margin:4px 0"><i style="width:${(100 * t.bytes / total).toFixed(1)}%"></i></div></td>` : ''}</tr>`).join('')}
+    </tbody></table>
+
+    <h4 class="sub-h">${icon('check')}智能清理建议</h4>
+    <p class="desc">根据当前数据给出的建议。<b>不会自动执行</b>：勾选你同意的项目，确认后才会清理；每一项都只删除本程序数据库中的对应记录（备份文件仅限 data\\backups 中本程序创建的 xmonitor-*.db）。</p>
+    ${d.suggestions.length ? `<div class="sugg" id="sugg">${d.suggestions.map((s, i) => `<label class="sugg-item"><input type="checkbox" data-i="${i}" ${s.default ? 'checked' : ''}>
+        <div><b>${esc(s.title)}</b>${s.count ? ` <span class="tag">${s.count.toLocaleString()} 条</span>` : ''}${s.bytes ? ` <span class="tag">约 ${fmtBytes(s.bytes)}</span>` : ''}<div class="muted small">${esc(s.detail)}</div></div></label>`).join('')}</div>
+      <div class="row" style="margin-top:10px"><button class="btn primary" id="sugg-run">${icon('check')}清理所选项目</button></div>` : `<div class="callout info">${icon('info')}<span>暂时没有需要清理的内容，数据库状态良好。</span></div>`}
+
+    <h4 class="sub-h">${icon('filter')}按条件批量删除</h4>
+    <p class="desc">选择要删除的范围（条件之间为“且”），先预览影响范围再确认。也可以在“消息”页筛选后直接“删除筛选结果”。</p>
+    <div class="grid2">
+      <div class="field"><label>任务 <span class="opt">可多选，留空表示所有任务</span></label>
+        <div class="chk-list" id="dm-tasks">${S.tasks.map((t) => `<label class="check sm"><input type="checkbox" value="${t.id}">${esc(t.name)} <span class="muted small">${t.match_count}</span></label>`).join('') || '<span class="muted small">暂无任务</span>'}</div></div>
+      <div class="field"><label>帖子类型 <span class="opt">留空表示全部</span></label>
+        <div class="chk-list" id="dm-kinds">${Object.entries(KIND_LABEL).map(([k, l]) => `<label class="check sm"><input type="checkbox" value="${k}">${l}</label>`).join('')}</div></div>
+      <div class="field"><label>账号 <span class="opt">逗号分隔</span></label><input class="input" id="dm-accounts" placeholder="@foo, @bar"></div>
+      <div class="field"><label>正文包含</label><input class="input" id="dm-q" placeholder="关键词"></div>
+      <div class="field"><label>发布时间早于</label><div class="row"><input class="input" type="date" id="dm-to" style="max-width:180px">
+        <span class="seg" id="dm-quick">${[[30, '30 天前'], [90, '90 天前'], [180, '半年前'], [365, '一年前']].map(([n, l]) => `<button type="button" data-d="${n}">${l}</button>`).join('')}</span></div></div>
+      <div class="field"><label>发布时间晚于 <span class="opt">可选</span></label><input class="input" type="date" id="dm-from" style="max-width:180px"></div>
+    </div>
+    <label class="check sm" style="margin-bottom:10px"><input type="checkbox" id="dm-rssonly">仅 RSSHub 发现、Yahoo 未收录的帖子</label>
+    <div class="row"><button class="btn danger" id="dm-run">${icon('trash')}预览并删除…</button></div>
+
+    <h4 class="sub-h">${icon('clock')}记录类数据</h4>
+    <p class="desc">运行记录、事件日志和已结束的推送记录不影响帖子本身。</p>
+    <div class="row wrap">${[['runs', '运行记录'], ['events', '事件日志'], ['outbox', '已结束推送']].map(([k, l]) => `<span class="purge"><span>${l}</span><select class="select sm" data-pk="${k}"><option value="7">7 天前</option><option value="30" selected>30 天前</option><option value="0">全部</option></select><button class="btn sm" data-purge="${k}">清理</button></span>`).join('')}</div>
+
+    <h4 class="sub-h">${icon('db')}备份文件</h4>
+    ${d.backups.length ? `<table class="tbl compact"><thead><tr><th style="width:28px"><input type="checkbox" id="bk-all"></th><th>文件</th><th class="num">大小</th><th>时间</th></tr></thead><tbody>
+      ${d.backups.map((b) => `<tr><td><input type="checkbox" data-bk="${esc(b.name)}"></td><td class="mono small">${esc(b.name)}</td><td class="num">${fmtBytes(b.size)}</td><td class="small">${esc(fmtTime(b.mod_time))}</td></tr>`).join('')}</tbody></table>
+      <div class="row" style="margin-top:8px"><button class="btn sm danger" id="bk-del">${icon('trash')}删除所选备份</button><span class="muted small">只会删除列表中的文件</span></div>` : '<p class="muted small">还没有备份。</p>'}
+    <div class="row" style="margin-top:14px"><button class="btn" id="dm-backup">${icon('db')}立即备份</button>
+      <button class="btn" id="dm-compact" ${st.free_bytes < 1 << 20 ? 'disabled' : ''}>${icon('layers')}压缩数据库（回收 ${fmtBytes(st.free_bytes)}）</button></div>`;
+
+  const sugg = d.suggestions;
+  const runSel = $('#sugg-run');
+  if (runSel) runSel.onclick = async () => {
+    const chosen = $$('#sugg input:checked').map((c) => sugg[Number(c.dataset.i)]);
+    if (!chosen.length) { toast('请先勾选要清理的项目', 'warn'); return; }
+    const hasRows = chosen.some((s) => s.kind === 'delete');
+    if (!(await confirmDialog({ title: `清理 ${chosen.length} 个项目？`, body: chosen.map((s) => '· ' + s.title).join('\n') + (hasRows ? '\n\n包含帖子删除，执行前会自动备份数据库。' : ''), ok: '开始清理', danger: true }))) return;
+    runSel.classList.add('loading'); runSel.disabled = true;
+    let backedUp = false;
+    try {
+      for (const s of chosen) {
+        if (s.kind === 'sweep') await api('POST', '/api/data/sweep');
+        else if (s.kind === 'purge') await api('POST', '/api/data/purge', { kind: s.purge, days: s.days });
+        else if (s.kind === 'backups') await api('POST', '/api/data/backups/delete', { names: s.backups });
+        else if (s.kind === 'delete') { await api('POST', '/api/data/delete', { scope: s.scope, backup: !backedUp }); backedUp = true; }
+      }
+      if (chosen.some((s) => s.kind === 'compact')) await api('POST', '/api/data/compact');
+      toast('清理完成', 'ok');
+    } catch (e) { toast(e.message, 'bad', 6000); }
+    loadDataPanel();
+  };
+  $('#dm-quick').onclick = (e) => { const b = e.target.closest('[data-d]'); if (!b) return; const d0 = new Date(Date.now() - Number(b.dataset.d) * 864e5); $('#dm-to').value = d0.getFullYear() + '-' + pad(d0.getMonth() + 1) + '-' + pad(d0.getDate()); };
+  $('#dm-run').onclick = async () => {
+    const day = (v) => (v ? Math.floor(new Date(v + 'T00:00:00').getTime() / 1000) : 0);
+    const scope = {
+      task_ids: $$('#dm-tasks input:checked').map((c) => Number(c.value)),
+      kinds: $$('#dm-kinds input:checked').map((c) => c.value),
+      accounts: $('#dm-accounts').value.split(/[,，\s]+/).map((s) => s.trim().replace(/^@/, '')).filter(Boolean),
+      q: $('#dm-q').value.trim(), from: day($('#dm-from').value), to: day($('#dm-to').value),
+      source: $('#dm-rssonly').checked ? 'rsshub_only' : '',
+    };
+    if (!scope.task_ids.length && !scope.kinds.length && !scope.accounts.length && !scope.q && !scope.from && !scope.to && !scope.source) { toast('请至少选择一个条件（不能一次删除全部数据）', 'warn'); return; }
+    if (await deleteFlow(scope)) loadDataPanel();
+  };
+  $$('[data-purge]').forEach((b) => { b.onclick = async () => {
+    const k = b.dataset.purge, days = Number($(`[data-pk="${k}"]`).value);
+    const label = { runs: '运行记录', events: '事件日志', outbox: '已结束的推送记录' }[k];
+    if (!(await confirmDialog({ title: `清理${label}？`, body: days ? `删除 ${days} 天前的${label}。` : `删除全部${label}。`, ok: '清理', danger: true }))) return;
+    try { const r = await api('POST', '/api/data/purge', { kind: k, days }); toast(`已清理 ${r.deleted} 条`); loadDataPanel(); } catch (e) { toast(e.message, 'bad'); }
+  }; });
+  const all = $('#bk-all'); if (all) all.onchange = () => $$('[data-bk]').forEach((c) => { c.checked = all.checked; });
+  const bd = $('#bk-del');
+  if (bd) bd.onclick = async () => {
+    const names = $$('[data-bk]:checked').map((c) => c.dataset.bk);
+    if (!names.length) { toast('请先勾选备份', 'warn'); return; }
+    if (!(await confirmDialog({ title: `删除 ${names.length} 份备份？`, body: names.join('\n'), ok: '删除', danger: true }))) return;
+    const r = await api('POST', '/api/data/backups/delete', { names });
+    if (r.error) toast(r.error, 'bad', 6000); else toast(`已删除 ${r.deleted.length} 份备份`);
+    loadDataPanel();
+  };
+  $('#dm-backup').onclick = async (e) => { e.target.classList.add('loading'); try { const r = await api('POST', '/api/backup'); toast('备份完成：' + r.path, 'ok', 6000); } catch (err) { toast(err.message, 'bad'); } loadDataPanel(); };
+  $('#dm-compact').onclick = async (e) => {
+    if (!(await confirmDialog({ title: '压缩数据库？', body: '会重写数据库文件以回收空间，期间检索会短暂等待。需要与数据库大小相当的空闲磁盘空间。', ok: '压缩' }))) return;
+    e.target.classList.add('loading');
+    try { const r = await api('POST', '/api/data/compact'); toast(`已压缩：${fmtBytes(r.before)} → ${fmtBytes(r.after)}`); } catch (err) { toast(err.message, 'bad'); }
+    loadDataPanel();
+  };
+}
+
+function governorLine(g) {
+  if (!g) return '';
+  const sm = g.sample;
+  const now = sm ? `当前 CPU ${sm.cpu_pct.toFixed(0)}% · 可用内存 ${sm.mem_avail_pct.toFixed(0)}%（${sm.mem_avail_mb} MB）${sm.fullscreen_supported ? (sm.fullscreen ? ' · 检测到全屏' : ' · 无全屏应用') : ''}${sm.app ? ' · 运行中：' + sm.app : ''}` : '正在采样…';
+  const st = !g.enabled ? '已关闭' : g.busy ? `<b style="color:var(--warn)">已自动暂停</b>：${esc(g.reason)}（${esc(rel(g.since))}起）` : g.pending ? esc(g.pending) : '正常运行';
+  return `<div class="gov-line">${icon('radar')}<span>状态：${st}<br><span class="muted small">${esc(now)}</span></span></div>`;
 }
 
 // ---------- task wizard ----------

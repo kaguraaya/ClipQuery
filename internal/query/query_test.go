@@ -78,9 +78,19 @@ func TestYahooQueries(t *testing.T) {
 	tk.AllWords = []string{"直筆"}
 	tk.AnyWords = []string{"色紙", "BOOTH 通販"}
 	got := YahooQueries(tk)
-	want := []string{`id:a 直筆 (色紙 OR "BOOTH 通販")`, `id:b 直筆 (色紙 OR "BOOTH 通販")`}
+	want := []string{`(id:a OR id:b) 直筆 (色紙 OR "BOOTH 通販")`}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %q want %q", got, want)
+	}
+	tk.Accounts = []string{"z"}
+	if got := YahooQueries(tk); got[0] != `id:z 直筆 (色紙 OR "BOOTH 通販")` {
+		t.Fatalf("single account: %q", got)
+	}
+	tk.AllWords, tk.AnyWords = nil, nil
+	tk.Accounts = []string{"a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "b1"}
+	got = YahooQueries(tk)
+	if len(got) != 2 || got[1] != "(id:a9 OR id:b1)" {
+		t.Fatalf("batches: %q", got)
 	}
 	tk2 := base()
 	tk2.AnyWords = []string{"色紙"}

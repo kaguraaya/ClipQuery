@@ -72,6 +72,8 @@ func (p *Provider) do(ctx context.Context, u string, accept string) ([]byte, int
 			return nil, 0, 0, err
 		}
 	}
+	ctx, cancel := provider.RequestContext(ctx)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, 0, 0, err

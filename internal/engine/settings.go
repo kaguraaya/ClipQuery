@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"xmonitor/internal/provider/rsshub"
 	"xmonitor/internal/store"
@@ -33,12 +34,26 @@ type Settings struct {
 	Paused               bool   `json:"paused"`
 	EcoMode              bool   `json:"eco_mode"`
 	AutoOpenBrowser      bool   `json:"auto_open_browser"`
+
+	// Busy-system auto pause (see governor.go).
+	AutoPause      bool     `json:"auto_pause"`
+	BusyCPU        int      `json:"busy_cpu"`     // whole-system CPU % (0 = ignore)
+	BusyMemPct     int      `json:"busy_mem_pct"` // available memory below this % (0 = ignore)
+	BusyFullscreen bool     `json:"busy_fullscreen"`
+	BusyApps       []string `json:"busy_apps"`     // pause while any of these processes runs
+	BusyHoldSec    int      `json:"busy_hold_sec"` // condition must last this long before pausing
+	CalmSec        int      `json:"calm_sec"`      // and be gone this long before resuming
+
+	// Authorized automatic cleanup of old history (off by default).
+	// PostRetentionDays is the age limit; AutoCleanMaxMB an optional size cap.
+	AutoClean      bool `json:"auto_clean"`
+	AutoCleanMaxMB int  `json:"auto_clean_max_mb"`
 }
 
 // DefaultSettings returns the recommended defaults from the design spec.
 func DefaultSettings() Settings {
 	return Settings{
-		Concurrency:          2,
+		Concurrency:          4,
 		YahooPerMin:          60,
 		RSSHubPerMin:         30,
 		HTTPTimeoutSec:       10,
@@ -55,13 +70,21 @@ func DefaultSettings() Settings {
 		DailyReportAt:        "09:00",
 		EcoMode:              true,
 		AutoOpenBrowser:      true,
+		AutoPause:            true,
+		BusyCPU:              90,
+		BusyMemPct:           5,
+		BusyFullscreen:       true,
+		BusyApps:             []string{},
+		BusyHoldSec:          30,
+		CalmSec:              60,
+		PostRetentionDays:    90,
 	}
 }
 
 // Validate clamps and checks settings.
 func (s *Settings) Validate() error {
-	if s.Concurrency < 1 || s.Concurrency > 8 {
-		return fmt.Errorf("全局并发应在 1–8 之间")
+	if s.Concurrency < 1 || s.Concurrency > 16 {
+		return fmt.Errorf("全局并发应在 1–16 之间")
 	}
 	if s.YahooPerMin < 1 || s.YahooPerMin > 600 {
 		return fmt.Errorf("Yahoo 请求预算应在 1–600 次/分钟之间")
@@ -98,6 +121,31 @@ func (s *Settings) Validate() error {
 	if s.MissingGraceMin < 1 {
 		s.MissingGraceMin = 15
 	}
+	if s.BusyCPU != 0 && (s.BusyCPU < 50 || s.BusyCPU > 100) {
+		return fmt.Errorf("CPU 繁忙阈值应在 50–100%%（0 表示不检测）")
+	}
+	if s.BusyMemPct < 0 || s.BusyMemPct > 50 {
+		return fmt.Errorf("内存阈值应在 0–50%%")
+	}
+	if s.BusyHoldSec < 5 || s.BusyHoldSec > 600 || s.CalmSec < 10 || s.CalmSec > 1800 {
+		return fmt.Errorf("繁忙判定时长应在 5–600 秒，恢复等待应在 10–1800 秒")
+	}
+	var apps []string
+	for _, a := range s.BusyApps {
+		if a = strings.TrimSpace(a); a != "" && len(apps) < 50 {
+			apps = append(apps, a)
+		}
+	}
+	if apps == nil {
+		apps = []string{}
+	}
+	s.BusyApps = apps
+	if s.AutoClean && s.PostRetentionDays < 7 && s.AutoCleanMaxMB == 0 {
+		return fmt.Errorf("自动清理至少保留 7 天，或设置数据库大小上限")
+	}
+	if s.AutoCleanMaxMB != 0 && s.AutoCleanMaxMB < 50 {
+		return fmt.Errorf("数据库大小上限至少 50 MB")
+	}
 	return nil
 }
 
@@ -105,6 +153,13 @@ func loadSettings(ctx context.Context, st *store.Store) Settings {
 	s := DefaultSettings()
 	if raw := st.GetSetting(ctx, "app", ""); raw != "" {
 		_ = json.Unmarshal([]byte(raw), &s)
+		// Before auto_clean existed, post_retention_days > 0 meant "clean".
+		if !strings.Contains(raw, `"auto_clean"`) && strings.Contains(raw, `"post_retention_days"`) {
+			s.AutoClean = s.PostRetentionDays > 0
+			if s.PostRetentionDays == 0 {
+				s.PostRetentionDays = 90
+			}
+		}
 	}
 	if s.Validate() != nil {
 		return DefaultSettings()

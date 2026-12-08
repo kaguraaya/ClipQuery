@@ -19,6 +19,11 @@ func (e *Engine) runTask(ctx context.Context, row *store.TaskRow, forceDeep bool
 	start := time.Now()
 	run := &store.Run{TaskID: t.ID, StartedAt: start, LagMS: lag.Milliseconds()}
 	finish := func(status, errMsg string, hadNew bool) {
+		if e.ctx.Err() != nil {
+			// Shutting down: a run cut short by the stop is not a failure
+			// (and must not count towards alerts after the restart).
+			return
+		}
 		run.FinishedAt = time.Now()
 		run.Status = status
 		run.Error = errMsg
@@ -134,9 +139,21 @@ func (e *Engine) runTask(ctx context.Context, row *store.TaskRow, forceDeep bool
 			}
 		} else {
 			rssAge := time.Duration(s.RSSHubIntervalSec) * time.Second
+			rssSkipped := 0
+			defer func() {
+				if rssSkipped > 0 {
+					e.Log.Debug("rsshub budget full, skipped", "task", t.ID, "accounts", rssSkipped)
+				}
+			}()
 			for _, a := range t.Accounts {
 				if t.SourceMode == model.ModeRSSHub {
 					legs++
+				} else if !e.rLimit.Available() && !e.cache.fresh(qkeyRSS(a), rssAge) {
+					// Auxiliary source over budget: skip this account this
+					// round instead of holding a worker (which would delay
+					// every other task's Yahoo checks).
+					rssSkipped++
+					continue
 				}
 				res, shared := e.cache.do(qkeyRSS(a), rssAge, func() *fetchResult { return e.fetchRSS(ctx, a) })
 				if !shared {

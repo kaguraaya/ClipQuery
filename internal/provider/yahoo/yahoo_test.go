@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"xmonitor/internal/model"
 	"xmonitor/internal/provider"
@@ -119,4 +120,25 @@ func contains(s, sub string) bool {
 		}
 		return false
 	})()
+}
+
+// Waiting for the request budget longer than the per-request timeout must
+// not turn into a timeout error: the timeout starts after the limiter.
+func TestBudgetWaitIsNotATimeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"timeline":{"head":{},"entry":[]}}`))
+	}))
+	defer srv.Close()
+	lim := provider.NewLimiter(600) // one token per 100 ms once drained
+	for lim.Available() {
+		lim.Wait(context.Background())
+	}
+	p := New(srv.Client(), lim)
+	p.SetEndpoints(srv.URL, srv.URL)
+	ctx := provider.WithRequestTimeout(context.Background(), 30*time.Millisecond)
+	for i := 0; i < 3; i++ { // each waits ~100 ms for a token, > 30 ms timeout
+		if _, err := p.Fetch(ctx, provider.Request{Query: "x", Limit: 40}); err != nil {
+			t.Fatalf("fetch %d: %v", i, err)
+		}
+	}
 }

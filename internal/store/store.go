@@ -21,8 +21,9 @@ import (
 
 // Store wraps the database.
 type Store struct {
-	DB   *sql.DB
-	Path string
+	DB    *sql.DB
+	Path  string
+	cache cached
 }
 
 var migrations = []string{
@@ -151,6 +152,23 @@ var migrations = []string{
 	);
 	CREATE INDEX events_at ON events(at);
 	CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);`,
+	// v2: keep per-poll queries independent of database size.
+	//  - tasks.match_total is maintained on ingest/delete instead of a
+	//    COUNT over task_matches on every list.
+	//  - runs.repeats lets consecutive quiet runs share one row.
+	//  - obs_source drives "missing" queries from the (small) RSSHub set.
+	//  - runs_at serves the request-budget sums.
+	`ALTER TABLE tasks ADD COLUMN match_total INTEGER NOT NULL DEFAULT 0;
+	UPDATE tasks SET match_total = (SELECT COUNT(*) FROM task_matches m WHERE m.task_id = tasks.id);
+	ALTER TABLE runs ADD COLUMN repeats INTEGER NOT NULL DEFAULT 1;
+	CREATE INDEX obs_source ON observations(source);
+	CREATE INDEX runs_at ON runs(started_at);
+	CREATE TABLE tombstones (
+		task_id INTEGER NOT NULL,
+		post_id TEXT NOT NULL,
+		deleted_at INTEGER NOT NULL,
+		PRIMARY KEY (task_id, post_id)
+	) WITHOUT ROWID;`,
 }
 
 // Open opens (and migrates) the database at path.
@@ -174,6 +192,13 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+func fileSize(p string) int64 {
+	if fi, err := os.Stat(p); err == nil {
+		return fi.Size()
+	}
+	return 0
 }
 
 // Close closes the database.
@@ -272,7 +297,7 @@ type TaskRow struct {
 	OpenGaps        int        `json:"open_gaps"`
 }
 
-const taskCols = `t.id,t.name,t.enabled,t.config,t.rule_version,t.notify_since,t.created_at,t.updated_at,t.last_run_at,t.last_ok_at,t.last_new_at,t.last_status,t.last_error,t.consecutive_fail`
+const taskCols = `t.id,t.name,t.enabled,t.config,t.rule_version,t.notify_since,t.created_at,t.updated_at,t.last_run_at,t.last_ok_at,t.last_new_at,t.last_status,t.last_error,t.consecutive_fail,t.match_total`
 
 func scanTask(sc interface{ Scan(...any) error }) (*TaskRow, error) {
 	var r TaskRow
@@ -280,15 +305,20 @@ func scanTask(sc interface{ Scan(...any) error }) (*TaskRow, error) {
 	var en int
 	var ns, ca, ua int64
 	var lr, lo, ln sql.NullInt64
-	if err := sc.Scan(&r.ID, &r.Name, &en, &cfg, &r.RuleVersion, &ns, &ca, &ua, &lr, &lo, &ln, &r.LastStatus, &r.LastError, &r.ConsecutiveFail); err != nil {
+	if err := sc.Scan(&r.ID, &r.Name, &en, &cfg, &r.RuleVersion, &ns, &ca, &ua, &lr, &lo, &ln, &r.LastStatus, &r.LastError, &r.ConsecutiveFail, &r.MatchCount); err != nil {
 		return nil, err
 	}
-	id, name, rv := r.ID, r.Name, r.RuleVersion
+	id, name, rv, mc := r.ID, r.Name, r.RuleVersion, r.MatchCount
 	if err := json.Unmarshal([]byte(cfg), &r.Task); err != nil {
 		return nil, fmt.Errorf("task %d config: %w", id, err)
 	}
-	r.ID, r.Name, r.RuleVersion, r.Enabled = id, name, rv, en == 1
+	r.ID, r.Name, r.RuleVersion, r.Enabled, r.MatchCount = id, name, rv, en == 1, mc
 	r.Task.Fill()
+	// A damaged or hand-edited config must never make the scheduler spin
+	// (interval 0) or panic; clamp to the UI minimum.
+	if r.IntervalSec < model.MinIntervalSec {
+		r.IntervalSec = model.MinIntervalSec
+	}
 	r.NotifySince = time.Unix(ns, 0).UTC()
 	r.CreatedAt = time.Unix(ca, 0).UTC()
 	r.UpdatedAt = time.Unix(ua, 0).UTC()
@@ -315,21 +345,24 @@ func (s *Store) ListTasks(ctx context.Context) ([]*TaskRow, error) {
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	since := time.Now().Add(-24 * time.Hour).Unix()
-	cnt, err := s.DB.QueryContext(ctx, `SELECT task_id, COUNT(*), SUM(matched_at >= ?) FROM task_matches GROUP BY task_id`, since)
+	// Totals come from tasks.match_total; the 24 h figure is a range scan
+	// of the matched_at index, so its cost follows recent volume, not
+	// database size.
+	cnt, err := s.DB.QueryContext(ctx, `SELECT task_id, COUNT(*) FROM task_matches INDEXED BY matches_time WHERE matched_at >= ? GROUP BY task_id`,
+		time.Now().Add(-24*time.Hour).Unix())
 	if err != nil {
 		return nil, err
 	}
-	m := map[int64][2]int{}
+	m := map[int64]int{}
 	for cnt.Next() {
 		var id int64
-		var a, b int
-		cnt.Scan(&id, &a, &b)
-		m[id] = [2]int{a, b}
+		var n int
+		cnt.Scan(&id, &n)
+		m[id] = n
 	}
 	cnt.Close()
 	for _, r := range out {
-		r.MatchCount, r.Matches24h = m[r.ID][0], m[r.ID][1]
+		r.Matches24h = m[r.ID]
 	}
 	return out, nil
 }
@@ -340,8 +373,8 @@ func (s *Store) GetTask(ctx context.Context, id int64) (*TaskRow, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.DB.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(matched_at >= ?),0) FROM task_matches WHERE task_id=?`,
-		time.Now().Add(-24*time.Hour).Unix(), id).Scan(&r.MatchCount, &r.Matches24h)
+	s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_matches INDEXED BY matches_time WHERE matched_at >= ? AND task_id=?`,
+		time.Now().Add(-24*time.Hour).Unix(), id).Scan(&r.Matches24h)
 	return r, nil
 }
 
@@ -422,19 +455,23 @@ func (s *Store) SetTaskEnabled(ctx context.Context, id int64, en bool) error {
 	return err
 }
 
-// DeleteTask removes a task and its matches (posts are kept as history).
+// DeleteTask removes a task, its runs and its matches, and the posts no
+// other task matches. Deletion runs in small batches, so a large task never
+// holds the write lock for long.
 func (s *Store) DeleteTask(ctx context.Context, id int64) error {
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
+	if _, err := s.DeleteMatches(ctx, DeleteScope{TaskIDs: []int64{id}}); err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	for _, q := range []string{`DELETE FROM task_matches WHERE task_id=?`, `DELETE FROM runs WHERE task_id=?`, `DELETE FROM tasks WHERE id=?`} {
-		if _, err := tx.ExecContext(ctx, q, id); err != nil {
+	if err := s.batchDelete(ctx, `DELETE FROM runs WHERE id IN (SELECT id FROM runs WHERE task_id=? LIMIT ?)`, id); err != nil {
+		return err
+	}
+	for _, q := range []string{`DELETE FROM tombstones WHERE task_id=?`, `DELETE FROM tasks WHERE id=?`} {
+		if _, err := s.DB.ExecContext(ctx, q, id); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	s.invalidate()
+	return nil
 }
 
 // ReorderTasks sets the display order.

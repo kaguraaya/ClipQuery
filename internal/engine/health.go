@@ -8,6 +8,7 @@ import (
 	"sort"
 	"sync"
 	"time"
+	"xmonitor/internal/store"
 
 	"xmonitor/internal/model"
 	"xmonitor/internal/provider"
@@ -193,12 +194,11 @@ func (e *Engine) healthLoop() {
 			return
 		case <-tick.C:
 		}
-		e.checkAlerts(alerts)
-		if time.Since(lastCleanup) > 6*time.Hour {
-			s := e.Settings()
-			if err := e.Store.Cleanup(e.ctx, s.RetentionDays, s.PostRetentionDays); err != nil {
-				e.Log.Warn("cleanup", "err", err)
-			}
+		e.safe("alerts", func() { e.checkAlerts(alerts) })
+		e.safe("alerts-prune", func() { e.pruneAlerts(alerts) })
+		// Housekeeping waits while the computer is busy.
+		if time.Since(lastCleanup) > 6*time.Hour && !e.AutoPaused() {
+			e.safe("cleanup", e.housekeeping)
 			lastCleanup = time.Now()
 			runtime.GC()
 		}
@@ -231,7 +231,11 @@ func (e *Engine) checkAlerts(alerts map[string]*alertState) {
 	}
 
 	e.mu.Lock()
-	paused := e.settings.Paused
+	paused := e.settings.Paused || e.gov.busy
+	activeSince := e.activeSince
+	if e.gov.resumedAt.After(activeSince) {
+		activeSince = e.gov.resumedAt
+	}
 	var rows []struct {
 		id       int64
 		name     string
@@ -259,7 +263,11 @@ func (e *Engine) checkAlerts(alerts map[string]*alertState) {
 		}{r.ID, r.Name, r.IntervalSec, r.ConsecutiveFail, r.LastOKAt, r.LastError, r.UpdatedAt, r.LastRunAt})
 	}
 	e.mu.Unlock()
-	if !paused {
+	// Right after start (e.g. autostart at login, before the network is up)
+	// or a resume, early failures are expected: give tasks and sources a
+	// grace period before alerting.
+	grace := time.Since(activeSince) < 2*time.Minute
+	if !paused && !grace {
 		for _, r := range rows {
 			window := max(3*time.Duration(r.interval)*time.Second, 120*time.Second)
 			key := fmt.Sprintf("task:%d", r.id)
@@ -269,13 +277,13 @@ func (e *Engine) checkAlerts(alerts map[string]*alertState) {
 				if r.lastOK != nil {
 					ref = *r.lastOK
 				}
-				bad = time.Since(ref) > window && time.Since(e.started) > window
+				bad = time.Since(ref) > window && time.Since(activeSince) > window
 			}
 			conds = append(conds, cond{key, "任务异常：" + r.name, fmt.Sprintf("连续失败 %d 次。最近错误：%s", r.fail, r.lastErr), bad})
 		}
 	}
 	for _, sh := range e.health.Sources() {
-		bad := sh.State == "failing" || (sh.State == "backoff" && sh.ConsecFail >= s.AlertFailures)
+		bad := !grace && (sh.State == "failing" || (sh.State == "backoff" && sh.ConsecFail >= s.AlertFailures))
 		conds = append(conds, cond{"src:" + sh.Name, "数据源异常：" + sh.Name, fmt.Sprintf("状态 %s，连续失败 %d 次。%s", sh.State, sh.ConsecFail, sh.LastErrMsg), bad})
 	}
 	ob := e.Store.GetOutboxStats(ctx)
@@ -301,6 +309,66 @@ func (e *Engine) checkAlerts(alerts map[string]*alertState) {
 			e.Store.AddEvent(ctx, "info", "alert", c.title+" 已恢复")
 			e.sendAlert(c.key+":ok:"+time.Now().Format("0102150405"), "✅ 已恢复："+trimPrefix(c.title), "状态已恢复正常。")
 		}
+	}
+}
+
+// pruneAlerts forgets inactive alert state of tasks that no longer exist.
+func (e *Engine) pruneAlerts(alerts map[string]*alertState) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for k, a := range alerts {
+		var id int64
+		if _, err := fmt.Sscanf(k, "task:%d", &id); err == nil && !a.active {
+			if _, ok := e.tasks[id]; !ok {
+				delete(alerts, k)
+			}
+		}
+	}
+}
+
+// housekeeping trims auxiliary history (always) and, only when the user
+// enabled automatic cleanup, old posts by age and an optional size cap. It
+// only deletes rows inside the database, never files.
+func (e *Engine) housekeeping() {
+	s := e.Settings()
+	ctx := e.ctx
+	if err := e.Store.Cleanup(ctx, s.RetentionDays, 0); err != nil {
+		e.Log.Warn("cleanup", "err", err)
+		return
+	}
+	if !s.AutoClean {
+		return
+	}
+	removed := 0
+	if s.PostRetentionDays > 0 {
+		n, err := e.Store.DeleteMatches(ctx, store.DeleteScope{To: time.Now().AddDate(0, 0, -s.PostRetentionDays).Unix()})
+		if err != nil {
+			e.Log.Warn("auto clean", "err", err)
+			return
+		}
+		removed += n
+	}
+	if s.AutoCleanMaxMB > 0 {
+		limit := int64(s.AutoCleanMaxMB) << 20
+		// Drop the oldest day of history at a time until the live data fits,
+		// never touching the most recent 7 days.
+		floor := time.Now().AddDate(0, 0, -7).Unix()
+		for i := 0; i < 400 && e.Store.UsedBytes(ctx) > limit; i++ {
+			oldest := e.Store.OldestPostAt(ctx)
+			if oldest == 0 || oldest >= floor {
+				e.Store.AddEvent(ctx, "warn", "data", "数据库仍超过大小上限，但剩余数据都在最近 7 天内，未继续清理")
+				break
+			}
+			n, err := e.Store.DeleteMatches(ctx, store.DeleteScope{To: min(oldest+86400, floor)})
+			if err != nil {
+				e.Log.Warn("auto clean", "err", err)
+				return
+			}
+			removed += n
+		}
+	}
+	if removed > 0 {
+		e.Store.AddEvent(ctx, "info", "data", fmt.Sprintf("自动清理：删除了 %d 条过期命中记录（按你在“数据管理”中授权的规则）", removed))
 	}
 }
 
@@ -368,6 +436,10 @@ type Overview struct {
 	PushOK     int            `json:"push_ok"`
 	PushErr    int            `json:"push_err"`
 	SecretKind string         `json:"secret_kind"`
+	Governor   GovernorState  `json:"governor"`
+	// CapacityPerMin approximates how many Yahoo requests per minute the
+	// workers can complete at the observed median latency.
+	CapacityPerMin float64 `json:"capacity_per_min"`
 }
 
 // Overview gathers health data for the UI and /readyz.
@@ -385,34 +457,54 @@ func (e *Engine) Overview(ctx context.Context) Overview {
 	s := e.settings
 	e.mu.Unlock()
 	y, r := e.EstimateLoad(nil)
+	srcs := e.health.Sources()
+	lat := 1.0 // seconds; conservative default before any sample
+	for _, sh := range srcs {
+		if sh.Name == model.SourceYahoo && sh.P50ms > 0 {
+			lat = max(float64(sh.P50ms)/1000, 0.2)
+		}
+	}
+	capacity := float64(s.Concurrency) * 60 / lat
 	e.health.mu.Lock()
 	pok, perr := e.health.pushOK, e.health.pushErr
 	e.health.mu.Unlock()
 	return Overview{
-		Uptime:     time.Since(e.started).Round(time.Second).String(),
-		StartedAt:  e.started,
-		Sources:    e.health.Sources(),
-		Outbox:     e.Store.GetOutboxStats(ctx),
-		Counts:     e.Store.Counts(ctx),
-		MemHeapMB:  float64(ms.HeapInuse) / (1 << 20),
-		MemSysMB:   float64(ms.Sys-ms.HeapReleased) / (1 << 20),
-		Goroutines: runtime.NumGoroutine(),
-		DBSizeMB:   float64(e.Store.DBSize(ctx)) / (1 << 20),
-		Running:    running,
-		Tasks:      tasks,
-		Enabled:    enabled,
-		Paused:     paused,
-		LoadYahoo:  y,
-		LoadRSS:    r,
-		Budget:     map[string]int{"yahoo": s.YahooPerMin, "rsshub": s.RSSHubPerMin},
-		Req1h:      e.Store.RequestsSince(ctx, time.Now().Add(-time.Hour)),
-		PushOK:     pok,
-		PushErr:    perr,
-		SecretKind: e.Box.Kind(),
+		Uptime:         time.Since(e.started).Round(time.Second).String(),
+		StartedAt:      e.started,
+		Sources:        srcs,
+		Outbox:         e.Store.GetOutboxStats(ctx),
+		Counts:         e.Store.Counts(ctx),
+		MemHeapMB:      float64(ms.HeapInuse) / (1 << 20),
+		MemSysMB:       float64(ms.Sys-ms.HeapReleased) / (1 << 20),
+		Goroutines:     runtime.NumGoroutine(),
+		DBSizeMB:       float64(e.Store.DBSize(ctx)) / (1 << 20),
+		Running:        running,
+		Tasks:          tasks,
+		Enabled:        enabled,
+		Paused:         paused,
+		LoadYahoo:      y,
+		LoadRSS:        r,
+		Budget:         map[string]int{"yahoo": s.YahooPerMin, "rsshub": s.RSSHubPerMin},
+		Req1h:          e.Store.RequestsSince(ctx, time.Now().Add(-time.Hour)),
+		PushOK:         pok,
+		PushErr:        perr,
+		SecretKind:     e.Box.Kind(),
+		Governor:       e.Governor(),
+		CapacityPerMin: capacity,
 	}
 }
 
 // Ready reports whether the service can do useful work.
+// Alive reports whether the scheduler loop is still ticking (it wakes at
+// least every maxIdle). Unlike Ready it does not touch the database, so a
+// long user-started VACUUM never makes the watchdog restart the process.
+func (e *Engine) Alive() bool {
+	e.mu.Lock()
+	last := e.lastTick
+	e.mu.Unlock()
+	return e.cancel == nil || time.Since(last) < 6*maxIdle
+}
+
 func (e *Engine) Ready(ctx context.Context) error {
 	if err := e.Store.Ping(ctx); err != nil {
 		return fmt.Errorf("database: %w", err)

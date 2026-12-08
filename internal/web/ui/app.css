@@ -423,3 +423,27 @@ kbd { font-family: var(--mono); font-size: 11px; padding: 1px 5px; border-radius
   .toolbar .search { max-width: none; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+
+/* ---------- data management / busy pause ---------- */
+textarea.input { height: auto; min-height: 60px; padding: 8px 12px; resize: vertical; line-height: 1.5; }
+.confirm-body p { white-space: pre-line; }
+.sub-h { display: flex; align-items: center; gap: 8px; margin: 22px 0 4px; font-size: 14px; }
+.sub-h svg { width: 16px; height: 16px; }
+.data-sum { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
+.data-sum > div { padding: 10px 12px; border: 1px solid var(--line); border-radius: 11px; background: var(--panel-2); display: flex; flex-direction: column; gap: 2px; }
+.data-sum .k { font-size: 12px; color: var(--muted); }
+.data-sum b { font-variant-numeric: tabular-nums; }
+.tbl.compact td, .tbl.compact th { padding: 6px 10px; }
+.sugg { display: flex; flex-direction: column; gap: 8px; }
+.sugg-item { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border: 1px solid var(--line); border-radius: 11px; cursor: pointer; transition: border-color .15s, background .15s; }
+.sugg-item:hover { border-color: var(--line-2); }
+.sugg-item:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); }
+.sugg-item input { margin-top: 3px; accent-color: var(--accent); }
+.chk-list { display: flex; flex-wrap: wrap; gap: 6px; max-height: 150px; overflow: auto; }
+.check.sm { padding: 4px 9px; font-size: 13px; border-radius: 8px; }
+.purge { display: inline-flex; align-items: center; gap: 8px; padding: 6px 8px 6px 12px; border: 1px solid var(--line); border-radius: 10px; }
+.purge .select { width: auto; }
+.gov-line { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; margin-bottom: 12px; border-radius: 11px; background: var(--panel-2); border: 1px solid var(--line); font-size: 13px; line-height: 1.6; }
+.gov-line svg { width: 16px; height: 16px; margin-top: 3px; flex: none; color: var(--accent); }
+.auth-box { padding: 12px 14px 4px; margin-bottom: 14px; border: 1px dashed var(--line-2); border-radius: 12px; }
+@media (max-width: 720px) { .data-sum { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

@@ -131,6 +131,25 @@ func ReadBody(r io.Reader) ([]byte, error) {
 	return b, nil
 }
 
+type timeoutKey struct{}
+
+// WithRequestTimeout records the timeout for each upstream request made with
+// ctx. It is applied by RequestContext *after* the rate limiter has granted
+// a token, so time spent queuing for the budget is never mistaken for an
+// upstream timeout.
+func WithRequestTimeout(ctx context.Context, d time.Duration) context.Context {
+	return context.WithValue(ctx, timeoutKey{}, d)
+}
+
+// RequestContext bounds one request by the timeout set with
+// WithRequestTimeout (no-op when none).
+func RequestContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if d, ok := ctx.Value(timeoutKey{}).(time.Duration); ok && d > 0 {
+		return context.WithTimeout(ctx, d)
+	}
+	return ctx, func() {}
+}
+
 // Limiter is a simple per-host token bucket expressed in requests/minute.
 // When the budget is exhausted callers wait (queue) instead of the user's
 // configuration being silently changed.
@@ -157,6 +176,18 @@ func (l *Limiter) SetRate(perMin int) {
 }
 
 // Wait blocks until a token is available or ctx ends.
+// Available reports whether a request could start now without waiting
+// (it does not consume a token).
+func (l *Limiter) Available() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.perMin <= 0 {
+		return true
+	}
+	t := l.tokens + time.Since(l.last).Minutes()*l.perMin
+	return t >= 1
+}
+
 func (l *Limiter) Wait(ctx context.Context) error {
 	for {
 		l.mu.Lock()

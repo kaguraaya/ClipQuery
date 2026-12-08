@@ -48,6 +48,17 @@ func newFetchCache() *fetchCache {
 
 func (c *fetchCache) dropTask(int64) {}
 
+// fresh reports whether a reusable result for key exists (or is in flight).
+func (c *fetchCache) fresh(key string, maxAge time.Duration) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.inflight[key]; ok {
+		return true
+	}
+	r, ok := c.recent[key]
+	return ok && r.err == nil && time.Since(r.at) < maxAge
+}
+
 // do returns (result, shared). shared results must not persist the
 // checkpoint again.
 func (c *fetchCache) do(key string, maxAge time.Duration, fn func() *fetchResult) (*fetchResult, bool) {

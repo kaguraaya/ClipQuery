@@ -242,9 +242,17 @@ type PostFilter struct {
 func (s *Store) ListPosts(ctx context.Context, f PostFilter) ([]*model.Post, int, error) {
 	var where []string
 	var args []any
+	from := `posts p`
 	if f.TaskID > 0 {
-		where = append(where, `EXISTS(SELECT 1 FROM task_matches m WHERE m.post_id=p.post_id AND m.task_id=?)`)
+		// Drive from this task's matches (CROSS JOIN fixes the join order),
+		// so a small task is fast however many posts other tasks have.
+		from = `task_matches m0 CROSS JOIN posts p`
+		where = append(where, `m0.task_id=? AND p.post_id=m0.post_id`)
 		args = append(args, f.TaskID)
+	} else if f.Missing {
+		// Drive from the small RSSHub observation set.
+		from = `observations ro INDEXED BY obs_source CROSS JOIN posts p`
+		where = append(where, `ro.source='rsshub' AND p.post_id=ro.post_id AND EXISTS(SELECT 1 FROM task_matches m WHERE m.post_id=p.post_id)`)
 	} else {
 		where = append(where, `EXISTS(SELECT 1 FROM task_matches m WHERE m.post_id=p.post_id)`)
 	}
@@ -273,8 +281,10 @@ func (s *Store) ListPosts(ctx context.Context, f PostFilter) ([]*model.Post, int
 		args = append(args, f.To.Unix())
 	}
 	w := " WHERE " + strings.Join(where, " AND ")
+	// The total is counted only up to CountCap (the UI shows "10000+"), so
+	// paging through a large history does not re-count it every time.
 	var total int
-	if err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM posts p`+w, args...).Scan(&total); err != nil {
+	if err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT 1 FROM `+from+w+` LIMIT ?)`, append(args, CountCap+1)...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	if f.Limit <= 0 || f.Limit > 200 {
@@ -283,7 +293,7 @@ func (s *Store) ListPosts(ctx context.Context, f PostFilter) ([]*model.Post, int
 	q := `SELECT ` + postCols + `,
 		(SELECT GROUP_CONCAT(source) FROM observations o WHERE o.post_id=p.post_id),
 		(SELECT GROUP_CONCAT(t.name, '、') FROM task_matches m JOIN tasks t ON t.id=m.task_id WHERE m.post_id=p.post_id)
-		FROM posts p` + w + ` ORDER BY p.created_at DESC, p.post_id DESC LIMIT ? OFFSET ?`
+		FROM ` + from + w + ` ORDER BY p.created_at DESC, p.post_id DESC LIMIT ? OFFSET ?`
 	rows, err := s.DB.QueryContext(ctx, q, append(args, f.Limit, f.Offset)...)
 	if err != nil {
 		return nil, 0, err
@@ -302,6 +312,10 @@ func (s *Store) ListPosts(ctx context.Context, f PostFilter) ([]*model.Post, int
 	return out, total, rows.Err()
 }
 
+// CountCap bounds result counting in ListPosts; a total of CountCap+1 means
+// "more than CountCap".
+const CountCap = 10000
+
 func escapeLike(s string) string {
 	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 	return r.Replace(s)
@@ -310,10 +324,19 @@ func escapeLike(s string) string {
 // MissingCounts returns per-task counts of posts seen by RSSHub but not by
 // Yahoo, older than grace (candidates for "Yahoo missed this").
 func (s *Store) MissingCounts(ctx context.Context, grace time.Duration) map[int64]int {
+	s.cache.mu.Lock()
+	if time.Since(s.cache.missAt) < cacheTTL && s.cache.missGr == grace {
+		m := s.cache.missing
+		s.cache.mu.Unlock()
+		return m
+	}
+	s.cache.mu.Unlock()
 	out := map[int64]int{}
-	rows, err := s.DB.QueryContext(ctx, `SELECT m.task_id, COUNT(*) FROM task_matches m JOIN posts p ON p.post_id=m.post_id
-		WHERE p.created_at < ? AND EXISTS(SELECT 1 FROM observations o WHERE o.post_id=m.post_id AND o.source='rsshub')
-		AND NOT EXISTS(SELECT 1 FROM observations o WHERE o.post_id=m.post_id AND o.source='yahoo') GROUP BY m.task_id`,
+	// Driven from the RSSHub observations (a small subset) via obs_source.
+	rows, err := s.DB.QueryContext(ctx, `SELECT m.task_id, COUNT(*) FROM observations o INDEXED BY obs_source
+		JOIN posts p ON p.post_id=o.post_id JOIN task_matches m ON m.post_id=o.post_id
+		WHERE o.source='rsshub' AND p.created_at < ?
+		AND NOT EXISTS(SELECT 1 FROM observations y WHERE y.post_id=o.post_id AND y.source='yahoo') GROUP BY m.task_id`,
 		time.Now().Add(-grace).Unix())
 	if err != nil {
 		return out
@@ -325,6 +348,9 @@ func (s *Store) MissingCounts(ctx context.Context, grace time.Duration) map[int6
 		rows.Scan(&id, &n)
 		out[id] = n
 	}
+	s.cache.mu.Lock()
+	s.cache.missing, s.cache.missAt, s.cache.missGr = out, time.Now(), grace
+	s.cache.mu.Unlock()
 	return out
 }
 
@@ -347,18 +373,44 @@ type Run struct {
 	LagMS      int64     `json:"lag_ms"`
 	Error      string    `json:"error"`
 	Note       string    `json:"note"`
+	Repeats    int       `json:"repeats"` // >1: consecutive quiet runs merged into this row
 }
 
 // InsertRun records a run.
 func (s *Store) InsertRun(ctx context.Context, r *Run) error {
+	// A quiet run (ok, nothing new, no gap/deep/error) extends the previous
+	// quiet row of the same task instead of adding one, as long as that row
+	// is younger than quietSpan. 100 tasks at 30 s would otherwise add ~290k
+	// rows a day; with merging it is ~15k, and runs that did something are
+	// always kept individually.
+	if r.quiet() {
+		res, err := s.DB.ExecContext(ctx, `UPDATE runs SET finished_at=?, repeats=repeats+1, requests=requests+?, fetched=fetched+?,
+			lag_ms=MAX(lag_ms, ?), note=? WHERE id=(SELECT id FROM runs WHERE task_id=? ORDER BY started_at DESC LIMIT 1)
+			AND status='ok' AND new_posts=0 AND matches=0 AND queued=0 AND gap=0 AND deep=0 AND error='' AND started_at >= ?`,
+			r.FinishedAt.UnixMilli(), r.Requests, r.Fetched, r.LagMS, r.Note, r.TaskID, r.FinishedAt.Add(-quietSpan).UnixMilli())
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 1 {
+			return nil
+		}
+	}
 	_, err := s.DB.ExecContext(ctx, `INSERT INTO runs(task_id,started_at,finished_at,status,requests,fetched,new_posts,matches,queued,gap,deep,lag_ms,error,note)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, r.TaskID, r.StartedAt.UnixMilli(), r.FinishedAt.UnixMilli(), r.Status, r.Requests, r.Fetched, r.NewPosts, r.Matches, r.Queued, b2i(r.Gap), b2i(r.Deep), r.LagMS, r.Error, r.Note)
 	return err
 }
 
+// quietSpan bounds how long one merged row of quiet runs may cover, which
+// also bounds the error of time-windowed request sums.
+const quietSpan = 10 * time.Minute
+
+func (r *Run) quiet() bool {
+	return r.Status == "ok" && r.NewPosts == 0 && r.Matches == 0 && r.Queued == 0 && !r.Gap && !r.Deep && r.Error == ""
+}
+
 // ListRuns lists recent runs of a task (0 = all tasks).
 func (s *Store) ListRuns(ctx context.Context, taskID int64, limit int) ([]*Run, error) {
-	q := `SELECT id,task_id,started_at,finished_at,status,requests,fetched,new_posts,matches,queued,gap,deep,lag_ms,error,note FROM runs`
+	q := `SELECT id,task_id,started_at,finished_at,status,requests,fetched,new_posts,matches,queued,gap,deep,lag_ms,error,note,repeats FROM runs`
 	var args []any
 	if taskID > 0 {
 		q += ` WHERE task_id=?`
@@ -376,7 +428,7 @@ func (s *Store) ListRuns(ctx context.Context, taskID int64, limit int) ([]*Run, 
 		var r Run
 		var st, fi int64
 		var gap, deep int
-		if err := rows.Scan(&r.ID, &r.TaskID, &st, &fi, &r.Status, &r.Requests, &r.Fetched, &r.NewPosts, &r.Matches, &r.Queued, &gap, &deep, &r.LagMS, &r.Error, &r.Note); err != nil {
+		if err := rows.Scan(&r.ID, &r.TaskID, &st, &fi, &r.Status, &r.Requests, &r.Fetched, &r.NewPosts, &r.Matches, &r.Queued, &gap, &deep, &r.LagMS, &r.Error, &r.Note, &r.Repeats); err != nil {
 			return nil, err
 		}
 		r.StartedAt, r.FinishedAt, r.Gap, r.Deep = time.UnixMilli(st).UTC(), time.UnixMilli(fi).UTC(), gap == 1, deep == 1
@@ -514,36 +566,44 @@ func (s *Store) TargetResult(ctx context.Context, id int64, ok bool, msg string)
 // Posts are kept long-term unless postDays > 0.
 func (s *Store) Cleanup(ctx context.Context, days, postDays int) error {
 	cut := time.Now().AddDate(0, 0, -days)
-	stmts := []struct {
-		q string
-		a any
-	}{
-		{`DELETE FROM runs WHERE started_at < ?`, cut.UnixMilli()},
-		{`DELETE FROM events WHERE at < ?`, cut.Unix()},
-		{`DELETE FROM outbox WHERE status IN ('sent','dropped') AND created_at < ?`, cut.Unix()},
-	}
-	for _, st := range stmts {
-		if _, err := s.DB.ExecContext(ctx, st.q, st.a); err != nil {
+	for _, k := range []string{"runs", "events", "outbox"} {
+		if _, err := s.PurgeKind(ctx, k, cut); err != nil {
 			return err
 		}
 	}
 	if postDays > 0 {
-		pc := time.Now().AddDate(0, 0, -postDays).Unix()
-		s.DB.ExecContext(ctx, `DELETE FROM task_matches WHERE post_id IN (SELECT post_id FROM posts WHERE created_at < ?)`, pc)
-		s.DB.ExecContext(ctx, `DELETE FROM observations WHERE post_id IN (SELECT post_id FROM posts WHERE created_at < ?)`, pc)
-		s.DB.ExecContext(ctx, `DELETE FROM posts WHERE created_at < ?`, pc)
+		if _, err := s.DeleteMatches(ctx, DeleteScope{To: time.Now().AddDate(0, 0, -postDays).Unix()}); err != nil {
+			return err
+		}
 	}
+	if _, err := s.SweepOrphans(ctx, time.Hour); err != nil {
+		return err
+	}
+	// Keep planner statistics current as tables grow (cheap; SQLite only
+	// re-analyzes tables whose size changed a lot).
+	s.DB.ExecContext(ctx, `PRAGMA optimize`)
 	_, err := s.DB.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
 	return err
 }
 
 // Counts returns overall counters for the dashboard.
 func (s *Store) Counts(ctx context.Context) map[string]int {
+	s.cache.mu.Lock()
+	if time.Since(s.cache.at) < cacheTTL {
+		c := s.cache.counts
+		s.cache.mu.Unlock()
+		return c
+	}
+	s.cache.mu.Unlock()
 	out := map[string]int{}
 	var posts, matches, m24 int
 	s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM posts`).Scan(&posts)
-	s.DB.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(matched_at >= ?),0) FROM task_matches`, time.Now().Add(-24*time.Hour).Unix()).Scan(&matches, &m24)
+	s.DB.QueryRowContext(ctx, `SELECT COALESCE(SUM(match_total),0) FROM tasks`).Scan(&matches)
+	s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_matches INDEXED BY matches_time WHERE matched_at >= ?`, time.Now().Add(-24*time.Hour).Unix()).Scan(&m24)
 	out["posts"], out["matches"], out["matches_24h"] = posts, matches, m24
+	s.cache.mu.Lock()
+	s.cache.counts, s.cache.at = out, time.Now()
+	s.cache.mu.Unlock()
 	return out
 }
 

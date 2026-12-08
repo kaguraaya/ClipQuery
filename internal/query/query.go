@@ -312,17 +312,37 @@ func YahooQueries(t *model.Task) []string {
 	if len(t.Accounts) == 0 {
 		return []string{wordExpr}
 	}
-	out := make([]string, 0, len(t.Accounts))
-	for _, a := range t.Accounts {
-		q := "id:" + a
+	// Several accounts share one request: "(id:a OR id:b ...) words". Yahoo
+	// returns the newest posts of the union, verified to be identical to the
+	// newest of the per-account queries combined; the paging/gap logic
+	// covers bursts. One account keeps the plain form, so its checkpoint and
+	// request can still be shared with other single-account tasks.
+	accts := append([]string(nil), t.Accounts...)
+	sort.Strings(accts)
+	var out []string
+	for len(accts) > 0 {
+		n := min(AccountBatch, len(accts))
+		var q string
+		if n == 1 {
+			q = "id:" + accts[0]
+		} else {
+			ids := make([]string, n)
+			for i, a := range accts[:n] {
+				ids[i] = "id:" + a
+			}
+			q = "(" + strings.Join(ids, " OR ") + ")"
+		}
 		if wordExpr != "" {
 			q += " " + wordExpr
 		}
 		out = append(out, q)
+		accts = accts[n:]
 	}
-	sort.Strings(out)
 	return out
 }
+
+// AccountBatch is how many accounts one Yahoo query combines with OR.
+const AccountBatch = 8
 
 // Window returns the publication window [from, to) for a task at time now.
 // Zero values mean unbounded.

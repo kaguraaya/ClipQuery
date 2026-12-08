@@ -127,6 +127,9 @@ type Target struct {
 }
 
 // Fill replaces nil slices with empty ones so JSON consumers never see null.
+// MinIntervalSec is the shortest allowed check interval.
+const MinIntervalSec = 5
+
 func (t *Task) Fill() {
 	for _, p := range []*[]string{&t.Accounts, &t.AllWords, &t.AnyWords, &t.NoneWords, &t.Kinds} {
 		if *p == nil {

@@ -85,6 +85,10 @@ func (s *Server) Handler() http.Handler {
 	sub, _ := fs.Sub(uiFS, "ui")
 	static := http.FileServer(http.FS(sub))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		if !s.Eng.Alive() {
+			writeJSON(w, 503, map[string]any{"ok": false, "app": "xmonitor", "version": s.Version, "error": "scheduler stalled"})
+			return
+		}
 		writeJSON(w, 200, map[string]any{"ok": true, "app": "xmonitor", "version": s.Version})
 	})
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
@@ -150,6 +154,13 @@ func (s *Server) Handler() http.Handler {
 	api("GET /api/health", s.healthView)
 	api("GET /api/events", s.listEvents)
 	api("POST /api/backup", s.backup)
+	api("GET /api/data", s.dataOverview)
+	api("POST /api/data/preview", s.dataPreview)
+	api("POST /api/data/delete", s.dataDelete)
+	api("POST /api/data/purge", s.dataPurge)
+	api("POST /api/data/sweep", s.dataSweep)
+	api("POST /api/data/compact", s.dataCompact)
+	api("POST /api/data/backups/delete", s.deleteBackups)
 	api("GET /api/autostart", s.getAutostart)
 	api("POST /api/autostart", s.setAutostart)
 	api("POST /api/pause", s.pauseAll)

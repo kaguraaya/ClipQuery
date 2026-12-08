@@ -26,6 +26,9 @@ func AutostartSupported() bool { return false }
 // AutostartEnabled is not managed here outside Windows.
 func AutostartEnabled() (bool, string) { return false, "" }
 
+// AutostartTargetMissing is always false outside Windows.
+func AutostartTargetMissing() bool { return false }
+
 // SetAutostart is not supported; use a systemd unit instead.
 func SetAutostart(on bool, exe string, args []string) error {
 	return errors.New("Linux 请使用 systemd 服务（见 README 中的示例单元文件）")

@@ -64,37 +64,61 @@ func (s *Store) Ingest(ctx context.Context, in IngestInput) (IngestResult, error
 	}
 	defer tx.Rollback()
 	now := time.Now().Unix()
-	for i := range in.Posts {
-		p := &in.Posts[i]
-		media, _ := json.Marshal(p.Media)
-		if len(p.Media) == 0 {
-			media = nil
-		}
-		tags := strings.Join(p.Hashtags, " ")
-		r, err := tx.ExecContext(ctx, `INSERT INTO posts(post_id,screen,screen_raw,name,text,url,created_at,kind,media,hashtags,quote_text,avatar,first_seen,last_seen)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(post_id) DO NOTHING`,
-			p.ID, p.Screen, p.ScreenRaw, p.Name, p.Text, p.URL, p.CreatedAt.Unix(), p.Kind, string(media), tags, p.QuoteText, p.Avatar, now, now)
-		if err != nil {
-			return res, err
-		}
-		if n, _ := r.RowsAffected(); n == 1 {
-			res.NewPosts++
-		} else {
-			// Prefer richer data from Yahoo over RSS (kind known, media, etc).
-			q := `UPDATE posts SET last_seen=?`
-			args := []any{now}
-			if in.Source == model.SourceYahoo {
-				q += `, kind=CASE WHEN kind='unknown' THEN ? ELSE kind END, name=CASE WHEN name='' THEN ? ELSE name END, avatar=CASE WHEN avatar='' THEN ? ELSE avatar END`
-				args = append(args, p.Kind, p.Name, p.Avatar)
-			}
-			q += ` WHERE post_id=?`
-			args = append(args, p.ID)
-			if _, err := tx.ExecContext(ctx, q, args...); err != nil {
+	// Matches the user deleted stay deleted even when a deep pass re-reads
+	// the post (see RefetchHorizon).
+	if len(in.Matches) > 0 {
+		keep := in.Matches[:0:0]
+		for _, m := range in.Matches {
+			var one int
+			err := tx.QueryRowContext(ctx, `SELECT 1 FROM tombstones WHERE task_id=? AND post_id=?`, m.TaskID, m.PostID).Scan(&one)
+			if errors.Is(err, sql.ErrNoRows) {
+				keep = append(keep, m)
+			} else if err != nil {
 				return res, err
 			}
 		}
+		in.Matches = keep
+	}
+	// Only posts that some task matched are stored in full; everything that
+	// was fetched still gets an observation row (post id + source + times),
+	// which is all the incremental boundary logic needs. Unmatched posts
+	// used to be the bulk of the database.
+	matched := make(map[string]bool, len(in.Matches))
+	for _, m := range in.Matches {
+		matched[m.PostID] = true
+	}
+	for i := range in.Posts {
+		p := &in.Posts[i]
+		if matched[p.ID] {
+			media, _ := json.Marshal(p.Media)
+			if len(p.Media) == 0 {
+				media = nil
+			}
+			tags := strings.Join(p.Hashtags, " ")
+			r, err := tx.ExecContext(ctx, `INSERT INTO posts(post_id,screen,screen_raw,name,text,url,created_at,kind,media,hashtags,quote_text,avatar,first_seen,last_seen)
+				VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(post_id) DO NOTHING`,
+				p.ID, p.Screen, p.ScreenRaw, p.Name, p.Text, p.URL, p.CreatedAt.Unix(), p.Kind, string(media), tags, p.QuoteText, p.Avatar, now, now)
+			if err != nil {
+				return res, err
+			}
+			if n, _ := r.RowsAffected(); n == 1 {
+				res.NewPosts++
+			} else if in.Source == model.SourceYahoo {
+				// Prefer richer data from Yahoo over RSS (kind known, media, etc).
+				// The WHERE keeps steady-state rounds free of page writes.
+				if _, err := tx.ExecContext(ctx, `UPDATE posts SET last_seen=?, kind=CASE WHEN kind='unknown' THEN ? ELSE kind END,
+					name=CASE WHEN name='' THEN ? ELSE name END, avatar=CASE WHEN avatar='' THEN ? ELSE avatar END
+					WHERE post_id=? AND (kind='unknown' OR name='' OR avatar='' OR last_seen < ?)`,
+					now, p.Kind, p.Name, p.Avatar, p.ID, now-staleSeen); err != nil {
+					return res, err
+				}
+			}
+		}
+		// last_seen is refreshed at most hourly, so re-reading the same head
+		// page every 30 s does not rewrite the same pages every 30 s.
 		if _, err := tx.ExecContext(ctx, `INSERT INTO observations(post_id,source,first_seen,last_seen) VALUES(?,?,?,?)
-			ON CONFLICT(post_id,source) DO UPDATE SET last_seen=excluded.last_seen`, p.ID, in.Source, now, now); err != nil {
+			ON CONFLICT(post_id,source) DO UPDATE SET last_seen=excluded.last_seen WHERE last_seen < excluded.last_seen - ?`,
+			p.ID, in.Source, now, now, staleSeen); err != nil {
 			return res, err
 		}
 	}
@@ -150,13 +174,27 @@ func (s *Store) Ingest(ctx context.Context, in IngestInput) (IngestResult, error
 			}
 		}
 	}
+	for id, ids := range res.NewMatchIDs {
+		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET match_total=match_total+? WHERE id=?`, len(ids), id); err != nil {
+			return res, err
+		}
+	}
 	if in.Checkpoint != nil {
 		if err := saveCheckpoint(ctx, tx, *in.Checkpoint); err != nil {
 			return res, err
 		}
 	}
-	return res, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return res, err
+	}
+	if res.NewMatches > 0 {
+		s.invalidate()
+	}
+	return res, nil
 }
+
+// staleSeen is how old last_seen may get before a re-observation rewrites it.
+const staleSeen = 3600
 
 func mergeList(a, b, sep string) string {
 	set := map[string]bool{}
