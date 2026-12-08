@@ -29,6 +29,7 @@ type Engine struct {
 	Log   *slog.Logger
 
 	mu       sync.Mutex
+	policyMu sync.Mutex // serializes clean-policy edits and runs
 	settings Settings
 	tasks    map[int64]*taskState
 	running  int

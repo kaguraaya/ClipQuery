@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"xmonitor/internal/engine"
 	"xmonitor/internal/store"
 )
 
@@ -280,4 +281,65 @@ func (s *Server) deleteBackups(w http.ResponseWriter, r *http.Request) (any, err
 	}
 	s.Store.AddEvent(r.Context(), "info", "data", fmt.Sprintf("删除了 %d 份备份文件", len(done)))
 	return map[string]any{"deleted": done}, nil
+}
+
+// ---- named cleanup policies (per-task automatic cleanup) ----
+
+func (s *Server) listPolicies(w http.ResponseWriter, r *http.Request) (any, error) {
+	return map[string]any{"policies": s.Eng.CleanPolicies(r.Context())}, nil
+}
+
+func (s *Server) savePolicy(w http.ResponseWriter, r *http.Request) (any, error) {
+	var p engine.CleanPolicy
+	if err := decode(r, &p); err != nil {
+		return nil, err
+	}
+	p.ID = 0
+	if r.PathValue("id") != "" {
+		id, err := pathID(r)
+		if err != nil {
+			return nil, err
+		}
+		p.ID = id
+	}
+	out, err := s.Eng.SaveCleanPolicy(r.Context(), p)
+	if err != nil {
+		return nil, badReq(err.Error())
+	}
+	return out, nil
+}
+
+func (s *Server) deletePolicy(w http.ResponseWriter, r *http.Request) (any, error) {
+	id, err := pathID(r)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.Eng.DeleteCleanPolicy(r.Context(), id); err != nil {
+		return nil, badReq(err.Error())
+	}
+	return nil, nil
+}
+
+func (s *Server) runPolicy(w http.ResponseWriter, r *http.Request) (any, error) {
+	id, err := pathID(r)
+	if err != nil {
+		return nil, err
+	}
+	n, err := s.Eng.RunCleanPolicies(r.Context(), id)
+	if err != nil {
+		return nil, badReq(err.Error())
+	}
+	return map[string]any{"deleted": n}, nil
+}
+
+func (s *Server) previewPolicy(w http.ResponseWriter, r *http.Request) (any, error) {
+	var p engine.CleanPolicy
+	if err := decode(r, &p); err != nil {
+		return nil, err
+	}
+	pv, err := s.Eng.PreviewCleanPolicy(r.Context(), p)
+	if err != nil {
+		return nil, badReq(err.Error())
+	}
+	return pv, nil
 }

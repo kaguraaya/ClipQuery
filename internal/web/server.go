@@ -133,6 +133,7 @@ func (s *Server) Handler() http.Handler {
 	api("PUT /api/tasks/{id}", s.updateTask)
 	api("DELETE /api/tasks/{id}", s.deleteTask)
 	api("POST /api/tasks/{id}/toggle", s.toggleTask)
+	api("POST /api/tasks/{id}/rename", s.renameTask)
 	api("POST /api/tasks/{id}/run", s.runTask)
 	api("POST /api/tasks/{id}/duplicate", s.duplicateTask)
 	api("GET /api/tasks/{id}/runs", s.taskRuns)
@@ -161,6 +162,12 @@ func (s *Server) Handler() http.Handler {
 	api("POST /api/data/sweep", s.dataSweep)
 	api("POST /api/data/compact", s.dataCompact)
 	api("POST /api/data/backups/delete", s.deleteBackups)
+	api("GET /api/data/policies", s.listPolicies)
+	api("POST /api/data/policies", s.savePolicy)
+	api("PUT /api/data/policies/{id}", s.savePolicy)
+	api("DELETE /api/data/policies/{id}", s.deletePolicy)
+	api("POST /api/data/policies/{id}/run", s.runPolicy)
+	api("POST /api/data/policies/preview", s.previewPolicy)
 	api("GET /api/autostart", s.getAutostart)
 	api("POST /api/autostart", s.setAutostart)
 	api("POST /api/pause", s.pauseAll)
@@ -890,4 +897,36 @@ func (s *Server) quit(w http.ResponseWriter, r *http.Request) (any, error) {
 		}()
 	}
 	return map[string]any{"ok": true, "message": fmt.Sprintf("服务正在退出")}, nil
+}
+
+func (s *Server) renameTask(w http.ResponseWriter, r *http.Request) (any, error) {
+	id, err := pathID(r)
+	if err != nil {
+		return nil, err
+	}
+	var in struct {
+		Name string `json:"name"`
+	}
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		return nil, badReq("任务名称不能为空")
+	}
+	if len([]rune(name)) > 60 {
+		return nil, badReq("任务名称最多 60 个字")
+	}
+	old, err := s.Store.GetTask(r.Context(), id)
+	if err != nil {
+		return nil, &apiError{Status: 404, Msg: "任务不存在"}
+	}
+	if err := s.Store.RenameTask(r.Context(), id, name); err != nil {
+		return nil, err
+	}
+	s.Eng.Reload(r.Context(), id, false)
+	if old.Name != name {
+		s.Store.AddEvent(r.Context(), "info", "task", "任务重命名: "+old.Name+" → "+name)
+	}
+	return map[string]any{"name": name}, nil
 }

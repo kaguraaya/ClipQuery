@@ -187,6 +187,7 @@ func (e *Engine) healthLoop() {
 	defer tick.Stop()
 	alerts := map[string]*alertState{}
 	lastCleanup := time.Time{}
+	lastPolicy := time.Time{}
 	lastReport := ""
 	for {
 		select {
@@ -201,6 +202,15 @@ func (e *Engine) healthLoop() {
 			e.safe("cleanup", e.housekeeping)
 			lastCleanup = time.Now()
 			runtime.GC()
+		}
+		// User-defined cleanup policies run hourly, also not while busy.
+		if time.Since(lastPolicy) > policyInterval && !e.AutoPaused() {
+			e.safe("clean-policies", func() {
+				if _, err := e.RunCleanPolicies(e.ctx, 0); err != nil {
+					e.Log.Warn("clean policies", "err", err)
+				}
+			})
+			lastPolicy = time.Now()
 		}
 		if s := e.Settings(); s.DailyReport {
 			now := time.Now()

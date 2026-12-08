@@ -335,6 +335,24 @@ func serve(o runOpts, url string) error {
 			}
 		}
 	}
+	// First launch: register the login entry once. If the user later turns
+	// it off in Settings, the marker keeps us from turning it back on.
+	exeTmp := runningFromTemp()
+	if exeTmp {
+		st.AddEvent(context.Background(), "warn", "system", "程序正从临时目录运行（可能是直接在压缩包里双击打开的）。请先把压缩包解压到固定位置再运行，否则数据和开机启动都可能失效。")
+	}
+	if platform.AutostartSupported() && !exeTmp && st.GetSetting(context.Background(), "autostart_init", "") == "" {
+		if on, _ := platform.AutostartEnabled(); !on {
+			if exe, err := os.Executable(); err == nil {
+				if err := platform.SetAutostart(true, exe, []string{"run", "--data-dir", o.dataDir, "--background"}); err == nil {
+					st.AddEvent(context.Background(), "info", "system", "首次运行：已开启开机自动启动（可在“设置 → 常规”中关闭）")
+				} else {
+					log.Warn("autostart", "err", err)
+				}
+			}
+		}
+		st.SetSetting(context.Background(), "autostart_init", "1")
+	}
 	// Development/testing only: point the Yahoo provider at a local fake.
 	if u := os.Getenv("XMONITOR_DEV_YAHOO_URL"); u != "" {
 		eng.SetYahooEndpoints(u, u)
@@ -555,4 +573,23 @@ func cmdAutostart(args []string) error {
 	}
 	fmt.Println("开机启动:", on)
 	return nil
+}
+
+// runningFromTemp reports whether the executable sits in the system temp
+// directory, which is where Explorer extracts a program double-clicked
+// inside a zip file.
+func runningFromTemp() bool {
+	exe, err := os.Executable()
+	if err != nil {
+		return false
+	}
+	if r, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = r
+	}
+	tmp := os.TempDir()
+	if r, err := filepath.EvalSymlinks(tmp); err == nil {
+		tmp = r
+	}
+	rel, err := filepath.Rel(tmp, filepath.Dir(exe))
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && runtime.GOOS == "windows"
 }

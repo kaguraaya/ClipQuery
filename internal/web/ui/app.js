@@ -140,8 +140,8 @@ function closeDrawer() {
   if (location.hash.startsWith('#/tasks/')) history.replaceState(null, '', '#/tasks');
 }
 document.addEventListener('click', (e) => {
-  if (e.target.matches('#modal [data-close], #modal .modal-mask')) { if (S.confirmResolve) { S.confirmResolve(); S.confirmResolve = null; } closeModal(); }
-  if (e.target.matches('#drawer [data-close], #drawer .drawer-mask')) closeDrawer();
+  if (e.target.closest('#modal [data-close]') || e.target.matches('#modal .modal-mask')) { if (S.confirmResolve) { S.confirmResolve(); S.confirmResolve = null; } closeModal(); }
+  if (e.target.closest('#drawer [data-close]') || e.target.matches('#drawer .drawer-mask')) closeDrawer();
   if (!e.target.closest('.menu') && !e.target.closest('[data-menu]')) closeMenu();
 });
 document.addEventListener('keydown', (e) => {
@@ -416,7 +416,7 @@ async function refreshDrawer(full) {
   S.drawerData = data;
   const h = t.running ? 'running' : t.health;
   const head = `<div class="d-head">
-      <div class="d-title"><h2>${esc(t.name)}</h2>${statusPill(h)}<button class="icon-btn" data-close title="关闭">${icon('x')}</button></div>
+      <div class="d-title"><h2>${esc(t.name)}</h2><button class="icon-btn" data-d="rename" title="重命名任务">${icon('edit')}</button>${statusPill(h)}<button class="icon-btn" data-close title="关闭">${icon('x')}</button></div>
       <div class="d-sub"><span>${esc(fmtInterval(t.interval_sec))}</span>·<span>${esc(fmtRange(t))}</span>·<span>${t.notify_enabled ? '推送：' + (t.push_mode === 'digest' ? '合并摘要' : '即时') : '推送已关闭'}</span>
         ${t.enabled && t.next_at && !t.running ? `·<span>下次 <b data-until="${esc(t.next_at)}">${esc(until(t.next_at))}</b></span>` : ''}</div>
       <div class="tabs">${[['overview', '概览'], ['matches', '命中消息', t.match_count], ['runs', '运行记录']].map(([k, l, n]) => `<button data-tab="${k}" class="${S.drawerTab === k ? 'on' : ''}">${l}${n != null ? `<em>${n}</em>` : ''}</button>`).join('')}</div></div>`;
@@ -491,7 +491,25 @@ function onDrawerClick(e) {
   if (tab) { S.drawerTab = tab.dataset.tab; $$('.tabs button').forEach((b) => b.classList.toggle('on', b === tab)); paintDrawerBody(); return; }
   const d = e.target.closest('[data-d]'); if (!d) return;
   const t = S.drawerData.task;
-  ({ run: () => runTask(t.id, false, d), deep: () => runTask(t.id, true, d), edit: () => editTask(t.id), copy: () => duplicateTask(t.id), delete: () => deleteTask(t), toggle: () => toggleTask(t.id, !t.enabled) })[d.dataset.d]();
+  ({ run: () => runTask(t.id, false, d), deep: () => runTask(t.id, true, d), edit: () => editTask(t.id), rename: () => renameTaskDialog(t), copy: () => duplicateTask(t.id), delete: () => deleteTask(t), toggle: () => toggleTask(t.id, !t.enabled) })[d.dataset.d]();
+}
+function renameTaskDialog(t) {
+  const box = openModal(`<div class="m-head"><h2>重命名任务</h2><button class="icon-btn" data-close>${icon('x')}</button></div>
+    <div class="m-body"><div class="field" data-f="name"><label>任务名称</label><input class="input" name="name" value="${esc(t.name)}" maxlength="60" autofocus><span class="hint">只修改显示名称和推送中的任务名，不影响检索规则和已保存的消息。</span><span class="err"></span></div></div>
+    <div class="m-foot"><button class="btn" data-close>取消</button><button class="btn primary" id="rn-save">保存</button></div>`, 'mid');
+  const inp = $('[name="name"]', box);
+  inp.select();
+  const save = async () => {
+    const name = inp.value.trim(); const fld = $('[data-f="name"]', box);
+    if (!name) { fld.classList.add('invalid'); $('.err', fld).textContent = '请输入任务名称'; return; }
+    try {
+      await api('POST', '/api/tasks/' + t.id + '/rename', { name });
+      closeModal(); toast('已重命名');
+      refreshTasks(true); refreshDrawer(false);
+    } catch (err) { fld.classList.add('invalid'); $('.err', fld).textContent = err.message; }
+  };
+  $('#rn-save', box).onclick = save;
+  inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); });
 }
 function targetNames(ids) { const ts = (S.boot && S.boot.targets) || []; return (ids || []).map((id) => (ts.find((t) => t.id === id) || {}).name).filter(Boolean).join('、'); }
 
@@ -738,6 +756,10 @@ async function renderSettings(r) {
           ${sw('auto_clean', '授权自动清理旧数据', '开启后，每 6 小时按下面的规则删除过旧的帖子命中记录（最近 7 天的数据永远不会被自动删除）。默认关闭。')}
           <div class="grid2">${num('post_retention_days', '保留最近', '发布时间早于此的帖子会被清理', 7, 36500, '天')}${num('auto_clean_max_mb', '数据库大小上限', '0 = 不限；超出时从最旧的数据开始清理', 0, 1000000, 'MB')}</div>
         </div>
+        <h4 class="sub-h">${icon('clock')}清理策略组</h4>
+        <p class="desc">为指定任务单独设置自动清理规则，并给每个策略起一个好记的名字。例如“画师A 只留 3 天”：选中任务 A，发布超过 3 天的命中记录每小时自动清理一次（电脑繁忙时顺延）。只删除本程序数据库里的记录，不会碰任何文件。</p>
+        <div id="policies"><div class="skeleton"></div></div>
+        <button class="btn" id="add-policy" type="button" style="margin-bottom:18px">${icon('plus')}新建清理策略</button>
         <div id="data-panel"></div>`)}
       ${sec('system', icon('power') + '系统', '', `
         ${S.boot.autostartSupported ? `<div class="field"><label class="switch"><input type="checkbox" id="autostart" ${S.boot.autostart ? 'checked' : ''}><span class="track"></span><span>登录 Windows 时自动在后台启动</span></label><span class="hint" style="padding-left:48px">写入当前用户启动项，无需管理员权限；启动后仅驻留托盘，不打开浏览器。</span></div>` : `<div class="callout info">${icon('info')}<span>Linux 请使用 systemd 服务实现开机启动（见 README）。</span></div>`}
@@ -749,6 +771,8 @@ async function renderSettings(r) {
     </div></div>`;
   paintTargets();
   loadDataPanel();
+  loadPolicies();
+  $('#add-policy').onclick = () => policyDialog();
   const form = $('#set-form');
   const dirty = () => {
     if ($('#save-bar')) return;
@@ -817,6 +841,91 @@ function targetDialog(t) {
     } catch (err) {
       const fld = err.data && err.data.field && $(`[data-f="${err.data.field}"]`, box);
       if (fld) { fld.classList.add('invalid'); $('.err', fld).textContent = err.message; if (err.data.field === 'api_url') $('details', box).open = true; } else toast(err.message, 'bad');
+    } finally { e.target.classList.remove('loading'); }
+  };
+}
+
+// ---------- cleanup policies ----------
+async function loadPolicies() {
+  const el = $('#policies'); if (!el) return;
+  try {
+    if (!S.tasks.length) S.tasks = (await api('GET', '/api/tasks')).tasks;
+    S.policies = (await api('GET', '/api/data/policies')).policies;
+  } catch (e) { el.innerHTML = `<div class="callout bad">${icon('alert')}<span>${esc(e.message)}</span></div>`; return; }
+  const ps = S.policies;
+  el.innerHTML = ps.length ? ps.map((p) => `<div class="target"><div class="ti">${icon('clock')}</div><div class="tm"><b>${esc(p.name)} ${p.enabled ? '<span class="tag ok">自动执行中</span>' : '<span class="tag">已停用</span>'}</b>
+      <small>${esc(policyTargetText(p))} · 发布超过 ${p.days} 天的内容</small>
+      <small>${p.last_run ? '上次执行 ' + esc(rel(new Date(p.last_run * 1000).toISOString())) + `，清理 ${p.last_deleted} 条` : '尚未执行'}${p.total_deleted ? ` · 累计 ${p.total_deleted.toLocaleString()} 条` : ''}</small></div>
+      <button class="btn sm" data-pl="run" data-id="${p.id}">${icon('play')}立即执行</button><button class="icon-btn" data-pl="edit" data-id="${p.id}" title="编辑">${icon('edit')}</button><button class="icon-btn" data-pl="del" data-id="${p.id}" title="移除策略">${icon('trash')}</button></div>`).join('')
+    : `<div class="callout info">${icon('info')}<span>还没有清理策略。新建一个策略，为某个任务设置“超过 N 天自动清理”。</span></div>`;
+  el.onclick = async (e) => {
+    const b = e.target.closest('[data-pl]'); if (!b) return;
+    const p = ps.find((x) => x.id === +b.dataset.id); if (!p) return;
+    if (b.dataset.pl === 'edit') return policyDialog(p);
+    if (b.dataset.pl === 'del') {
+      if (!(await confirmDialog({ title: `移除策略“${p.name}”？`, body: '只移除这条规则本身，不会删除任何帖子；之后将不再自动清理。', ok: '移除策略', danger: true }))) return;
+      try { await api('DELETE', '/api/data/policies/' + p.id); toast('已移除策略'); } catch (err) { toast(err.message, 'bad'); }
+      return loadPolicies();
+    }
+    let pv;
+    try { pv = await api('POST', '/api/data/policies/preview', p); } catch (err) { toast(err.message, 'bad'); return; }
+    if (!pv.matches) { toast('当前没有符合条件的内容需要清理'); return; }
+    if (!(await confirmDialog({ title: `立即执行“${p.name}”？`, body: `将清理 ${pv.matches.toLocaleString()} 条命中记录${pv.posts ? `（其中 ${pv.posts.toLocaleString()} 条帖子不再被任何任务引用，会一并清理）` : ''}${pv.pending ? `，并取消 ${pv.pending} 条尚未发送的推送` : ''}。此操作无法撤销。`, ok: '立即清理', danger: true }))) return;
+    b.classList.add('loading');
+    try { const r = await api('POST', '/api/data/policies/' + p.id + '/run'); toast(`已清理 ${r.deleted} 条`, 'ok'); } catch (err) { toast(err.message, 'bad'); }
+    loadPolicies(); loadDataPanel();
+  };
+}
+function policyTargetText(p) {
+  if (p.all_tasks) return '全部任务';
+  const names = p.task_ids.map((id) => (S.tasks.find((t) => t.id === id) || {}).name).filter(Boolean);
+  if (!names.length) return '任务已删除';
+  return names.length > 3 ? names.slice(0, 3).join('、') + ` 等 ${names.length} 个任务` : names.join('、');
+}
+function policyDialog(p) {
+  const editing = !!p;
+  p = p || { name: '', enabled: true, all_tasks: false, task_ids: [], days: 3 };
+  const box = openModal(`<div class="m-head"><h2>${editing ? '编辑清理策略' : '新建清理策略'}</h2><button class="icon-btn" data-close>${icon('x')}</button></div>
+    <div class="m-body">
+      <div class="field" data-f="name"><label>策略名称</label><input class="input" name="name" value="${esc(p.name)}" maxlength="40" placeholder="例如：画师A 只留 3 天" autofocus><span class="err"></span></div>
+      <div class="field" data-f="tasks"><label>应用到哪些任务</label>
+        <label class="check sm" style="margin-bottom:6px"><input type="checkbox" name="all_tasks" ${p.all_tasks ? 'checked' : ''}>全部任务（包括以后新建的任务）</label>
+        <div class="chk-list" id="pl-tasks">${S.tasks.map((t) => `<label class="check sm"><input type="checkbox" value="${t.id}" ${p.task_ids.includes(t.id) ? 'checked' : ''}>${esc(t.name)} <span class="muted small">${t.match_count}</span></label>`).join('') || '<span class="muted small">暂无任务</span>'}</div><span class="err"></span></div>
+      <div class="field" data-f="days"><label>清理发布超过多少天的内容</label><div class="row"><input class="input" type="number" name="days" min="1" max="3650" value="${p.days}" style="max-width:120px"><span class="muted">天</span>
+        <span class="seg" id="pl-quick">${[1, 3, 7, 30, 90].map((n) => `<button type="button" data-d="${n}">${n} 天</button>`).join('')}</span></div>
+        <span class="hint">按帖子的发布时间计算。同一帖子若还被其他任务命中，只清理本任务的记录，帖子会保留给其他任务。</span><span class="err"></span></div>
+      <div class="field"><label class="switch"><input type="checkbox" name="enabled" ${p.enabled ? 'checked' : ''}><span class="track"></span><span>自动执行（每小时一次）</span></label></div>
+      <div id="pl-preview" class="muted small"></div>
+    </div>
+    <div class="m-foot"><button class="btn" data-close>取消</button><button class="btn primary" id="pl-save">${editing ? '保存' : '创建策略'}</button></div>`, 'mid');
+  const f = (n) => $(`[name="${n}"]`, box);
+  const read = () => ({ name: f('name').value, enabled: f('enabled').checked, all_tasks: f('all_tasks').checked, task_ids: $$('#pl-tasks input:checked', box).map((c) => Number(c.value)), days: Number(f('days').value) });
+  const syncAll = () => { $('#pl-tasks', box).style.opacity = f('all_tasks').checked ? '.45' : ''; $$('#pl-tasks input', box).forEach((c) => { c.disabled = f('all_tasks').checked; }); };
+  let timer;
+  const preview = () => { clearTimeout(timer); timer = setTimeout(async () => {
+    const body = read(); const el = $('#pl-preview', box); if (!el) return;
+    if (!body.all_tasks && !body.task_ids.length) { el.textContent = ''; return; }
+    try { const pv = await api('POST', '/api/data/policies/preview', { ...body, name: body.name || '预览' }); el.innerHTML = pv.matches ? `${icon('info')} 按当前数据，首次执行会清理 <b>${pv.matches.toLocaleString()}</b> 条命中记录。` : `${icon('check')} 按当前数据，暂时没有需要清理的内容。`; }
+    catch { el.textContent = ''; }
+  }, 250); };
+  syncAll(); preview();
+  box.addEventListener('change', () => { syncAll(); preview(); });
+  f('days').addEventListener('input', preview);
+  $('#pl-quick', box).onclick = (e) => { const b = e.target.closest('[data-d]'); if (!b) return; f('days').value = b.dataset.d; preview(); };
+  $('#pl-save', box).onclick = async (e) => {
+    const body = read();
+    $$('.field', box).forEach((x) => { x.classList.remove('invalid'); const er = $('.err', x); if (er) er.textContent = ''; });
+    const fail = (fld, msg) => { const x = $(`[data-f="${fld}"]`, box); x.classList.add('invalid'); $('.err', x).textContent = msg; };
+    if (!body.name.trim()) return fail('name', '请给策略取一个名字');
+    if (!body.all_tasks && !body.task_ids.length) return fail('tasks', '请至少选择一个任务，或勾选“全部任务”');
+    if (!(body.days >= 1 && body.days <= 3650)) return fail('days', '请输入 1–3650 之间的天数');
+    e.target.classList.add('loading');
+    try {
+      await api(editing ? 'PUT' : 'POST', editing ? '/api/data/policies/' + p.id : '/api/data/policies', body);
+      closeModal(); toast(editing ? '策略已保存' : '策略已创建' + (body.enabled ? '，将在一小时内首次执行' : ''), 'ok'); loadPolicies();
+    } catch (err) {
+      const m = err.message || '';
+      if (m.includes('名')) fail('name', m); else if (m.includes('任务')) fail('tasks', m); else if (m.includes('天')) fail('days', m); else toast(m, 'bad');
     } finally { e.target.classList.remove('loading'); }
   };
 }

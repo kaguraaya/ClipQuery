@@ -605,3 +605,17 @@ func (s *Store) KnownIDs(ctx context.Context, source string, ids []string) (map[
 	}
 	return out, rows.Err()
 }
+
+// RenameTask changes only the display name (rules, schedule and history are
+// untouched, so nothing is re-pushed).
+func (s *Store) RenameTask(ctx context.Context, id int64, name string) error {
+	row, err := s.GetTask(ctx, id)
+	if err != nil {
+		return err
+	}
+	row.Name = name
+	cfg, _ := taskConfig(&row.Task)
+	_, err = s.DB.ExecContext(ctx, `UPDATE tasks SET name=?, config=?, updated_at=? WHERE id=?`, name, cfg, time.Now().Unix(), id)
+	s.invalidate()
+	return err
+}
