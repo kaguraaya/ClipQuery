@@ -49,7 +49,8 @@ import httpx
 
 import probe_drill as PD
 from booth.checkout import (LOCKED, CheckoutResult, cart_verdict, fast_prepare, open_launchpad_page, pairs_diff,
-                            recaptcha_token, run_checkout, spec_pairs, start_early_probes, step3_fields, warm_recaptcha)
+                            recaptcha_token, run_checkout, spec_pairs, start_early_probes, step3_fields, warm_recaptcha,
+                            early_hit_ok)
 from booth.common import (JS_CART_ADD, JS_CART_ENSURE, JS_CART_REMOVE, LOG_DIR, connect, fetch_json, load_config, log,
                           pick_variations, resolve_proxy)
 from booth.http_engine import HttpEngine
@@ -296,6 +297,12 @@ class L5Drill(Exp):
     def default_variants(self):
         return list(self.lab.args.drill_variants)
 
+    def pairs(self):
+        """基线 = early-warm@30+90（现在的正式做法），其它每种做法都和它逐轮配对。"""
+        vs = self.variants
+        base = "early-warm@30+90" if "early-warm@30+90" in vs else vs[0]
+        return [(base, v) for v in vs if v != base]
+
     async def setup(self):
         t = self.lab.test
         self.shop = await self.open(f"https://{t['sub']}.booth.pm/items/{t['item']}")
@@ -334,6 +341,8 @@ class L5Drill(Exp):
             self.cf += 1
         return {"ms": r.get("ready"), "ok": str(r.get("result", "")).startswith("ready"), "result": r.get("result"),
                 "add_done": r.get("add_done"), "early": r.get("early"), "early_hit_at": r.get("early_hit_at"),
+                "early_rank": r.get("early_rank"), "early_tries": r.get("early_tries"), "probes": r.get("probes"),
+                "step3_tries": r.get("step3_tries"), "other_ready": r.get("other_ready"), "gain_max": r.get("gain_max"),
                 "st3_seg": (r.get("st3") or {}).get("seg"), "last": r.get("last"), "err": r.get("err")}
 
 
@@ -532,11 +541,9 @@ class L7Lock(Exp):
         t_add0 = time.perf_counter()
         add_task = asyncio.ensure_future(self.shop.evaluate(JS_CART_ADD, {"vid": t["vid"], "manual": True}))
         early = ver = None
-        ver_sent = asyncio.Event()
         if spec:
             async def verify():
                 await asyncio.wait({add_task}, timeout=0.03)   # 加购发出后 30ms，或加购一返回（先到者）
-                ver_sent.set()
                 p = await fast_prepare(lp, t["uuid"], cfg.payment_type, self.csrf, max_tries=1, token_mode="none")
                 if not (p.get("ok") and p.get("pairs")):
                     await add_task
@@ -544,7 +551,8 @@ class L7Lock(Exp):
                 return p, time.perf_counter()
             ver = asyncio.ensure_future(verify())
         elif cfg.early_confirm_ms:
-            early = start_early_probes(lp, t["uuid"], cfg.payment_type, self.csrf, cfg.early_confirm_ms, add_task)
+            early = start_early_probes(lp, t["uuid"], cfg.payment_type, self.csrf, cfg.early_confirm_ms, add_task,
+                                       accept=lambda q: early_hit_ok(q, t["price"], cfg))
         try:
             r = await add_task
         except Exception as e:
@@ -559,14 +567,19 @@ class L7Lock(Exp):
         out: dict = {"add_done": round((t_add - t_add0) * 1000)}
         try:
             if spec:
-                # 核对用的确认页请求必须先于提交发出（提交后购物车会被清空，再读就读不到了）
-                await asyncio.wait_for(ver_sent.wait(), 5)
-                await asyncio.sleep(0.005)
-                res = await self.run_spec(lp, live, tok.get("token") or "")
+                # 先核对、再提交：模板字段和服务器这次给的确认页完全一致（含金额）才提交，否则不下单。
+                # 这样不会提交错误金额的订单；代价是这里测不出预算字段的提速（提速上限看 L5 的 gain_max），
+                # 这一项只验证「用模板字段换上新 CSRF / 令牌提交」能被 BOOTH 接受、pixiv 页金额正确。
                 p, t_ver = await ver
                 diff = pairs_diff(spec_pairs(self.template, self.csrf, ""), p.get("pairs"))
+                spec_amt = next((int(x) for k, x in self.template if k == "amount_of_customer_payment"), None)
                 out.update(spec_match=not diff, spec_diff=diff[:8], verify_at=round((t_ver - t_add0) * 1000),
                            verify_amount=p.get("amount"))
+                if diff or (spec_amt is not None and p.get("amount") != spec_amt):
+                    if live:
+                        await self.shop.evaluate(JS_CART_REMOVE, {"vid": t["vid"]})
+                    return {**out, "ok": False, "err": f"模板和这次的确认页不一致 {diff[:5]}，没有提交"}
+                res = await self.run_spec(lp, live, tok.get("token") or "")
             else:
                 res = await run_checkout(lp, t["uuid"], cfg, tag="lab", route="direct_step3",
                                          expected_total=t["price"], pre_create=pre_create,
@@ -605,7 +618,7 @@ class L7Lock(Exp):
         return out
 
     async def run_spec(self, lp, live: bool, token: str) -> CheckoutResult:
-        """预算字段提前提交：加购一返回就用模板字段提交（不等确认页）。只在 page 模式（不点确认）下真实提交。"""
+        """用模板字段（换上新的 CSRF / 令牌）提交。调用前已经核对过模板和这次的确认页一致；只在 page 模式（不点确认）下真实提交。"""
         from booth.checkout import _submit_create_flag, make_marker
         cfg = self.lab.cfg
         T: dict = {}
@@ -647,11 +660,23 @@ class L8Idle(Exp):
     max_rounds = 2
     gap = 0.5
     timeout = 120.0
+    KA_JS = ("() => fetch('/robots.txt?ka=' + Date.now(), {cache: 'no-store', credentials: 'include'})"
+             ".then(r => r.status).catch(() => 0)")
+
     def default_variants(self):
-        return [f"idle-{g:g}" for g in self.lab.args.idle_gaps]
+        # idle-G：空闲 G 秒（期间不发任何请求）
+        # ka-G：空闲 G 秒，但期间按正式流程的间隔（polling.tab_keepalive_interval）保活 → 相当于开售时的「第一次」
+        # collide-G：空闲 G 秒后，保活请求和要测的请求同时发出 → 保活刚好撞上开抢时会不会拖慢
+        return [f"idle-{g:g}" for g in self.lab.args.idle_gaps] + list(self.lab.args.idle_extra)
 
     def pairs(self):
-        return []
+        vs = self.variants
+        out = []
+        for v in vs:
+            kind, g = v.split("-", 1)
+            if kind in ("ka", "collide") and f"idle-{g}" in vs:
+                out.append((f"idle-{g}", v))
+        return out
 
     async def setup(self):
         t = self.lab.target
@@ -671,10 +696,27 @@ class L8Idle(Exp):
         return {n: (r if isinstance(r, dict) else {"ok": False, "err": repr(r)[:60]}) for n, r in zip(names, rs)}
 
     async def trial(self, v):
-        g = float(v.split("-")[1])
+        kind, gs = v.split("-", 1)
+        g = float(gs)
         await self.ping_all()                 # 先用一次（建立/唤醒连接）
-        await asyncio.sleep(g)                # 空闲 g 秒（不计入）
-        rs = await self.ping_all()
+        if kind == "ka":
+            iv = self.lab.cfg.tab_keepalive_seconds
+            end = time.perf_counter() + g
+            while True:                       # 和正式流程一样定时保活，最后一次保活到测量之间的空闲 < 间隔
+                left = end - time.perf_counter()
+                if left <= 0:
+                    break
+                await asyncio.sleep(min(iv, left))
+                if end - time.perf_counter() > 0.05:
+                    await asyncio.gather(*[p.evaluate(self.KA_JS) for p in self.tabs.values()], return_exceptions=True)
+        else:
+            await asyncio.sleep(g)            # 空闲 g 秒（不计入）
+        if kind == "collide":
+            ka = [asyncio.ensure_future(p.evaluate(self.KA_JS)) for p in self.tabs.values()]
+            rs = await self.ping_all()
+            await asyncio.gather(*ka, return_exceptions=True)
+        else:
+            rs = await self.ping_all()
         hosts = {n: {"new": r.get("newConn"), "ms": round(r["total"]) if r.get("total") is not None else None,
                      "ok": bool(r.get("ok"))} for n, r in rs.items()}
         xs = [h["ms"] for h in hosts.values() if h["ms"] is not None]
@@ -810,6 +852,9 @@ class Lab:
         for e in exps:
             blocks = len(e.only_blocks) if e.only_blocks else self.args.blocks
             rounds = min(self.args.reps, e.max_rounds or self.args.reps) if e.id != "L7" else self.args.lock_reps
+            if e.id == "L8":       # 每次 = 空闲时长 + 两轮请求
+                tot += blocks * rounds * sum(float(v.split("-", 1)[1]) + 1.5 for v in e.variants) + blocks * 15
+                continue
             tot += blocks * (rounds + 1) * len(e.variants) * per.get(e.id, 2) + blocks * 15
         return tot + (self.args.blocks - 1) * self.args.block_gap
 
@@ -891,7 +936,7 @@ def analyze(trials: list[dict], exps: list[Exp]) -> tuple[list[str], dict]:
         if not ts and not extra:
             continue
         L += ["", f"【{e.id}】{e.title}  单位：{e.unit}"]
-        L.append(f"  {'做法':16} {'成功':>7} {'P50':>6} {'P95':>6} {'去掉网络异常 P50':>14}  各段 P50            离群")
+        L.append(f"  {'做法':16} {'成功':>7} {'P50':>6} {'P95':>6} {'P95-P50':>8} {'去掉网络异常 P50':>14}  各段 P50            离群")
         es: dict = {}
         seen = [t["variant"] for t in extra] + [t["variant"] for t in ts]
         order = [v for v in e.default_variants() if v in seen] + [v for v in dict.fromkeys(seen)
@@ -908,10 +953,10 @@ def analyze(trials: list[dict], exps: list[Exp]) -> tuple[list[str], dict]:
             bm = [round(statistics.median([t["ms"] for t in ok if t.get("block") == b])) for b in blocks]
             p50, p95 = round(statistics.median(xs)), round(PD.pct(xs, 0.95))
             unstable = len(bm) >= 2 and p50 and (max(bm) - min(bm)) / p50 > 0.25 and max(bm) - min(bm) > 20
-            es[v] = {"n": len(vt), "ok": len(ok), "p50": p50, "p95": p95, "block_p50": bm,
+            es[v] = {"n": len(vt), "ok": len(ok), "p50": p50, "p95": p95, "tail": p95 - p50, "block_p50": bm,
                      "clean_p50": round(statistics.median(clean)) if clean else None, "outliers": _mad_out(xs),
                      "unstable": unstable}
-            L.append(f"  {v:16} {len(ok):>3}/{len(vt):<3} {p50:>6} {p95:>6} {es[v]['clean_p50'] or '-':>14}  "
+            L.append(f"  {v:16} {len(ok):>3}/{len(vt):<3} {p50:>6} {p95:>6} {p95 - p50:>8} {es[v]['clean_p50'] or '-':>14}  "
                      f"{'/'.join(map(str, bm)):18} {es[v]['outliers']}"
                      + ("  ⚠ 各段差别 >25% 且 >20ms，不稳定" if unstable else ""))
             collection.append((e.id, v, p50, p95, len(ok), len(vt)))
@@ -966,6 +1011,7 @@ def analyze(trials: list[dict], exps: list[Exp]) -> tuple[list[str], dict]:
                 if ad:
                     L.append(f"  {v} 加购完成 P50 {round(statistics.median(ad))} / P95 {round(PD.pct(ad, 0.95))}，"
                              f">400ms {sum(x > 400 for x in ad)} 次")
+            L += early_lines(ts)
             L += spec_lines(ts)
         if e.id == "L7":
             for t in ts:
@@ -986,6 +1032,54 @@ def analyze(trials: list[dict], exps: list[Exp]) -> tuple[list[str], dict]:
     return L, summ
 
 
+def early_lines(ts: list[dict]) -> list[str]:
+    """L5：每种做法的确认页请求数、超时/退回，提前确认的命中情况，两种核对顺序在同一轮数据上的比较，
+    以及「事先就有有效确认页数据」最多能省多少（gain_max = 可以提交 − 除确认页外都好了）。"""
+    out = []
+    for v in dict.fromkeys(t["variant"] for t in ts):
+        vt = [t for t in ts if t["variant"] == v]
+        if v.startswith("spec"):
+            continue
+        reqs = [(t.get("early_tries") or 0) + ((t.get("step3_tries") or 1) if t.get("early") != "hit" else 0)
+                for t in vt if t.get("ok")]
+        to = sum(t.get("result") == "timeout" for t in vt)
+        line = (f"  {v}：确认页请求 平均 {statistics.mean(reqs):.2f} 个/轮" if reqs else f"  {v}：")
+        line += f"，超时 {to}，失败 {sum(not t.get('ok') for t in vt)}"
+        ev = [t for t in vt if t.get("early")]
+        if ev:
+            hits = [t for t in ev if t["early"] == "hit"]
+            ranks: dict = {}
+            for t in hits:
+                ranks[t.get("early_hit_at")] = ranks.get(t.get("early_hit_at"), 0) + 1
+            line += f"；提前确认命中 {len(hits)}/{len(ev)}（按时刻 {ranks}），退回正常取 {len(ev) - len(hits)} 次"
+        gm = [t["gain_max"] for t in vt if t.get("ok") and isinstance(t.get("gain_max"), (int, float))]
+        if gm:
+            line += f"；预算字段最多还能省 P50 {round(statistics.median(gm))} / P95 {round(PD.pct(gm, 0.95))}ms"
+        out.append(line)
+    # 同一轮的试探记录：按发出顺序等 vs 按返回先后核对，各自会在什么时刻拿到能用的结果
+    diffs, inval_first, multi = [], 0, 0
+    for t in ts:
+        ps = [p for p in (t.get("probes") or []) if isinstance(p.get("done"), (int, float))]
+        if len(ps) < 2:
+            continue
+        multi += 1
+        valid = [p for p in ps if p.get("valid")]
+        if ps[0].get("ok") and not ps[0].get("valid"):
+            inval_first += 1
+        if not valid:
+            continue
+        by_sent = next(p for p in ps if p.get("valid"))
+        sent_t = max(p["done"] for p in ps[:ps.index(by_sent) + 1])
+        done_t = min(p["done"] for p in valid)
+        diffs.append(sent_t - done_t)
+    if multi:
+        d = [x for x in diffs if x > 0]
+        out.append(f"  核对顺序（同一轮数据换算）：发了 ≥2 个提前请求的 {multi} 轮里，按返回先后核对比按发出顺序等"
+                   f"更早拿到结果 {len(d)} 轮" + (f"（中位早 {round(statistics.median(d))}ms，最多 {max(d)}ms）" if d else "")
+                   + f"；第一个返回「有金额但对不上」的 {inval_first} 轮（旧做法会整轮判为没命中）")
+    return out
+
+
 def spec_lines(ts: list[dict]) -> list[str]:
     """预算字段提前提交：模板和服务器这次给的字段是否完全一致、核对结果多久到。"""
     sp = [t for t in ts if t.get("spec_match") is not None]
@@ -1004,26 +1098,31 @@ def spec_lines(ts: list[dict]) -> list[str]:
 
 
 def idle_lines(ts: list[dict]) -> list[str]:
-    """L8：每个域名、每种空闲时长，空闲后第一个请求新建连接的比例。"""
+    """L8：每个域名、每种情况，空闲后第一个请求新建连接的比例。"""
     hosts: dict = {}
     for t in ts:
-        g = t["variant"].split("-")[1]
         for h, r in (t.get("hosts") or {}).items():
-            hosts.setdefault(h, {}).setdefault(g, []).append(r)
+            hosts.setdefault(h, {}).setdefault(t["variant"], []).append(r)
     if not hosts:
         return []
-    gaps = sorted({g for d in hosts.values() for g in d}, key=float)
+    kinds = {"idle": 0, "ka": 1, "collide": 2}
+    cols = sorted({v for d in hosts.values() for v in d},
+                  key=lambda v: (kinds.get(v.split("-")[0], 9), float(v.split("-", 1)[1])))
+    name = {"idle": "空闲", "ka": "保活中空闲", "collide": "空闲后撞保活"}
+    label = lambda v: f"{name.get(v.split('-')[0], v.split('-')[0])}{v.split('-', 1)[1]}s"   # noqa: E731
     out = ["  空闲后第一个请求：新建连接次数/总次数（耗时中位 ms）"]
-    out.append("  " + "域名".ljust(30) + "".join(f"空闲{g}s".rjust(16) for g in gaps))
+    out.append("  " + "域名".ljust(30) + "".join(label(v).rjust(16) for v in cols))
     for h, d in hosts.items():
         cells = []
-        for g in gaps:
-            rs = [r for r in d.get(g, []) if r.get("ok")]
+        for v in cols:
+            rs = [r for r in d.get(v, []) if r.get("ok")]
             ms = [r["ms"] for r in rs if r.get("ms") is not None]
             cells.append((f"{sum(bool(r.get('new')) for r in rs)}/{len(rs)}" +
                           (f"({round(statistics.median(ms))})" if ms else "")).rjust(16))
         out.append("  " + h[:30].ljust(30) + "".join(cells))
-    out.append("  → 保活间隔（polling.tab_keepalive_interval）要比「开始出现新建连接」的那个空闲时长短")
+    out.append("  → 保活间隔（polling.tab_keepalive_interval）要比「开始出现新建连接」的那个空闲时长短；"
+               "「保活中空闲」全是 0 次新建 = 开售时的第一次和后面几次一样快；"
+               "「空闲后撞保活」和同样空闲时长的「空闲」耗时差不多 = 保活撞上开抢不会拖慢")
     return out
 
 
@@ -1041,19 +1140,23 @@ async def main() -> None:
     ap.add_argument("--only", nargs="+", default=[], help="只跑这些项目，如 L1 L3")
     ap.add_argument("--skip", nargs="+", default=[], help="不跑这些项目")
     ap.add_argument("--drill-variants", nargs="+",
-                    default=["manual-warm", "early-warm@30+90", "spec-warm"],
-                    help="L5 做法：manual-warm / early-warm@30+90（现在的默认）/ spec-warm（预算字段：加购一返回就可以提交，"
-                         "同时读一次确认页核对字段）等")
+                    default=["manual-warm", "early-warm@30+90", "early-warm@30+90/sent", "early-warm@30", "spec-warm"],
+                    help="L5 做法：manual-warm / early-warm@30+90（现在的默认：按返回先后核对）/ early-warm@30+90/sent"
+                         "（旧做法：按发出顺序等）/ early-warm@30（只提前一次）/ spec-warm（预算字段：加购一返回就可以提交，"
+                         "同时读一次确认页核对字段，不下单）等")
     ap.add_argument("--idle", type=float, default=25, help="L5 cold 做法的闲置秒数")
     ap.add_argument("--lock-reps", type=int, default=0, help="L7：每种做法几次（默认 0 = 不跑）")
     ap.add_argument("--lock-mode", choices=["page", "3ds"], default="page",
                     help="L7：page（默认）= 提交订单后停在 pixiv 支付页、不点确认（不触发 3D 验证，App 不会收到请求），"
                          "读页面金额并点页面上的取消；3ds = 点确认进入 3D 验证（每次要在 App 里取消）")
     ap.add_argument("--lock-variants", nargs="+", default=None,
-                    help="L7 做法。page 模式：normal（现状：提前取确认页 + 提交）/ spec（预算字段，加购一返回就提交）；"
+                    help="L7 做法。page 模式：normal（现状：提前取确认页 + 提交）/ spec（预算字段：先核对模板和这次的确认页一致再提交，只验证能用，不测提速）；"
                          "3ds 模式：pw-click / mouse-click / front-pw / front-mouse")
     ap.add_argument("--idle-gaps", nargs="+", type=float, default=[3, 8, 15, 25, 40],
                     help="L8：空闲几秒后再发请求（默认 3 8 15 25 40）")
+    ap.add_argument("--idle-extra", nargs="*", default=["ka-40", "collide-3", "collide-40"],
+                    help="L8 额外对照：ka-G = 空闲 G 秒但期间照常保活；collide-G = 空闲 G 秒后保活请求和测量请求同时发出"
+                         "（默认 ka-40 collide-3 collide-40；不写 = 不跑）")
     ap.add_argument("--seed", type=int, default=None, help="随机顺序的种子（复现同样的顺序）")
     ap.add_argument("--yes", action="store_true", help="不询问，直接开始")
     a = ap.parse_args()
@@ -1068,6 +1171,14 @@ async def main() -> None:
                 ap.error(f"不认识的 L5 做法 {v}")
         except ValueError as e:
             ap.error(str(e))
+    for v in a.idle_extra:
+        kind, _, g = v.partition("-")
+        try:
+            ok = kind in ("ka", "collide") and 0 < float(g) <= 300
+        except ValueError:
+            ok = False
+        if not ok:
+            ap.error(f"--idle-extra 写成 ka-秒数 或 collide-秒数，如 ka-40 collide-3：{v}")
     if a.lock_variants is None:
         a.lock_variants = ["normal", "spec"] if a.lock_mode == "page" else ["pw-click", "mouse-click"]
     a.lock_variants = [x for y in a.lock_variants for x in y.split(",") if x]

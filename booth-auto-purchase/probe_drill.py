@@ -33,7 +33,8 @@ import statistics
 import time
 from datetime import datetime
 
-from booth.checkout import amount_stop, cart_verdict, fast_prepare, open_launchpad_page, warm_recaptcha
+from booth.checkout import (amount_stop, cart_verdict, early_hit_ok, fast_prepare, open_launchpad_page, start_early_probes,
+                            warm_recaptcha)
 from booth.common import (JS_CART_ADD, JS_CART_ADD_FORM, JS_CART_ENSURE, JS_CART_REMOVE, LOG_DIR, connect, fetch_json,
                           is_cf_challenge_html, load_config, log, pick_variations)
 
@@ -68,8 +69,13 @@ PING = ("() => fetch('/robots.txt', {method: 'HEAD', cache: 'no-store', credenti
 
 
 def parse_variant(v: str) -> tuple[str, list[float] | None]:
-    """early-warm@30+90 → ("early-warm", [30.0, 90.0])；其它 → (v, None)。"""
+    """early-warm@30+90 → ("early-warm", [30.0, 90.0])；其它 → (v, None)。
+    结尾可以加 /sent（只对 early 有效）= 按发出顺序等待的旧做法，用 early_order() 读出。"""
+    sent = v.endswith("/sent")
+    v = v.removesuffix("/sent")
     base, _, sched = v.partition("@")
+    if sent and not base.startswith("early"):
+        raise ValueError(f"只有 early-warm 可以加 /sent：{v}/sent")
     if not sched:
         return base, None
     if not base.startswith("early"):
@@ -78,6 +84,11 @@ def parse_variant(v: str) -> tuple[str, list[float] | None]:
     if not ds or any(d <= 0 or d > 2000 for d in ds):
         raise ValueError(f"@ 后面要写 0~2000 的毫秒数，用 + 分隔：{v}")
     return base, ds
+
+
+def early_order(v: str) -> str:
+    """early-warm@30+90 → "done"（按返回先后核对，正式流程的做法）；early-warm@30+90/sent → "sent"（旧做法）。"""
+    return "sent" if v.endswith("/sent") else "done"
 
 
 def sign_test_p(wins: int, n: int) -> float:
@@ -117,30 +128,18 @@ async def one(shop, lp, cfg, uuid, vid, price, csrf, variant: str, idle: float,
 
     t0 = time.perf_counter()                          # = 收到「有货」响应
     add_task = asyncio.ensure_future(asyncio.wait_for(shop.evaluate(JS_CART_ADD, {"vid": vid, "manual": manual}), 15))
-    early_tasks: list = []
-    sched = None
+    early_t = None
     if early:
         delays = sorted(early_delays or [60])
-        r["early_delays"] = delays
-
-        async def scheduler():
-            for i, d in enumerate(delays):
-                wait = t0 + d / 1000 - time.perf_counter()
-                if wait > 0:
-                    await asyncio.sleep(wait)
-                if add_task.done():
-                    break                             # 加购已经完成：不再提前试，交给正常流程
-                # 只试一次、不跟随跳转：没取到就算了；第一次尝试开始生成令牌，之后的共用它
-                early_tasks.append((d, asyncio.ensure_future(prep(max_tries=1,
-                                                                  token_mode="share-new" if i == 0 else "share"))))
-        sched = asyncio.ensure_future(scheduler())
+        r["early_delays"], r["early_order"] = delays, early_order(variant)
+        # 和正式流程（bot.start_early_confirm）是同一个函数：按返回先后核对、金额相符才采用
+        early_t = start_early_probes(lp, uuid, cfg.payment_type, csrf, delays, add_task,
+                                     accept=lambda p: early_hit_ok(p, price or None, cfg), order=early_order(variant))
     try:
         add = await add_task
     except Exception as e:
-        if sched:
-            sched.cancel()
-        for _, t in early_tasks:
-            t.add_done_callback(lambda t: t.cancelled() or t.exception())
+        if early_t:
+            early_t.add_done_callback(lambda t: t.cancelled() or t.exception())
         return {**r, "result": "timeout" if isinstance(e, asyncio.TimeoutError) else "fail", "err": repr(e)[:100]}
     t_add = time.perf_counter()
     r["add_sent"] = round((t_add - t0) * 1000 - (add.get("ms") or 0))
@@ -182,16 +181,14 @@ async def one(shop, lp, cfg, uuid, vid, price, csrf, variant: str, idle: float,
     async def prep_main():
         if not early:
             return await prep()
-        await sched
-        misses = []
-        for d, task in early_tasks:
-            p, t = await task
-            if p.get("ok") and p.get("amount") is not None:
-                r["early"], r["early_hit_at"], r["early_tries"] = "hit", d, len(misses) + 1   # 提前取到的确认页里已经有这件商品
-                return p, t
-            misses.append(d)
-        r["early"], r["early_tries"] = "miss", len(misses)   # 都没命中（或加购太快、没来得及试）：加购完成后再取一次
-        return await prep(token_mode="share" if early_tasks else "new")
+        e = await early_t
+        r["probes"] = e.get("probes")
+        r["early_tries"] = e.get("early_tries", 0)
+        if early_hit_ok(e, price or None, cfg):
+            r["early"], r["early_hit_at"], r["early_rank"] = "hit", e.get("early_at"), e.get("early_rank")
+            return e, e.get("t_done") or time.perf_counter()
+        r["early"] = "miss"      # 都没命中（或加购太快、没来得及试）：加购完成后再取一次
+        return await prep(token_mode="share" if r["early_tries"] else "new")
     try:
         (ens, t_cart), (p, t_prep) = await asyncio.wait_for(asyncio.gather(cart(), prep_main()), 20)
     except Exception as e:
@@ -248,6 +245,10 @@ async def one(shop, lp, cfg, uuid, vid, price, csrf, variant: str, idle: float,
     if stop_r:
         return {**r, "result": "fail", "err": stop_r.detail}
     r["ready"] = round((max(t_cart, t_prep) - t0) * 1000)
+    # 「除了平台确认（确认页）以外都好了」的时刻：加购返回 + 购物车核对（令牌在正式流程里事先滚动生成，不算）。
+    # ready − other_ready = 如果事先就有一份有效的确认页数据（预算字段），这一轮最多能省多少
+    r["other_ready"] = round((max(t_cart, t_add) - t0) * 1000)
+    r["gain_max"] = max(0, r["ready"] - r["other_ready"])
     r["amount"] = p.get("amount")
     r["result"] = "ready" if (r.get("step3_tries") or 1) == 1 and (r.get("token_tries") or 1) == 1 \
         and not r.get("refetched") else "ready_after_retry"

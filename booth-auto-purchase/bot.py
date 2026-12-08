@@ -30,7 +30,7 @@ from urllib.parse import parse_qs, urlparse
 from booth.checkout import (ABORTED, CART_EMPTY, CHECKOUT, FAILED, LAUNCHPAD, LOCKED, NEED_3DS, NEED_COBAN, NEED_HUMAN,
                             NEED_LOGIN, PIXIV_CARD_CONFIRM, READY, RECAPTCHA_ACTION, RECAPTCHA_SITE_KEY,
                             RECAPTCHA_SRC, SUCCESS, CheckoutResult, _pre_lock, amount_stop, capture_profile, cart_verdict, classify,
-                            confirm_pixiv_payment, fast_prepare, is_locked_url, open_launchpad_page, post_nav, recaptcha_token, run_checkout, start_early_probes,
+                            confirm_pixiv_payment, fast_prepare, is_locked_url, open_launchpad_page, post_nav, recaptcha_token, run_checkout, start_early_probes, early_hit_ok,
                             step3_fields, verdict_stop, warm_recaptcha)
 from booth.common import (JS_CART_ADD, JS_CART_ADD_FORM, JS_CART_ENSURE, JS_CART_REMOVE, LOG_DIR,
                           Config, ItemCfg, beep, connect, dump, fetch_json, fmt_ms,
@@ -484,7 +484,12 @@ class Bot:
     async def refresh_tabs(self) -> None:
         """进入开售窗口（开售前 lead_seconds 秒）时把预开的店铺页正常刷新一次、起跳页重新打开：
         和人在开售前刷新页面一样。浏览器在正常的页面加载里会自动完成 Cloudflare 的后台检查并更新放行凭证；
-        如果出现需要人操作的验证，现在就提醒你，而不是等到开售那一刻。"""
+        如果出现需要人操作的验证，现在就提醒你，而不是等到开售那一刻。
+        离开售不到 REFRESH_MIN_LEAD 秒时不刷新（重新打开的页面要重新建立连接、加载 reCAPTCHA，会和开售撞在一起）。"""
+        if self.cfg.window_start and self.cfg.window_start.timestamp() - self.clock.now() < self.REFRESH_MIN_LEAD:
+            log(f"离开售不到 {self.REFRESH_MIN_LEAD:.0f} 秒，不再刷新预开的页面（window.lead_seconds 建议 ≥ 60）",
+                tag="main")
+            return
         for shop in list(self.shops.values()):
             if shop.busy:
                 continue
@@ -552,6 +557,7 @@ class Bot:
 
     async def pay_warm_tick(self) -> None:
         """保活：支付预热页（pixiv）和 PayPal 页各发一轮极小请求。"""
+        self.last_pay_tick = time.monotonic()
         jobs = []
         if self.pay_page and not self.pay_page.is_closed():
             jobs.append(self.pay_page.evaluate(JS_PAY_PREWARM, {"urls": PAY_PREWARM_URLS, "frames": PAY_PREWARM_FRAMES}))
@@ -668,6 +674,14 @@ class Bot:
             self.spawn(notify(self.cfg, f"🚀 发现可购买 [{shop.sub}] {[(s.cfg.id, v['id']) for s, v in picks]}，正在下单",
                               event="detected", title="🚀 发现有货，正在下单"))
         self.spawn(self._purchase_entry(shop, picks, det))
+        self.warm_on_detect()
+
+    def warm_on_detect(self) -> None:
+        """发现有货、购买任务已经排上之后调用：顺手唤醒支付段的连接（pixiv / reCAPTCHA / PayPal）。它们要到约 1 秒后
+        （提交订单之后）才用到，即使连接断了，重新握手（约 200ms）也和加购、确认页、提交同时进行，不占用购买请求的时间；
+        BOOTH 的连接不在这里碰（加购马上就要用）。最近一次保活还不到 PAY_WARM_ON_DETECT 秒时连接肯定还活着，不发。"""
+        if time.monotonic() - getattr(self, "last_pay_tick", 0.0) > self.PAY_WARM_ON_DETECT:
+            self.spawn(self.pay_warm_tick())
 
     async def _purchase_entry(self, shop: Shop, picks, det: Detection) -> None:
         try:
@@ -684,12 +698,32 @@ class Bot:
             if not self.all_done():
                 self.kick(shop)   # 同店铺在这期间又有别的商品上架
 
+    # 计划开售时刻附近的保活安排：开售前 KA_PRE_FIRE 秒补一次（保证开售那一刻所有连接空闲不超过这么久），
+    # [开售 − KA_QUIET_BEFORE, 开售 + KA_QUIET_AFTER] 之间不发保活（这段时间是真正的购买请求在用连接）。
+    KA_PRE_FIRE, KA_QUIET_BEFORE, KA_QUIET_AFTER = 2.0, 0.5, 8.0
+    PAY_WARM_ON_DETECT = 3.0
+    REFRESH_MIN_LEAD = 20.0
+
+    def ka_delay(self, interval: float) -> float:
+        """下一次保活前要等多久。平时 = interval；设置了计划开售时刻（window.start）时按上面的安排避开开售瞬间。
+        没有计划时刻（补货监控）时靠 interval 本身：连接空闲最多 interval 秒，远小于实测会被断开的 14~36 秒。"""
+        if not self.cfg.window_start or self.drill:
+            return interval
+        sale, now = self.cfg.window_start.timestamp(), self.clock.now()
+        pre, q0, q1 = sale - self.KA_PRE_FIRE, sale - self.KA_QUIET_BEFORE, sale + self.KA_QUIET_AFTER
+        nxt = now + interval
+        if now < pre - 0.05 and nxt > pre:
+            return pre - now                       # 落在「开售前 2 秒」这一刻
+        if q0 <= now < q1 or q0 <= nxt < q1:
+            return max(0.05, q1 - now)             # 安静期：跳到开售后再继续
+        return interval
+
     async def keepalive_http(self) -> None:
         """定时给结算域名、空闲的店铺域名发 HEAD，保持 TCP/TLS/HTTP2 连接一直是热的；
         起跳页同时保持到结算域名和 google（reCAPTCHA）的连接。"""
         ka = self.cfg.keepalive_seconds
         while not self.all_done():
-            await asyncio.sleep(ka)
+            await asyncio.sleep(self.ka_delay(ka))
             now = time.monotonic()
             urls = [LAUNCHPAD] + [f"https://{s.sub}.booth.pm/robots.txt" for s in self.shops.values()
                                   if now - self.engine.last_used.get(f"{s.sub}.booth.pm", 0) > ka]
@@ -704,13 +738,13 @@ class Bot:
         每 tab_keepalive_seconds 秒在预开的标签页里各发一个极小请求。实测浏览器的连接空闲 14~36 秒就可能被断开，
         之后第一个请求要重新握手（+200ms），所以间隔比 HTTP 引擎的短。"""
         while not self.all_done():
-            await asyncio.sleep(self.cfg.tab_keepalive_seconds)
+            await asyncio.sleep(self.ka_delay(self.cfg.tab_keepalive_seconds))
             jobs = []
             if self.token_page and not self.token_page.is_closed():
                 jobs.append(self._eval_quiet(self.token_page, JS_KEEPALIVE_PAGE, RECAPTCHA_SRC))
             jobs.append(self.pay_warm_tick())
-            if self.cfg.tab_keepalive:
-                jobs += [self._tab_ping(p) for s in self.shops.values() for p in (s.page, s.launch)
+            if self.cfg.tab_keepalive:     # 正在购买的店铺不用保活：它的页面正在发真正的请求
+                jobs += [self._tab_ping(p) for s in self.shops.values() if not s.busy for p in (s.page, s.launch)
                          if p is not None and not p.is_closed()]
             await asyncio.gather(*jobs)
 
@@ -799,7 +833,7 @@ class Bot:
                 st.attempts += 1
                 add_t = self.spawn(self.cart_add(shop, v["id"], st.cfg.id, tl))
                 if len(todo) == 1 and not http_checkout:
-                    early = self.start_early_confirm(shop, add_t, tl)
+                    early = self.start_early_confirm(shop, add_t, tl, int(v.get("price") or 0) or None)
                 if await add_t:
                     added.append((st, v))
             if not added:
@@ -981,7 +1015,7 @@ class Bot:
         return {LOCKED: "locked", SUCCESS: "paid", NEED_HUMAN: "need_human", NEED_LOGIN: "need_human",
                 NEED_3DS: "need_human", NEED_COBAN: "need_human"}.get(status, "result")
 
-    def start_early_confirm(self, shop: Shop, add_t: asyncio.Task, tl: Timeline):
+    def start_early_confirm(self, shop: Shop, add_t: asyncio.Task, tl: Timeline, expected_total=None):
         """提前取确认页（checkout.early_confirm_ms，默认 [30, 90]）：加购请求发出后按设定的毫秒数，在起跳页上各试一次
         取确认页（只试一次、不跟随跳转、第一次开始生成令牌，之后的共用）。加购完成后不再发新的。
         和 probe_drill.py 的 early-warm 是同一套逻辑。返回任务：结果是第一个取到订单字段的那次（附 early_at /
@@ -991,7 +1025,9 @@ class Bot:
         if not (cfg.early_confirm_ms and cfg.fast_create and cfg.route == "direct_step3" and not shop.launch_bad
                 and page is not None and not page.is_closed() and urlparse(page.url).netloc == "checkout.booth.pm"):
             return None
-        task = start_early_probes(page, shop.uuid, cfg.payment_type, shop.csrf, cfg.early_confirm_ms, add_t)
+        # 按返回先后核对，第一份「金额和这次要买的商品相符」的立刻采用（和 _fast_path 里的判断相同）
+        task = start_early_probes(page, shop.uuid, cfg.payment_type, shop.csrf, cfg.early_confirm_ms, add_t,
+                                  accept=lambda r: early_hit_ok(r, expected_total, cfg))
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
         task.page = page                       # 只在同一个起跳页上结算时才用（令牌和页面状态都在这个页面里）
@@ -1784,6 +1820,7 @@ class Bot:
                 continue
             log(f"🚀 发现可购买: {[(s.cfg.id, v['id']) for s, v in picks]}", tag="poll")
             self.spawn(self.purchase(shop, picks, t_detect))
+            self.warm_on_detect()
 
     async def fetch_item(self, item_id: int, sub: str | None) -> dict:
         """优先在店铺子域名的标签页里轮询（同源请求）：这样加入购物车要用的连接一直是热的。"""

@@ -737,29 +737,80 @@ def early_hit_ok(prep: dict | None, expected_total, cfg) -> bool:
                 and not _amount_bad(prep.get("amount"), expected_total, cfg))
 
 
-def start_early_probes(page, uuid: str, payment_type: str, csrf: str | None, delays, add_t) -> asyncio.Task:
+def start_early_probes(page, uuid: str, payment_type: str, csrf: str | None, delays, add_t,
+                       accept=None, order: str = "done") -> asyncio.Task:
     """提前取确认页：加购请求发出后（调用时刻 = 起点）按 delays 毫秒各试一次取确认页（只试一次、不跟随跳转、
-    第一次开始生成令牌，之后的共用）；加购完成后不再发新的。结果 = 第一个取到订单字段和金额的那次
-    （附 early_at / early_tries），都没取到返回 {"early_tries": n}。正式流程（bot）和试验（probe_lab）共用。"""
+    第一次开始生成令牌，之后的共用）；加购完成后不再发新的。正式流程（bot）和试验（probe_lab / probe_drill）共用。
+
+    accept(r)：这份确认页能不能直接用（正式流程 = 有订单字段、金额和这次要买的商品相符）。默认只要求有字段和金额。
+    order="done"（默认）：按「哪个先返回」核对，第一份通过 accept 的立刻采用；已经有能用的结果时不再发后面的。
+      它取到结果的时刻 ≤ 按发出顺序等待的做法（后者采用的那份也在候选里，只可能更晚），而且不会因为第一份
+      「有金额但不对」就整体判为没命中。
+    order="sent"：旧做法（按发出顺序逐个等），只留给试验对照。
+    结果 = 采用的那份（附 early_at / early_tries / probes），都不能用返回 {"early_tries": n, "probes": [...]}；
+    probes = 每一次试探的记录 {at, sent, done, ok, valid}（毫秒，相对起点），用来离线比较两种顺序、算多发了几个请求。"""
     t0 = time.perf_counter()
+    accept = accept or (lambda r: bool(r.get("ok") and r.get("amount") is not None))
+
+    def rel(x) -> int | None:
+        return round((x - t0) * 1000) if isinstance(x, (int, float)) else None
 
     async def run() -> dict:
-        probes: list = []
-        for i, d in enumerate(delays):
-            wait = t0 + d / 1000 - time.perf_counter()
-            if wait > 0 and not add_t.done():
-                await asyncio.wait({add_t}, timeout=wait)
-            if add_t.done():
-                break                      # 加购已经完成：交给正常流程
-            probes.append((d, asyncio.ensure_future(fast_prepare(
-                page, uuid, payment_type, csrf, max_tries=1, token_mode="share-new" if i == 0 else "share"))))
-        for n, (d, p) in enumerate(probes, 1):
-            r = await p
-            if r.get("ok") and r.get("amount") is not None:
-                for _, rest in probes[n:]:  # 后面的结果不再需要
+        probes: list = []          # [(delay, task)]，按发出顺序
+        recs: dict = {}
+        found: list = []
+
+        async def one(i: int, d: float) -> tuple:
+            r = await fast_prepare(page, uuid, payment_type, csrf, max_tries=1,
+                                   token_mode="share-new" if i == 0 else "share")
+            try:
+                ok = bool(accept(r))
+            except Exception:
+                ok = False
+            recs[d] = {"at": d, "sent": rel(r.get("t_call")), "done": rel(r.get("t_done")),
+                       "ok": bool(r.get("ok")), "valid": ok}
+            return d, r, ok
+
+        def take(d, r) -> dict:
+            for _, rest in probes:   # 后面的结果不再需要
+                if not rest.done():
                     rest.add_done_callback(lambda f: f.cancelled() or f.exception())
-                return {**r, "early_at": d, "early_tries": n}
-        return {"early_tries": len(probes)}
+            n = [x for x, _ in probes].index(d) + 1
+            return {**r, "early_at": d, "early_tries": len(probes), "early_rank": n,
+                    "probes": [recs.get(x, {"at": x}) for x, _ in probes]}
+
+        def harvest(done) -> None:
+            if order != "done":
+                return
+            fin = [f.result() for f in done if not f.cancelled() and f.exception() is None]
+            fin = [x for x in fin if x[2]]
+            if fin and not found:
+                found.append(min(fin, key=lambda x: x[1].get("t_done") or 0))
+
+        for i, d in enumerate(delays):
+            while not found and not add_t.done():
+                wait = t0 + d / 1000 - time.perf_counter()
+                if wait <= 0:
+                    break
+                live = {t for _, t in probes if not t.done()} if order == "done" else set()
+                done, _ = await asyncio.wait({add_t} | live, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
+                harvest(done - {add_t})
+            if found or add_t.done():
+                break                      # 已经有能用的 / 加购已经完成：不再发新的
+            probes.append((d, asyncio.ensure_future(one(i, d))))
+        if order == "done":
+            live = {t for _, t in probes}
+            while not found and live:
+                done, live = await asyncio.wait(live, return_when=asyncio.FIRST_COMPLETED)
+                harvest(done)
+            if found:
+                return take(found[0][0], found[0][1])
+        else:
+            for d, p in probes:        # 旧做法：第一份「有字段和金额」的就交出去（能不能用由调用方再判断）
+                _, r, _ok = await p
+                if r.get("ok") and r.get("amount") is not None:
+                    return take(d, r)
+        return {"early_tries": len(probes), "probes": [recs.get(x, {"at": x}) for x, _ in probes]}
     return asyncio.ensure_future(run())
 
 
@@ -1085,6 +1136,14 @@ def _pre_lock(cfg: Config | None) -> bool:
     return bool(cfg and cfg.payment_type == "ucc" and cfg.checkout_retries > 0)
 
 
+def _probe_note(p: dict | None) -> str:
+    """每次提前试探：@发出时刻→返回时刻（✔能用 / ✘不能用）。"""
+    ps = (p or {}).get("probes") or []
+    if not ps:
+        return ""
+    return " " + " ".join(f"@{x.get('at'):g}→{x.get('done', '?')}ms{'✔' if x.get('valid') else '✘'}" for x in ps)
+
+
 def _amount_bad(amount, expected_total, cfg) -> str | None:
     if expected_total is not None and amount is not None:
         if amount < expected_total or amount > expected_total + cfg.max_extra_yen:
@@ -1107,9 +1166,10 @@ async def _fast_path(page, shop_uuid, cfg, *, tag, T, t0, token, expected_total,
             except (Exception, asyncio.CancelledError):
                 p = None
             if early_hit_ok(p, expected_total, cfg):
-                T["early"] = f"命中@{p.get('early_at')}ms（第 {p.get('early_tries')} 次）"
+                T["early"] = (f"命中@{p.get('early_at')}ms（共发 {p.get('early_tries')} 个，采用第 {p.get('early_rank', '?')} 个）"
+                              + _probe_note(p))
                 return p
-            T["early"] = f"未命中（试了 {(p or {}).get('early_tries', 0)} 次）"
+            T["early"] = f"未命中（试了 {(p or {}).get('early_tries', 0)} 次）" + _probe_note(p)
             return await fast_prepare(page, shop_uuid, cfg.payment_type, token,
                                       token_mode="share" if (p or {}).get("early_tries") else "new")
         return await fast_prepare(page, shop_uuid, cfg.payment_type, token)

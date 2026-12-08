@@ -307,11 +307,12 @@ run.bat probe_monitor <商品ID> --watch --interval 30
 ## 试验模式（离开售还早时用：一次跑完所有试验，整理成报告）
 
 ```bash
-# 只读：连接空闲多久会被断开（决定保活间隔）
+# 只读：连接空闲多久会被断开（决定保活间隔）、保活开着时第一次是否一样快、保活撞上开抢会不会拖慢
 run.bat probe_lab --target-item <目标店铺售罄商品ID> --only L8
-# 加购（不下单）：现状 / 提前取确认页 / 预算字段
+# 加购（不下单）：现状（30+90，按返回先后核对）/ 旧顺序 / 只提前一次 / 不提前 / 预算字段
 run.bat probe_lab --target-item <同上> --test-item <测试商品ID> --payment ucc --only L5
-# 提交到 pixiv 支付页但不点确认（不触发 3D 验证，App 不会收到请求）：读页面金额、试着点取消
+# 提交到 pixiv 支付页但不点确认（不触发 3D 验证，App 不会收到请求）：读页面金额、试着点取消；
+# spec 先核对模板和这次的确认页一致才提交（不一致就不下单）
 run.bat probe_lab --target-item <同上> --test-item <测试商品ID> --payment ucc --only L7 --lock-reps 3
 # 真实锁单（可选，每次都要在手机 App 里取消；PayPal 可能在同一笔订单上再弹一次）
 run.bat probe_lab --target-item <同上> --test-item <测试商品ID> --payment ucc --only L7 --lock-mode 3ds --lock-reps 2
@@ -332,6 +333,16 @@ run.bat probe_lab --target-item <同上> --only L1 L2 L3 L4 L6
   → 新增 PayPal 保活标签页、reCAPTCHA 两种连接 + 跨站框架保活、浏览器保活间隔 5 秒；
 - App 收到 10 次请求但只有 6 笔订单：是 PayPal 取消后在同一笔订单上再发起一次 3D 验证，不是重复下单；
 - 监控接口（L1）几种写法差别不显著；新开店铺页约 380ms、新开起跳页约 90ms，开售前提前打开即可。
+
+**第 2 轮的改动**（2026-12-08，详见 docs/chain-breakdown.md「预热和开抢的时间安排」「提前确认的核对顺序」）：
+
+- 「第一次慢」查下来不是第一次本身，而是连接空闲太久（14~36 秒会被断开）和新页面的第一个 reCAPTCHA 令牌；
+  预热都在开售前做完，保活让开售那一刻的连接最多空闲 5 秒；
+- 设置了开售时刻时：开售前 2 秒补一次保活，开售前 0.5 秒 ~ 开售后 8 秒不发保活；离开售不到 20 秒不再刷新预开的页面；
+- 发现有货后顺手唤醒支付段（pixiv / reCAPTCHA / PayPal）的连接，握手和加购、提交同时进行；
+- 提前确认改为按返回先后核对、第一份金额相符的立即采用（不会比原来慢，修掉「第一份金额对不上就整轮作废」）；
+- 试验：L5 记录每轮「预算字段最多能省多少」、两种核对顺序的对比；L7 spec 改为先核对再提交；L8 加 ka / collide 对照；
+  报告加 P95−P50、确认页请求数 / 轮、超时和退回次数。
 
 试验项目、全部优化想法和对应的试验见 [docs/experiments.md](docs/experiments.md)。
 

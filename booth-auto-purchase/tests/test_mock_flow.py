@@ -503,6 +503,72 @@ async def poll_order_unit() -> bool:
     return len(calls) == 2 and calls[0][1] == [1, 2] and calls[0][0] < 400 and calls[1][1] == [3]
 
 
+async def early_order_unit() -> tuple[bool, str]:
+    """提前确认的核对顺序：按返回先后核对、金额对不上的不采用、已经有能用的就不再发后面的。"""
+    from booth.checkout import start_early_probes
+
+    class FakePage:
+        def __init__(self, plan):
+            self.plan, self.n = plan, 0
+
+        async def evaluate(self, js, arg=None):
+            i = self.n
+            self.n += 1
+            d, r = self.plan[i]
+            await asyncio.sleep(d)
+            return dict(r)
+    ok_r = {"ok": True, "amount": 1000, "pairs": [["a", "1"]]}
+    bad_r = {"ok": True, "amount": 9999, "pairs": [["a", "1"]]}
+    acc = lambda r: bool(r.get("ok") and r.get("amount") == 1000)   # noqa: E731
+    notes = []
+
+    async def run(plan, order):
+        pg = FakePage(plan)
+        add_t = asyncio.ensure_future(asyncio.sleep(5))
+        t0 = time.perf_counter()
+        r = await start_early_probes(pg, "u", "ucc", None, [30.0, 90.0], add_t, accept=acc, order=order)
+        add_t.cancel()
+        return r, (time.perf_counter() - t0) * 1000, pg.n
+    # A：先发的慢（300ms）、后发的快（40ms），两个都能用 → 按返回先后在 ~130ms 拿到；按发出顺序要等到 ~330ms
+    a_done, ta_done, _ = await run([(0.30, ok_r), (0.04, ok_r)], "done")
+    a_sent, ta_sent, _ = await run([(0.30, ok_r), (0.04, ok_r)], "sent")
+    A = a_done.get("early_at") == 90.0 and ta_done < 250 and ta_sent > 280 and len(a_done.get("probes") or []) == 2
+    notes.append(f"A done@{a_done.get('early_at')} {ta_done:.0f}ms / sent {ta_sent:.0f}ms")
+    # B：第一个很快返回但金额对不上 → 按返回先后会等第二个（能用）；旧做法把第一个交出去（调用方判为没命中）
+    b_done, _, _ = await run([(0.02, bad_r), (0.05, ok_r)], "done")
+    b_sent, _, _ = await run([(0.02, bad_r), (0.05, ok_r)], "sent")
+    B = b_done.get("early_at") == 90.0 and b_sent.get("amount") == 9999
+    notes.append(f"B done@{b_done.get('early_at')} sent amount {b_sent.get('amount')}")
+    # C：第一个在第二个该发之前就返回、能用 → 不再发第二个
+    c_done, tc, n = await run([(0.02, ok_r), (0.02, ok_r)], "done")
+    C = c_done.get("early_at") == 30.0 and n == 1 and c_done.get("early_tries") == 1 and tc < 85
+    notes.append(f"C n={n} {tc:.0f}ms")
+    # D：都不能用 → 返回 early_tries 和每次的记录
+    d_done, _, _ = await run([(0.02, bad_r), (0.02, bad_r)], "done")
+    D = "early_at" not in d_done and d_done.get("early_tries") == 2 and all(not p["valid"] for p in d_done["probes"])
+    return A and B and C and D, "; ".join(notes)
+
+
+def ka_delay_unit() -> bool:
+    """计划开售时刻附近的保活安排：开售前 2 秒补一次，开售前 0.5 秒到开售后 8 秒不发。"""
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    sale = 1_800_000_000.0
+
+    def at(now, iv=5.0, drill=False, start=True):
+        me = SimpleNamespace(cfg=SimpleNamespace(window_start=datetime.fromtimestamp(sale, timezone.utc) if start else None),
+                             drill=drill, clock=SimpleNamespace(now=lambda: now),
+                             KA_PRE_FIRE=2.0, KA_QUIET_BEFORE=0.5, KA_QUIET_AFTER=8.0)
+        return botmod.Bot.ka_delay(me, iv)
+    return (abs(at(sale - 60) - 5.0) < 1e-6                 # 远离开售：照常
+            and abs(at(sale - 4.0) - 2.0) < 1e-6            # 下一次会越过「开售前 2 秒」→ 正好落在那一刻
+            and abs(at(sale - 2.0) - 10.0) < 1e-6           # 开售前 2 秒那次之后：跳过安静期，开售后 8 秒再继续
+            and abs(at(sale + 1.0) - 7.0) < 1e-6            # 安静期内
+            and abs(at(sale + 9.0) - 5.0) < 1e-6            # 安静期后：照常
+            and abs(at(sale - 4.0, start=False) - 5.0) < 1e-6
+            and abs(at(sale - 4.0, drill=True) - 5.0) < 1e-6)
+
+
 async def main() -> None:
     checks = []
 
@@ -704,6 +770,10 @@ async def main() -> None:
                    and pay_amount_verdict({"amounts": [999]}, 1000)[0] == "mismatch"))
     checks.append(("pixiv 支付确认页（实验 pay_click: mouse）：直接鼠标点击按钮中心 → 只点一次 → 锁单",
                    await pay_confirm_unit(0, "mouse")))
+    eo, note = await early_order_unit()
+    print("early_order_unit:", note)
+    checks.append(("提前确认：按返回先后核对（后发先到的能用结果立即采用）、第一个金额对不上不误判、已有结果不再多发", eo))
+    checks.append(("保活安排：开售前 2 秒补一次、开售前 0.5 秒 ~ 开售后 8 秒不发、没有计划时刻/演练照常", ka_delay_unit()))
 
     m = MockBooth(http_write_cf=True, step3_500_n=2)
     st = await run_case("[混合] 确认页两次 500 → 页面内重试", m, dry_run=False, fast_create=True, **H)
