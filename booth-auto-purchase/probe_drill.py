@@ -249,6 +249,10 @@ async def one(shop, lp, cfg, uuid, vid, price, csrf, variant: str, idle: float,
     # ready − other_ready = 如果事先就有一份有效的确认页数据（预算字段），这一轮最多能省多少
     r["other_ready"] = round((max(t_cart, t_add) - t0) * 1000)
     r["gain_max"] = max(0, r["ready"] - r["other_ready"])
+    # 同上，但把令牌实际生成完的时刻也算进去（不假设令牌事先备好）
+    t_tok = ends.get("令牌")
+    r["other_ready_tok"] = round((max(t_cart, t_add, t_tok or 0) - t0) * 1000)
+    r["gain_max_tok"] = max(0, r["ready"] - r["other_ready_tok"])
     r["amount"] = p.get("amount")
     r["result"] = "ready" if (r.get("step3_tries") or 1) == 1 and (r.get("token_tries") or 1) == 1 \
         and not r.get("refetched") else "ready_after_retry"

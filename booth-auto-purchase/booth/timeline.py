@@ -62,8 +62,10 @@ class Timeline:
             log(line, tag=self.name)
 
     def as_dict(self) -> dict:
-        return {"name": self.name, "start": wall(self.t0_wall),
+        # epoch = 本机 time.time()（秒）：和 probe_release.py 记录的「卖家放货时刻」用同一个时钟，可以直接相减
+        return {"name": self.name, "start": wall(self.t0_wall), "start_epoch": round(self.t0_wall, 3),
                 "marks": [{"step": m["label"], "at": self.at_wall(m["t"]), "since_start_ms": round(self.rel(m["t"])),
+                           "epoch": round(self.t0_wall + (m["t"] - self.t0_perf), 4),
                            "duration_ms": None if m["start"] is None else round((m["t"] - m["start"]) * 1000),
                            "note": m["note"]} for m in sorted(self.marks, key=lambda m: m["t"])]}
 

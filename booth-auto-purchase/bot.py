@@ -111,6 +111,19 @@ STATUS_MSG = {
     FAILED: "✘ 结算失败",
 }
 
+# 保活请求 + 这次有没有新建连接（同源请求的 Resource Timing：connectEnd > connectStart = 重新握手了）
+JS_TAB_PING = """
+() => {
+  const url = location.origin + '/robots.txt?ka=' + Date.now();
+  return fetch(url, {method: 'HEAD', cache: 'no-store', credentials: 'include'}).then(r => {
+    const e = performance.getEntriesByName(url).pop();
+    const nc = e ? (e.connectEnd - e.connectStart > 0 || e.secureConnectionStart > 0) : null;
+    try { if (performance.getEntriesByType('resource').length > 1500) performance.clearResourceTimings(); } catch (x) {}
+    return {s: r.status, nc};
+  }).catch(() => ({s: 0, nc: null}));
+}
+"""
+
 JS_KEEPALIVE_PAGE = """
 (src) => Promise.all([
   fetch('/robots.txt', {method: 'HEAD', cache: 'no-store', credentials: 'include'}).then(r => r.status).catch(() => 0),
@@ -514,13 +527,13 @@ class Bot:
         log("开售前已刷新店铺页和起跳页", tag="main")
 
     @staticmethod
-    async def _tab_ping(page) -> None:
+    async def _tab_ping(page) -> bool | None:
+        """标签页内发一个极小请求保活；返回这次是否新建了连接（None = 不知道）。"""
         try:
-            await asyncio.wait_for(page.evaluate(
-                "() => fetch('/robots.txt', {method: 'HEAD', cache: 'no-store', credentials: 'include'})"
-                ".then(r => r.status).catch(() => 0)"), 5)
+            r = await asyncio.wait_for(page.evaluate(JS_TAB_PING), 5)
+            return r.get("nc") if isinstance(r, dict) else None
         except Exception:
-            pass
+            return None
 
     async def open_pay_prewarm(self, tl: Timeline | None = None) -> None:
         """预热 pixiv 支付确认页要用的资源和连接：在一个 pixiv.net 的标签页里（浏览器按顶级站点分区缓存和连接池，
@@ -581,6 +594,8 @@ class Bot:
             tl.mark("出口 IP 对比", f"失败 {e!r}"[:80], start=t)
             return
         br = parse_trace(br_txt)
+        if br.get("ip"):
+            self.egress_ip = br["ip"]
 
         def mask(ip: str | None) -> str:
             if not ip:
@@ -702,6 +717,7 @@ class Bot:
     # [开售 − KA_QUIET_BEFORE, 开售 + KA_QUIET_AFTER] 之间不发保活（这段时间是真正的购买请求在用连接）。
     KA_PRE_FIRE, KA_QUIET_BEFORE, KA_QUIET_AFTER = 2.0, 0.5, 8.0
     PAY_WARM_ON_DETECT = 3.0
+    EGRESS_EVERY = 60.0
     REFRESH_MIN_LEAD = 20.0
 
     def ka_delay(self, interval: float) -> float:
@@ -737,16 +753,62 @@ class Bot:
         """浏览器自己的连接（加购、结算、pixiv 支付页、PayPal 3D 页走的都是浏览器，不是 HTTP 引擎的连接）：
         每 tab_keepalive_seconds 秒在预开的标签页里各发一个极小请求。实测浏览器的连接空闲 14~36 秒就可能被断开，
         之后第一个请求要重新握手（+200ms），所以间隔比 HTTP 引擎的短。"""
+        last_egress = time.monotonic()
         while not self.all_done():
             await asyncio.sleep(self.ka_delay(self.cfg.tab_keepalive_seconds))
             jobs = []
             if self.token_page and not self.token_page.is_closed():
                 jobs.append(self._eval_quiet(self.token_page, JS_KEEPALIVE_PAGE, RECAPTCHA_SRC))
             jobs.append(self.pay_warm_tick())
+            pings = []
             if self.cfg.tab_keepalive:     # 正在购买的店铺不用保活：它的页面正在发真正的请求
-                jobs += [self._tab_ping(p) for s in self.shops.values() if not s.busy for p in (s.page, s.launch)
+                pings = [self._tab_ping(p) for s in self.shops.values() if not s.busy for p in (s.page, s.launch)
                          if p is not None and not p.is_closed()]
-            await asyncio.gather(*jobs)
+            if self.pay_page and not self.pay_page.is_closed():
+                pings.append(self._tab_ping(self.pay_page))
+            rs = await asyncio.gather(*jobs, *pings)
+            ncs = [x for x in rs[len(jobs):] if x is not None]
+            reset = self.note_reconnects(ncs)
+            if reset or time.monotonic() - last_egress > self.EGRESS_EVERY:
+                last_egress = time.monotonic()
+                await self.watch_egress()
+
+    def note_reconnects(self, ncs: list[bool]) -> bool:
+        """保活时 ≥2 个标签页（不同域名）同时重新建立连接 = 本机代理 / 网络把所有连接一起断了（第 2 轮 L8：
+        所有域名总是同一时刻断开）。保活间隔内连接本来不会因为空闲被断；还出现说明线路不稳，开售那一刻可能多 200~300ms。"""
+        n = sum(ncs)
+        if n < 2 or n * 2 < len(ncs):
+            return False
+        self.conn_resets = getattr(self, "conn_resets", 0) + 1
+        now = time.monotonic()
+        if now - getattr(self, "_reset_logged", 0.0) > 60:
+            self._reset_logged = now
+            log(f"⚠ 保活时 {n}/{len(ncs)} 个标签页的连接同时重新建立（本次运行第 {self.conn_resets} 次）："
+                f"本机代理 / 网络在断开连接。开售前请把代理固定在一个节点（关掉自动测速切换、"
+                f"「切换节点时断开连接」），避免开售那一刻重新握手、或者出口 IP 变化触发 Cloudflare 验证", tag="keepalive")
+        return True
+
+    async def watch_egress(self) -> None:
+        """运行中定时看浏览器的出口 IP 有没有变（Cloudflare 的放行凭证和 IP 绑定，变了可能要重新验证）。"""
+        if not (self.token_page and not self.token_page.is_closed()):
+            return
+        js = "() => fetch('/cdn-cgi/trace', {cache: 'no-store'}).then(r => r.text()).catch(e => '')"
+        try:
+            ip = parse_trace(await asyncio.wait_for(self.token_page.evaluate(js), 8)).get("ip")
+        except Exception:
+            return
+        if not ip:
+            return
+        first = getattr(self, "egress_ip", None)
+        if first is None:
+            self.egress_ip = ip
+        elif ip != first and ip != getattr(self, "_egress_warned", None):
+            self._egress_warned = ip
+            self.egress_changes = getattr(self, "egress_changes", 0) + 1
+            msg = ("⚠ 浏览器的出口 IP 变了（代理换了节点？）。Cloudflare 的放行凭证和 IP 绑定，加购 / 结算可能被要求重新验证："
+                   "开售前请固定代理节点；如果店铺页出现验证，请在 Chrome 里完成")
+            log(msg, tag="keepalive")
+            await notify(self.cfg, msg, event="need_human")
 
     @staticmethod
     async def _eval_quiet(page, js, arg=None) -> None:
@@ -1912,6 +1974,9 @@ class Bot:
                 for rep in self.reports:
                     for line in rep.splitlines():
                         log(line, tag="report")
+            if getattr(self, "conn_resets", 0) or getattr(self, "egress_changes", 0):
+                log(f"线路稳定性：保活期间所有连接同时重建 {getattr(self, 'conn_resets', 0)} 次，"
+                    f"出口 IP 变化 {getattr(self, 'egress_changes', 0)} 次（都应该是 0；不是 0 请固定代理节点）", tag="main")
             log("所有商品已处理完毕", tag="main")
             await notify(cfg, "BOOTH bot：所有商品已处理完毕")
         finally:

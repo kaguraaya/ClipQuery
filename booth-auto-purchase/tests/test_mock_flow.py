@@ -569,6 +569,40 @@ def ka_delay_unit() -> bool:
             and abs(at(sale - 4.0, drill=True) - 5.0) < 1e-6)
 
 
+def reconnect_unit() -> bool:
+    """保活时 ≥2 个标签页、且超过一半同时新建连接 → 记一次「所有连接同时重建」。"""
+    from types import SimpleNamespace
+    me = SimpleNamespace()
+    f = lambda ncs: botmod.Bot.note_reconnects(me, ncs)   # noqa: E731
+    return (f([False, False, False]) is False and f([True, False, False]) is False
+            and f([True, True, False]) is True and f([True, True, True, True]) is True
+            and f([True, True, False, False, False]) is False and me.conn_resets == 2)
+
+
+def release_report_unit() -> bool:
+    """放货报告：取「发现有货之前最后一个收到响应的卖家写请求」为起点；放货之后发出的轮询仍是无货 → 接口滞后。"""
+    import release_report as RR
+    from booth.timeline import Timeline
+    tl = Timeline("buy:t")
+    t0p, t0w = tl.t0_perf, tl.t0_wall
+    tl.mark("上一次「无货」轮询：发出", at=t0p - 0.30)
+    tl.mark("「有货」轮询：发出", at=t0p - 0.10)
+    tl.mark("发现有货（起点）", at=t0p)
+    tl.mark("加购请求发出 vid=1", at=t0p + 0.01)
+    tl.mark("浏览器：提交请求实际发出（网络事件）", at=t0p + 0.50)
+    d = tl.as_dict()
+    writes = [{"kind": "write", "method": "POST", "host": "manage.booth.pm", "path": "/a", "sent": t0w - 5, "head": t0w - 4.9},
+              {"kind": "write", "method": "PATCH", "host": "manage.booth.pm", "path": "/b", "sent": t0w - 0.6,
+               "head": t0w - 0.5, "status": 200},
+              {"kind": "write", "method": "POST", "host": "manage.booth.pm", "path": "/c", "sent": t0w + 3, "head": t0w + 3.1}]
+    r = RR.analyze(writes, d)
+    ms = dict((n, x) for n, x, _ in r["milestones"])
+    lines = RR.report([r])
+    return (r["release"]["path"] == "/b" and abs(ms["发现有货"] - 500) <= 2 and abs(ms["订单提交发出"] - 1000) <= 2
+            and abs(r.get("api_lag_min", 0) - 200) <= 2 and any("接口比后台晚更新" in x for x in lines)
+            and all("epoch" in m for m in d["marks"]) and "start_epoch" in d)
+
+
 async def main() -> None:
     checks = []
 
@@ -774,6 +808,8 @@ async def main() -> None:
     print("early_order_unit:", note)
     checks.append(("提前确认：按返回先后核对（后发先到的能用结果立即采用）、第一个金额对不上不误判、已有结果不再多发", eo))
     checks.append(("保活安排：开售前 2 秒补一次、开售前 0.5 秒 ~ 开售后 8 秒不发、没有计划时刻/演练照常", ka_delay_unit()))
+    checks.append(("保活发现 ≥2 个标签页同时新建连接 → 记为「所有连接同时重建」（代理 / 网络断连接）", reconnect_unit()))
+    checks.append(("放货报告：以发现前最后一个已响应的卖家写请求为起点、算出各段耗时和商品接口滞后", release_report_unit()))
 
     m = MockBooth(http_write_cf=True, step3_500_n=2)
     st = await run_case("[混合] 确认页两次 500 → 页面内重试", m, dry_run=False, fast_create=True, **H)

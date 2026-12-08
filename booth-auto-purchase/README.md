@@ -344,6 +344,21 @@ run.bat probe_lab --target-item <同上> --only L1 L2 L3 L4 L6
 - 试验：L5 记录每轮「预算字段最多能省多少」、两种核对顺序的对比；L7 spec 改为先核对再提交；L8 加 ka / collide 对照；
   报告加 P95−P50、确认页请求数 / 轮、超时和退回次数。
 
+## 用自己的店铺做真实测试（第 3 轮）
+
+用另一个 pixiv 账号开店，上架只有 1 个库存的便宜商品，就可以不碰别人的库存测两件事
+（详细步骤见 docs/experiments.md 第 3 节）：
+
+- **库存在哪一步被占住**：`run.bat probe_lab --target-item <A> --test-item <A> --payment ucc --only L9`
+  在加购后、提交后（pixiv 支付页）、（`--lock-mode 3ds`）3D 验证页、取消后，各读一次「别人看到的」商品状态；
+- **真实全程耗时**：`start_chrome_seller_windows.bat`（卖家账号的第二个 Chrome，端口 9223）→ `run.bat probe_release`
+  → `run.bat bot` → 在卖家后台把库存从 0 改成 1 → `run.bat release_report`，得到
+  「放货 → 发现有货 → 加购 → 提交发出 → pixiv 按钮可点 → 3D 验证页」每一段的耗时，以及商品接口有没有比后台晚更新。
+- **同店其它商品的字段能不能当模板**：`--spec-item <B>`（L5 spec-xitem，不下单）。
+
+运行中的线路检查：保活时如果多个标签页的连接同时重新建立（本机代理断开连接），或者出口 IP 变了（代理换节点），
+都会报警，运行结束时也会汇总。开售前请把代理固定在一个节点。
+
 试验项目、全部优化想法和对应的试验见 [docs/experiments.md](docs/experiments.md)。
 
 ## 浏览器 ↔ 服务器对话记录

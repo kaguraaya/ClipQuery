@@ -70,7 +70,10 @@
 | 保活请求刚好撞上开抢会不会拖慢 | 速度 | 🔬 | L8 `collide-3` / `collide-40` vs 同样空闲的 `idle-*` |
 | 开售时刻附近的保活安排（开售前 2 秒补一次，前 0.5 秒 ~ 后 8 秒不发）、发现有货时唤醒支付段连接 | 速度 | ✅ 新 | 单元测试；效果看 L7 / 正式运行的对话记录 |
 | 3D 验证失败 / 取消后 PayPal 再弹一次 | 稳定 | ✅ 已弄清 | 日志提示第 2 次 3D 验证；最终失败推送通知 |
-| 库存到底在哪一步被占住 | 了解 | 📋 | 需要一件只有 1 个库存的商品（见 chain-breakdown.md 第 5 节） |
+| 库存到底在哪一步被占住 | 了解 | 🔬 | L9：自己店铺里 1 个库存的商品，每一步读一次「别人看到的」状态（chain-breakdown.md 第 5 节） |
+| 真实「放货 → 发现 → 提交 → pixiv → 3D」全程耗时 | 速度 | 🔬 | probe_release + bot + release_report（chain-breakdown.md 第 6 节） |
+| 用同店另一件商品的确认页字段当模板（开售前备好） | 速度 | 🔬 | L5 `--spec-item`（spec-xitem） |
+| 代理断连接 / 出口 IP 中途变化 | 稳定 | ✅ 新 | bot 运行中检测并报警；L8 发现所有域名同时断开 |
 | 提交结果不明时不重复提交、先看原页面结果 | 稳定 | ✅ | test_contention |
 
 ### 准备阶段 / 整体
@@ -82,24 +85,31 @@
 | HTTP/3 是否可用（alt-svc）、走的是哪个 Cloudflare 机房 | 了解 | 🔬 | 对话记录的 proto / colo |
 | 一键启动：填好链接、时间后自动等待并抢购 | 稳定 | ✅ | setup_wizard + start |
 
-## 3. 推荐的运行顺序（第 2 轮）
+## 3. 推荐的运行顺序（第 3 轮：自己的店铺）
 
-时段不同、整体延迟会差一些，所以每个试验内部都是几种做法交替进行、分段重复，**看同一时段里的对比**，不跨天比较绝对值。
+准备：用**另一个 pixiv 账号**开一个 BOOTH 店铺（BOOTH 一般不能买自己店铺的商品），上架 2 件便宜的实体商品：
+A 库存 1（锁单测试 / 放货计时用），B 库存若干（跨商品模板用）。运费设置成一样。
 
 ```
-# A. 只读：连接空闲多久会断、保活开着时第一次是否一样快、保活撞上开抢会不会拖慢，约 17 分钟
-run.bat probe_lab --target-item <目标店铺售罄商品ID> --only L8
+# A. 库存在哪一步被占住（停在 pixiv 支付页、不点确认，App 不会收到请求）：1~2 次
+run.bat probe_lab --target-item <A> --test-item <A> --payment ucc --only L9 --lockpoint-reps 2
+#    想确认「进入 3D 时才占」：加 --lock-mode 3ds 再跑 1 次（要在 App 里取消）
+run.bat probe_lab --target-item <A> --test-item <A> --payment ucc --only L9 --lock-mode 3ds --lockpoint-reps 1
 
-# B. 加购（不下单）：现状（30+90，按返回先后）/ 旧顺序 / 只提前一次 / 不提前 / 预算字段，3 段 × 5 轮，约 15 分钟
-run.bat probe_lab --target-item <同上> --test-item <测试商品ID> --payment ucc --only L5
+# B. 同店另一件商品的字段能不能当模板（不下单）：用 B 当测试商品、A 当模板来源，或者反过来
+run.bat probe_lab --target-item <A> --test-item <B> --spec-item <A> --payment ucc --only L5
 
-# C. 提交到 pixiv 支付页、不点确认（App 不会收到请求）：normal vs spec 各 3 次 = 最多 6 笔未付款订单。
-#    spec 先核对模板一致才提交（不一致就不下单）。程序会读 pixiv 页的金额并试着点页面上的取消
-run.bat probe_lab --target-item <同上> --test-item <测试商品ID> --payment ucc --only L7 --lock-reps 3
-
-# D.（可选）真实锁单 2 次，看连接保活在 3D 页那一跳的效果（每次要在 App 里取消，可能要取消两次）
-run.bat probe_lab --target-item <同上> --test-item <测试商品ID> --payment ucc --only L7 --lock-mode 3ds --lock-variants mouse-click --lock-reps 2
+# C. 真实放货计时：A 的库存先改成 0
+#    1) start_chrome_seller_windows.bat → 在新开的 Chrome 里登录开店的账号
+#    2) run.bat probe_release            （保持运行）
+#    3) config.yaml 里 items 填 A，dry_run: false，payment ucc；run.bat bot   （买家 Chrome）
+#    4) 在卖家后台把 A 的库存改成 1 并保存 → bot 发现、下单，停在 pixiv / 3D 页（照常处理或取消）
+#    5) run.bat release_report
+#    可以重复几次（每次把库存改回 0 → 等 bot 回到监控 → 再改成 1），报告会给 P50 / P95
+#    同时另开一个窗口跑 run.bat probe_watch <A>，可以看出哪个接口先变成有货
 ```
+
+真实下单次数：A ≈ 2 次（page 模式，不付款）+ 可选 1 次 3D；C 每次 1 次。都是你自己的店铺，不涉及别人的库存。
 
 报告里每种做法都有：样本数 / 成功数、P50、P95、P95−P50（尾部有多长）、确认页请求数 / 轮、超时、退回正常取的次数。
 
