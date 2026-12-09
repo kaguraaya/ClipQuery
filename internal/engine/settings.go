@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"xmonitor/internal/provider"
 	"xmonitor/internal/provider/rsshub"
 	"xmonitor/internal/store"
 )
@@ -48,6 +49,11 @@ type Settings struct {
 	// PostRetentionDays is the age limit; AutoCleanMaxMB an optional size cap.
 	AutoClean      bool `json:"auto_clean"`
 	AutoCleanMaxMB int  `json:"auto_clean_max_mb"`
+
+	// Network: "system" follows the Windows system proxy (Clash, v2rayN …),
+	// "none" connects directly, "manual" uses ProxyURL.
+	ProxyMode string `json:"proxy_mode"`
+	ProxyURL  string `json:"proxy_url"`
 }
 
 // DefaultSettings returns the recommended defaults from the design spec.
@@ -78,6 +84,7 @@ func DefaultSettings() Settings {
 		BusyHoldSec:          30,
 		CalmSec:              60,
 		PostRetentionDays:    90,
+		ProxyMode:            provider.ProxySystem,
 	}
 }
 
@@ -146,6 +153,20 @@ func (s *Settings) Validate() error {
 	if s.AutoCleanMaxMB != 0 && s.AutoCleanMaxMB < 50 {
 		return fmt.Errorf("数据库大小上限至少 50 MB")
 	}
+	switch s.ProxyMode {
+	case "":
+		s.ProxyMode = provider.ProxySystem
+	case provider.ProxySystem, provider.ProxyNone:
+	case provider.ProxyManual:
+		u, err := provider.ParseProxyURL(s.ProxyURL)
+		if err != nil {
+			return err
+		}
+		s.ProxyURL = u.String()
+	default:
+		return fmt.Errorf("未知的代理模式")
+	}
+	s.ProxyURL = strings.TrimSpace(s.ProxyURL)
 	return nil
 }
 

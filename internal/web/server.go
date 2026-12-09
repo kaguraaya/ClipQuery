@@ -29,6 +29,7 @@ import (
 	"xmonitor/internal/model"
 	"xmonitor/internal/notify"
 	"xmonitor/internal/platform"
+	"xmonitor/internal/provider"
 	"xmonitor/internal/query"
 	"xmonitor/internal/store"
 )
@@ -299,6 +300,7 @@ func (s *Server) bootstrap(w http.ResponseWriter, r *http.Request) (any, error) 
 		"autostartSupported": platform.AutostartSupported(),
 		"platform":           platform.Describe(),
 		"dataDir":            s.DataDir,
+		"proxyEffective":     provider.EffectiveProxy("search.yahoo.co.jp"),
 		"tzOffsetSec":        offset,
 	}, nil
 }

@@ -94,6 +94,9 @@ func New(st *store.Store, box secret.Box, log *slog.Logger) *Engine {
 	e.rss = &rsshub.Provider{Client: httpc, Limiter: e.rLimit}
 	e.rss.SetBase(s.RSSHubURL)
 	e.gov.sampler = platform.NewLoadSampler().Sample
+	e.applyNetwork(s)
+	provider.Net.ImportGood(st.GetSetting(ctx, netGoodKey, ""))
+	provider.Net.OnFallback = e.onNetFallback
 	return e
 }
 
@@ -126,6 +129,7 @@ func (e *Engine) UpdateSettings(ctx context.Context, s Settings) error {
 	e.rLimit.SetRate(s.RSSHubPerMin)
 	e.yahoo.SetHTMLFallback(s.HTMLFallback)
 	e.rss.SetBase(s.RSSHubURL)
+	e.applyNetwork(s)
 	if old.Paused != s.Paused {
 		msg := "已恢复全部任务"
 		if s.Paused {
@@ -178,6 +182,7 @@ func (e *Engine) Stop(ctx context.Context) {
 	if e.cancel == nil {
 		return
 	}
+	e.saveNetGood()
 	e.cancel()
 	done := make(chan struct{})
 	go func() { e.wg.Wait(); close(done) }()

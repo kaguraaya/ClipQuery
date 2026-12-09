@@ -188,6 +188,7 @@ func (e *Engine) healthLoop() {
 	alerts := map[string]*alertState{}
 	lastCleanup := time.Time{}
 	lastPolicy := time.Time{}
+	lastNetSave := time.Now()
 	lastReport := ""
 	for {
 		select {
@@ -198,6 +199,10 @@ func (e *Engine) healthLoop() {
 		e.safe("alerts", func() { e.checkAlerts(alerts) })
 		e.safe("alerts-prune", func() { e.pruneAlerts(alerts) })
 		// Housekeeping waits while the computer is busy.
+		if time.Since(lastNetSave) > time.Hour {
+			e.safe("net-save", e.saveNetGood)
+			lastNetSave = time.Now()
+		}
 		if time.Since(lastCleanup) > 6*time.Hour && !e.AutoPaused() {
 			e.safe("cleanup", e.housekeeping)
 			lastCleanup = time.Now()

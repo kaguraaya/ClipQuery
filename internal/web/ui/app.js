@@ -724,7 +724,15 @@ async function renderSettings(r) {
         ${num('concurrency', '全局并发', '同时进行的检索数。检索主要是等待网络，CPU 占用很低；任务多时可适当调高', 1, 16, '个')}
         ${num('http_timeout_sec', 'HTTP 超时', '', 3, 60, '秒')}
         ${num('rsshub_per_min', 'RSSHub 请求预算', '', 1, 600, '次 / 分钟')}</div>
-        ${sw('html_fallback', 'JSON 接口异常时使用 HTML 页面备用解析', '仅解析页面内嵌数据，不执行任何网页脚本')}`)}
+        ${sw('html_fallback', 'JSON 接口异常时使用 HTML 页面备用解析', '仅解析页面内嵌数据，不执行任何网页脚本')}
+        <div class="grid2">
+          <div class="field"><label>网络代理</label><select class="select" data-k="proxy_mode" id="proxy-mode">
+            ${[['system', '跟随系统代理（推荐）'], ['none', '不使用代理（直连）'], ['manual', '手动填写']].map(([v, l]) => `<option value="${v}" ${s.proxy_mode === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+            <span class="hint">“跟随系统代理”会使用 Clash、v2rayN 等工具开启的 Windows 系统代理；未开启时自动直连。本机和局域网地址（如自建 RSSHub）始终直连。当前访问 Yahoo：<b>${esc(S.boot.proxyEffective || '直连')}</b></span></div>
+          <div class="field" id="proxy-url-f" ${s.proxy_mode === 'manual' ? '' : 'hidden'}><label>代理地址</label><input class="input mono" data-k="proxy_url" value="${esc(s.proxy_url || '')}" placeholder="http://127.0.0.1:7890">
+            <span class="hint">支持 http:// 和 socks5://，例如 Clash 默认 http://127.0.0.1:7890</span></div>
+        </div>
+        <div class="callout info">${icon('info')}<span>直连时如果系统 DNS 给出的地址连不上（DNS 劫持/污染），程序会自动改用此前验证过的地址或加密 DNS 查询到的地址，并在事件日志里提示；所有连接都校验 HTTPS 证书。</span></div>`)}
       ${sec('backfill', icon('deep') + '补查策略', '索引可能延迟或乱序，程序会在边界附近保留重叠窗口，并定期复查近期结果；分页均有预算上限，不会无限翻页。', `<div class="grid2">
         ${num('overlap_min', '重叠窗口', '每轮回看上次边界之前的时长', 1, 120, '分钟')}
         ${num('initial_backfill_hours', '新任务初次回填', '首次运行回看的时长（默认不推送历史）', 0, 720, '小时')}
@@ -773,6 +781,7 @@ async function renderSettings(r) {
   loadDataPanel();
   loadPolicies();
   $('#add-policy').onclick = () => policyDialog();
+  $('#proxy-mode').addEventListener('change', (e) => { $('#proxy-url-f').hidden = e.target.value !== 'manual'; });
   const form = $('#set-form');
   const dirty = () => {
     if ($('#save-bar')) return;

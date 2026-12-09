@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -106,8 +105,8 @@ const MaxBody = 4 << 20
 // NewHTTPClient builds a small shared client with connection reuse.
 func NewHTTPClient(timeout time.Duration) *http.Client {
 	tr := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           (&net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		Proxy:                 proxyFor,
+		DialContext:           Net.DialContext,
 		MaxIdleConns:          8,
 		MaxIdleConnsPerHost:   2,
 		MaxConnsPerHost:       4,
@@ -116,7 +115,7 @@ func NewHTTPClient(timeout time.Duration) *http.Client {
 		ExpectContinueTimeout: time.Second,
 		ForceAttemptHTTP2:     true,
 	}
-	return &http.Client{Timeout: timeout, Transport: tr}
+	return &http.Client{Timeout: timeout, Transport: &verifyingTransport{rt: tr, proxy: proxyFor}}
 }
 
 // ReadBody reads at most MaxBody bytes.
