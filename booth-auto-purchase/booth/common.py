@@ -71,7 +71,7 @@ class Config:
     time_sync: bool = True         # 启动时用 NTP 校准时间
     auto_confirm_payment: bool = True   # 银行卡：自动点击 pixiv 支付确认页上的按钮（之后的 3D 验证仍由你在手机上确认）
     config_path: str = ""
-    checkout_retries: int = 3      # 银行卡：锁单（点 pixiv 确认）之前的失败可以安全重试的次数
+    checkout_retries: int = 3      # 银行卡：点 pixiv 确认之前的失败可以安全重试的次数
     retry_seconds: float = 90.0    # 从发现有货算起，超过这个时间不再重试
     http_proxy: str = "auto"       # HTTP 引擎的代理：auto = 跟随系统代理（和 Chrome 一样）；none = 直连；或 http://host:port
     serverchan_sendkey: str = ""   # Server酱（³ 或 Turbo）的 SendKey，留空 = 不用
@@ -87,6 +87,8 @@ class Config:
     tab_keepalive_seconds: float = 5.0   # 浏览器标签页保活间隔：实测空闲 14~36 秒连接就可能被断开，重新握手 +200ms
     pay_prewarm_paypal: bool = True    # 另开一个 paypal.com 的标签页保持到 PayPal 的连接（浏览器按顶级站点分连接池）
     pay_amount_check: str = "warn"     # 点 pixiv 支付确认前核对页面上的金额：warn（不一致只提醒）/ stop（不一致不点）/ off
+    http_step3: bool = True            # 单件抢购时确认页走 HTTP（现状）；false = 走浏览器起跳页 + 提前取确认页（第 4 轮对比）
+    token_premint: bool = False        # 实验：计划开售前 10 秒先生成好一个 reCAPTCHA 令牌（有效 2 分钟），发现有货时直接用
     pay_no_click: bool = False         # 试验用（probe_lab L7 page 模式）：停在 pixiv 支付页，不点确认（不会触发 3D 验证）
     # 对照测试用（bench）：恢复旧行为
     legacy_dom_wait: bool = False      # 提交后总是等页面 DOMContentLoaded 再继续
@@ -198,6 +200,8 @@ def load_config(path: str | os.PathLike) -> Config:
         netlog=bool((raw.get("log") or {}).get("network", True)),
         pay_click=str(co.get("pay_click", "pw") or "pw").lower(),
         front_on_buy=bool(co.get("front_on_buy", False)),
+        token_premint=bool(co.get("token_premint", False)),
+        http_step3=bool(co.get("http_step3", True)),
         legacy_dom_wait=bool(co.get("legacy_dom_wait", False)),
         legacy_cookie_sync=bool(co.get("legacy_cookie_sync", False)),
         discord_webhook=nt.get("discord_webhook", "") or "",
@@ -209,7 +213,7 @@ def load_config(path: str | os.PathLike) -> Config:
 
 # --------------------------------------------------------------------------- notify
 
-# 事件：started / detected（发现有货）/ locked（已锁单，5 分钟内去 App 确认）/ paid（支付完成）/
+# 事件：started / detected（发现有货）/ locked（已进入 3D 验证，等待 App 确认，越快越好）/ paid（支付完成）/
 #       result（其它下单结果）/ need_human（需要人工：验证、登录、结果不明确）/ error / info
 _NOTIFY_TASKS: set = set()
 

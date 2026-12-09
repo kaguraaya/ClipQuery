@@ -3,7 +3,7 @@
     run.bat probe_lab --target-item <目标店铺里一件售罄的商品ID> --test-item <有货的便宜测试商品ID> --payment ucc
     run.bat probe_lab --target-item 123 --only L1 L3 L4            # 只跑其中几项（不需要测试商品的都是只读）
     run.bat probe_lab --target-item 123 --test-item 456 --only L7 --lock-reps 3   # 提交到 pixiv 支付页（不点确认）
-    run.bat probe_lab --target-item 123 --test-item 456 --only L7 --lock-mode 3ds --lock-reps 2   # 真实锁单（要在 App 里取消）
+    run.bat probe_lab --target-item 123 --test-item 456 --only L7 --lock-mode 3ds --lock-reps 2   # 真实走到 3D 验证页（要在 App 里取消）
 
 试验项目（--only / --skip 选择，默认全部能跑的）：
   L1 监控接口延迟        目标店铺的售罄商品：店铺域名 JSON / booth.pm JSON / 带随机参数的 JSON / 店铺页内 fetch（只读）
@@ -43,7 +43,7 @@ import random
 import statistics
 import time
 from datetime import datetime
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
 
@@ -487,7 +487,7 @@ class L7Lock(Exp):
     def title(self):
         if self.page_mode:
             return "真实提交到 pixiv 支付页（测试商品，不点确认 = 不触发 3D 验证、App 不会收到请求）"
-        return "真实锁单：提交 → pixiv 确认 → 3D 验证页（测试商品，每次要在 App 里取消）"
+        return "真实走到 3D 验证页：提交 → pixiv 确认 → 3D 验证页（测试商品，每次要在 App 里取消）"
 
     @property
     def unit(self):
@@ -569,6 +569,7 @@ class L7Lock(Exp):
     async def run(self, v: str, live: bool) -> dict:
         t, cfg = self.lab.test, self.lab.cfg
         lp = await self.open(launchpad=True)
+        self.last_page = lp            # L9 归属实验要继续观察这个页面上的支付结果
         await warm_recaptcha(lp)
         if "front" in v:
             await lp.bring_to_front()
@@ -825,7 +826,7 @@ class L9LockPoint(L7Lock):
         return bool(pick_variations(d, [t["vid"]])), str(v.get("status") or r.get("status"))
 
     async def observe(self, until_avail: bool = False, dur: float = 1.5) -> dict:
-        """隔 0.5 秒读几次（until_avail：一直读到恢复有货，最多 90 秒）。"""
+        """隔 0.5 秒读几次（until_avail：一直读到有货为止，最多 90 秒）。"""
         t0 = time.perf_counter()
         seen = []
         while True:
@@ -855,11 +856,76 @@ class L9LockPoint(L7Lock):
         if ans == "s":
             return {"ok": False, "skip": True, "err": "你选择了跳过"}
         r = await self.run("normal", live=True)
+        if not self.page_mode and r.get("status") == LOCKED and self.lab.args.lock_race:
+            r["race"] = await self.race()
+            return r
         if not self.page_mode and r.get("status") == LOCKED:
             await asyncio.to_thread(input, "[L9] 请在手机 App 里取消 / 拒绝这次付款（PayPal 可能会再弹一次，再取消一次即可），"
                                            "完成后按回车：")
             r.setdefault("obs", {})["App 里取消后"] = await self.observe(until_avail=True)
         return r
+
+    async def race(self) -> dict:
+        """归属实验（--lock-race）：你已经进了 3D 页但还没付款，这时库存被「别人」拿走（用卖家后台把库存改成 0 模拟），
+        然后你再在 App 里确认付款——看 BOOTH 怎么处理后付款的这一方（作废回购物车？还是照样成交 = 超卖？）。
+        最多是一笔 100 円的预授权；结果页和回调参数会记下来。之后请看银行 App 这笔是「待入账」还是已撤销。"""
+        out: dict = {}
+        await asyncio.to_thread(input, "[L9 归属] 先别在 App 里操作。现在到卖家后台把这件商品的库存改成 0 并保存"
+                                       "（模拟别人先付完款买走），完成后按回车：")
+        out["after_seller_zero"] = await self.observe()
+        await asyncio.to_thread(input, "[L9 归属] 现在在手机 App 里【确认】付款（模拟你后付款）。确认完按回车，"
+                                       "程序观察支付页 120 秒：")
+        page = getattr(self, "last_page", None)
+        seq, result, t0 = [], None, time.perf_counter()
+        while page is not None and time.perf_counter() - t0 < 120:
+            try:
+                u = urlparse(page.url)
+            except Exception:
+                break
+            hp = f"{u.netloc}{u.path[:50]}"
+            if not seq or seq[-1][1] != hp:
+                seq.append([round((time.perf_counter() - t0) * 1000), hp])
+            if u.netloc == "checkout.booth.pm" and u.path.startswith("/checkout/callback"):
+                result = (parse_qs(u.query).get("payment_result") or [""])[-1][:40]
+            if u.netloc.endswith("booth.pm") and not u.path.startswith("/checkout/callback") and len(seq) > 1:
+                break           # 回到了 BOOTH 的页面（购物车 / 订单完成）：有结论了
+            await asyncio.sleep(0.5)
+        out.update(seq=seq, result=result, final=seq[-1][1] if seq else None)
+        out["verdict"] = race_verdict(out.get("final"), result)
+        log(f"L9 归属实验：{out['verdict']}；经过的页面 {seq}；回调 payment_result={result}", tag="lab")
+        await asyncio.to_thread(input, "[L9 归属] 实验结束。请把卖家后台的库存改回 1，然后按回车：")
+        return out
+
+
+def race_verdict(final: str | None, result: str | None) -> str:
+    """归属实验的结论（只看最后停在哪个页面）。"""
+    f = final or ""
+    if "/cart" in f:
+        return (f"后付款的一方被作废、回到购物车（回调 {result or '-'}）→ 谁先付完款归谁；"
+                "请到银行 App 看这笔是自动撤销还是「待入账」后再退")
+    if any(x in f for x in ("orders", "complete", "thank")):
+        return "⚠ 库存已经是 0，后付款的一方仍然成交了（可能超卖）→ 请联系 BOOTH 客服确认这种情况怎么处理"
+    return f"没看到明确结果（最后停在 {f or '?'}），请看浏览器和 BOOTH 购买记录"
+
+
+def obs_had_none(o: dict) -> bool:
+    """这一阶段有没有哪一次读到「不可购买」（读取失败不算）。"""
+    return any(b not in ("addable_to_cart",) and not str(b).startswith("读取失败") for _, b in o.get("seen") or [])
+
+
+def restore_note(o: dict, ever_none: bool) -> str:
+    """取消后的说明：只有之前某个阶段真的读到过「没货」，才叫「恢复有货」。
+    一直都有货（库存从没被占住）时写成「取消操作后首次查询仍有货」——第 3 轮 L9 就是这样，之前写成「恢复」会误导。"""
+    ms = o.get("restored_ms")
+    if ms is None:
+        return ""
+    seen = o.get("seen") or []
+    first_ok = bool(seen) and seen[0][1] == "addable_to_cart"
+    if not ever_none:
+        return f"（取消操作后首次查询仍有货，+{seen[0][0] if seen else ms}ms；之前各阶段也一直有货 → 库存从没被占住，不是「恢复」）"
+    if first_ok:
+        return f"（取消操作后首次查询已经有货，+{ms}ms）"
+    return f"（之前没货，取消后 {ms}ms 恢复有货）"
 
 
 ALL_EXPS = [L1Monitor, L2Conn, L3Rtt, L4Token, L5Drill, L6Prep, L7Lock, L8Idle, L9LockPoint]
@@ -1172,11 +1238,18 @@ def analyze(trials: list[dict], exps: list[Exp]) -> tuple[list[str], dict]:
                 L.append(f"  提交前最后完成的并行步骤：{cnt}，比另一步晚 中位 "
                          f"{round(statistics.median(t['pre_margin'] for t in pl))}ms")
             for t in ts:
+                ever_none = False
                 for stage, o in (t.get("obs") or {}).items():
                     seen = " ".join(f"+{a}ms:{b}" for a, b in o.get("seen") or [])
                     L.append(f"  [库存] {t['variant']} 轮{t.get('round')} {stage}：{'有货' if o.get('avail_last') else '没货'}"
-                             + (f"（{o['restored_ms']}ms 后恢复有货）" if o.get("restored_ms") is not None else "")
-                             + f"  {seen}")
+                             + restore_note(o, ever_none) + f"  {seen}")
+                    ever_none = ever_none or obs_had_none(o)
+                rc = t.get("race")
+                if rc:
+                    z = rc.get("after_seller_zero") or {}
+                    L.append(f"  [归属] 轮{t.get('round')} 卖家改成 0 后：{'有货' if z.get('avail_last') else '没货'}；"
+                             f"再在 App 里确认付款 → {rc.get('verdict')}")
+                    L.append(f"         经过的页面 {rc.get('seq')}")
         if e.id == "L7":
             for t in ts:
                 L.append(f"  {t['variant']} 段{t.get('block')} 轮{t.get('round')}：{t.get('status')} {t.get('seg')}")
@@ -1345,6 +1418,9 @@ async def main() -> None:
     ap.add_argument("--lock-variants", nargs="+", default=None,
                     help="L7 做法。page 模式：normal（现状：提前取确认页 + 提交）/ spec（预算字段：先核对模板和这次的确认页一致再提交，只验证能用，不测提速）；"
                          "3ds 模式：pw-click / mouse-click / front-pw / front-mouse")
+    ap.add_argument("--lock-race", action="store_true",
+                    help="L9（配合 --lock-mode 3ds）：进 3D 后先在卖家后台把库存改成 0，再在 App 里确认付款，"
+                         "看后付款的一方会不会被作废（回答「先进 3D、后付款，订单归谁」）")
     ap.add_argument("--lockpoint-reps", type=int, default=1,
                     help="L9：用自己店铺里 1 个库存的测试商品看库存在哪一步被占住，做几次（默认 1；--lock-mode 3ds 时会进 3D 验证）")
     ap.add_argument("--idle-gaps", nargs="+", type=float, default=[3, 8, 15, 25, 40],
@@ -1376,6 +1452,8 @@ async def main() -> None:
             ok = False
         if not ok:
             ap.error(f"--idle-extra 写成 ka-秒数 或 collide-秒数，如 ka-40 collide-3：{v}")
+    if a.lock_race and a.lock_mode != "3ds":
+        ap.error("--lock-race 要配合 --lock-mode 3ds（要真的进 3D 页，再在 App 里确认付款）")
     if a.lock_variants is None:
         a.lock_variants = ["normal", "spec"] if a.lock_mode == "page" else ["pw-click", "mouse-click"]
     a.lock_variants = [x for y in a.lock_variants for x in y.split(",") if x]

@@ -603,6 +603,130 @@ def release_report_unit() -> bool:
             and all("epoch" in m for m in d["marks"]) and "start_epoch" in d)
 
 
+def restore_wording_unit() -> bool:
+    """L9 取消后的说明：之前一直有货 → 「取消操作后首次查询仍有货」，不说「恢复」；真没货过才叫恢复。"""
+    import probe_lab as PL
+    stock = {"seen": [[100, "addable_to_cart"]], "avail_last": True}
+    after = {"seen": [[114, "addable_to_cart"]], "avail_last": True, "restored_ms": 114}
+    sold = {"seen": [[100, "sold_out"], [600, "sold_out"]], "avail_last": False}
+    back = {"seen": [[120, "sold_out"], [650, "addable_to_cart"]], "avail_last": True, "restored_ms": 650}
+    a = PL.restore_note(after, PL.obs_had_none(stock))
+    b = PL.restore_note(back, PL.obs_had_none(sold))
+    c = PL.restore_note(after, True)
+    return ("首次查询仍有货" in a and "恢复有货" not in a and "650ms 恢复有货" in b and "已经有货" in c
+            and PL.restore_note({"seen": [], "avail_last": False}, False) == ""
+            and not PL.obs_had_none({"seen": [[1, "读取失败 x"], [2, "addable_to_cart"]]}))
+
+
+def egress_unit() -> bool:
+    """出口 IP：同一个 / 同网段不同 IP / 不同；日志里打码但能分辨两个 IP 是否相同。"""
+    f = botmod.egress_relation
+    m1, m2 = botmod.mask_ip("203.0.1.2"), botmod.mask_ip("203.0.9.9")
+    return (f("1.2.3.4", "1.2.3.4") == "same" and f("203.0.1.2", "203.0.9.9", "JP", "JP") == "same_net"
+            and f("203.0.1.2", "203.0.9.9", "JP", "US") == "different" and f("1.2.3.4", "5.6.7.8") == "different"
+            and f(None, "1.2.3.4") == "different" and f("2001:db8:1::1", "2001:db8:1::2") == "same_net"
+            and m1.startswith("203.0.x.x#") and m1 != m2 and "1.2" not in m1[7:] and botmod.mask_ip(None) == "?")
+
+
+def stall_unit() -> bool:
+    """轮询网络错误按时间聚成卡顿；两条连接都出错的卡顿单独计数。"""
+    from booth.monitor import stall_summary
+    e = [(100.0, 0, "ReadTimeout('')"), (101.6, 1, "ReadTimeout('')"), (102.0, 0, "ReadTimeout('')"),
+         (200.0, 1, "ConnectError('x')")]
+    r = stall_summary(e)
+    return (r["errors"] == 4 and r["stalls"] == 2 and r["both_lanes"] == 1 and r["kinds"]["ReadTimeout"] == 3
+            and r["longest_s"] == 2.0 and stall_summary([])["stalls"] == 0)
+
+
+def route_unit() -> bool:
+    """报告写实际结算路线：HTTP 结算时提前取确认页不参与。"""
+    from types import SimpleNamespace
+    cfg = SimpleNamespace(early_confirm_ms=[30.0, 90.0], payment_type="pixivcoban")
+    a = botmod.route_note(True, 1, cfg, False)
+    b = botmod.route_note(False, 1, cfg, True)
+    c = botmod.route_note(False, 2, cfg, False)
+    return ("HTTP 结算" in a and "不参与" in a and "@30/90ms" in b and "提前备好" in b and "加购完成后" in c
+            and a.endswith("pixivcoban"))
+
+
+def premint_unit() -> bool:
+    """备用令牌：只能用一次；太旧不用；被拒后停用。"""
+    from types import SimpleNamespace
+    me = SimpleNamespace(PREMINT_MAX_AGE=100.0, premint_off=False)
+    take = lambda: botmod.Bot.take_premint(me)    # noqa: E731
+    now = time.perf_counter()
+    me.premint = {"ok": True, "token": "T", "t1": now - 5}
+    a = take()
+    b = take()
+    me.premint = {"ok": True, "token": "T", "t1": now - 150}
+    c = take()
+    me.premint, me.premint_off = {"ok": True, "token": "T", "t1": now}, True
+    d = take()
+    return (a and a["premint"] and a["token"] == "T" and 4 <= a["age_s"] <= 6 and b is None and c is None
+            and d is None and me.premint is None)
+
+
+def timeline_resave_unit() -> bool:
+    """支付结果出来后补记一步再保存：覆盖同一个时间线文件，不另开新文件。"""
+    from booth.timeline import Timeline
+    tl = Timeline("unit:resave")
+    tl.mark("a", quiet=True)
+    n1 = tl.save()
+    tl.mark("支付完成（BOOTH 订单确认）", quiet=True)
+    n2 = tl.save()
+    p = common.LOG_DIR / n1
+    ok = n1 == n2 and "支付完成" in p.read_text(encoding="utf-8")
+    p.unlink(missing_ok=True)
+    return ok
+
+
+def race_unit() -> bool:
+    """L9 归属实验的结论：回到购物车 = 后付款的被作废；到订单页 = 可能超卖。"""
+    import probe_lab as PL
+    return ("被作废" in PL.race_verdict("booth.pm/cart", "failure") and "超卖" in PL.race_verdict("accounts.booth.pm/orders", None)
+            and "没看到明确结果" in PL.race_verdict(None, None))
+
+
+def release_group_unit() -> bool:
+    """放货报告：交替用不同结算路线时按路线分开汇总。"""
+    import release_report as RR
+    mk = lambda route, ms: {"name": "x", "route": route + "；支付=ucc；商品 [1]", "last_step": "令牌", "last_margin": 10,  # noqa: E731
+                            "milestones": [("发现有货", ms, "s"), ("可以提交（并行步骤都完成）", ms + 900, "s")]}
+    rs = [mk("HTTP 结算：a", 100), mk("HTTP 结算：a", 200), mk("浏览器结算：提前取确认页 @30/90ms", 150),
+          mk("浏览器结算：提前取确认页 @30/90ms", 160)]
+    L = []
+    for r in rs:
+        r.setdefault("release", None)
+    L = RR.report(rs)
+    return (any("汇总：HTTP 结算：a" in x for x in L) and any("汇总：浏览器结算" in x for x in L)
+            and any(x.startswith("===== 汇总（多次放货）") for x in L))
+
+
+def release_item_unit() -> bool:
+    """放货报告：知道商品 ID 时只认这个商品的 /variations 保存（别的商品的写请求不算）；算出最后完成的并行步骤。"""
+    import release_report as RR
+    from booth.timeline import Timeline
+    tl = Timeline("buy:t")
+    t0p, t0w = tl.t0_perf, tl.t0_wall
+    tl.mark("结算路线", "HTTP 结算：x；支付=ucc；商品 [42]", at=t0p, quiet=True)
+    tl.mark("发现有货（起点）", at=t0p, quiet=True)
+    tl.mark("购物车检查/清理", at=t0p + 0.30, quiet=True)
+    tl.mark("确认页数据 step3（HTTP）", at=t0p + 0.60, quiet=True)
+    tl.mark("reCAPTCHA 令牌（浏览器，并行）", at=t0p + 0.80, quiet=True)
+    tl.mark("支付完成（BOOTH 订单确认）", at=t0p + 9.0, quiet=True)
+    d = tl.as_dict()
+    W = lambda path, dt: {"kind": "write", "method": "POST", "host": "manage.booth.pm", "path": path,   # noqa: E731
+                          "sent": t0w + dt - 0.1, "head": t0w + dt, "status": 200}
+    writes = [W("/items/42", -0.40), W("/items/42/variations", -0.30), W("/items/7/variations", -0.05)]
+    r = RR.analyze(writes, d)
+    ms = dict((n, x) for n, x, _ in r["milestones"])
+    L = RR.report([r, r])
+    return (r["release"]["path"] == "/items/42/variations" and r["last_step"] == "令牌" and r["last_margin"] == 200
+            and abs(ms["可以提交（并行步骤都完成）"] - 1100) <= 2 and abs(ms["支付完成（订单确认）"] - 9300) <= 2
+            and any("实际结算路线：HTTP 结算" in x for x in L) and any("{'令牌': 2}" in x for x in L)
+            and RR.timeline_items(d["marks"]) == [42])
+
+
 async def main() -> None:
     checks = []
 
@@ -810,6 +934,15 @@ async def main() -> None:
     checks.append(("保活安排：开售前 2 秒补一次、开售前 0.5 秒 ~ 开售后 8 秒不发、没有计划时刻/演练照常", ka_delay_unit()))
     checks.append(("保活发现 ≥2 个标签页同时新建连接 → 记为「所有连接同时重建」（代理 / 网络断连接）", reconnect_unit()))
     checks.append(("放货报告：以发现前最后一个已响应的卖家写请求为起点、算出各段耗时和商品接口滞后", release_report_unit()))
+    checks.append(("L9 取消后：之前一直有货 → 写「取消操作后首次查询仍有货」，真没货过才写「恢复」", restore_wording_unit()))
+    checks.append(("出口 IP：同 IP / 同网段不同 IP / 不同 三种分开；打码后仍能分辨是否同一个", egress_unit()))
+    checks.append(("轮询网络错误聚成卡顿，两条连接同时出错单独计数", stall_unit()))
+    checks.append(("时间线写实际结算路线（HTTP 结算时提前取确认页不参与）", route_unit()))
+    checks.append(("备用令牌：只用一次、超过 100 秒不用、被拒后停用", premint_unit()))
+    checks.append(("时间线补记支付结果后覆盖同一个文件", timeline_resave_unit()))
+    checks.append(("放货报告：只认同一商品的 /variations 保存；最后完成的并行步骤；支付完成节点", release_item_unit()))
+    checks.append(("L9 归属实验：按最后停留的页面给出结论（作废 / 可能超卖 / 不明确）", race_unit()))
+    checks.append(("放货报告：交替用不同结算路线时按路线分开汇总", release_group_unit()))
 
     m = MockBooth(http_write_cf=True, step3_500_n=2)
     st = await run_case("[混合] 确认页两次 500 → 页面内重试", m, dry_run=False, fast_create=True, **H)
@@ -872,6 +1005,13 @@ async def main() -> None:
                    "不再补取），正常下单一次",
                    st == NEED_COBAN and m.created == 1 and m.create_requests == 1
                    and "命中@30" in str((r.timings or {}).get("early")) and m.step3_requests == 2))
+
+    m = MockBooth(add_resp_delay=0.25)
+    st = await run_case("[结算路线] http_step3: false → HTTP 可用也走浏览器提前取确认页", m,
+                        early_confirm_ms=[30.0, 90.0], http_step3=False, **D)
+    r = m.bot.results[-1] if m.bot.results else None
+    checks.append(("结算路线：http_step3: false（--route early）时 HTTP 结算可用也改走浏览器提前取确认页，命中并只下单一次",
+                   st == NEED_COBAN and m.created == 1 and "命中@30" in str((r.timings or {}).get("early"))))
 
     m = MockBooth(http_write_cf=True, add_commit_delay=0.25)
     st = await run_case("[提前取确认页] 加购还没生效 → 未命中，加购后正常取", m, early_confirm_ms=[30.0, 90.0], **D)

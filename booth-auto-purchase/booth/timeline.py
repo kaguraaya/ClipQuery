@@ -70,7 +70,10 @@ class Timeline:
                            "note": m["note"]} for m in sorted(self.marks, key=lambda m: m["t"])]}
 
     def save(self, prefix: str = "timeline") -> str:
-        p = LOG_DIR / f"{prefix}-{datetime.now():%Y%m%d-%H%M%S}-{self.name.replace(':', '_')}.json"
+        """第一次保存时定下文件名；之后再保存（比如支付结果出来后补记一步）覆盖同一个文件。"""
+        p = getattr(self, "_saved", None) or \
+            LOG_DIR / f"{prefix}-{datetime.now():%Y%m%d-%H%M%S}-{self.name.replace(':', '_')}.json"
+        self._saved = p
         try:
             p.write_text(json.dumps(self.as_dict(), ensure_ascii=False, indent=1), encoding="utf-8")
         except OSError:

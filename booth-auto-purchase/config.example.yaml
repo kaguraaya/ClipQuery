@@ -100,7 +100,7 @@ checkout:
   # 必须再点一次那里的确认按钮，手机发卡行 App 才会收到确认请求（之后有约 5 分钟付款时限）。
   # true = 程序自动点这一下（只点一次）；手机 App 里的 3D 验证始终由你本人完成。
   auto_confirm_payment: true
-  # 银行卡在锁单（点 pixiv 支付确认）之前商品一直在购物车里，所以下面这些情况会自动重走结算：
+  # 银行卡在点 pixiv 支付确认之前商品一直在购物车里，所以下面这些情况会自动重走结算：
   # 网络错误、错误页（纸片人）、按钮没加载出来、提交被拒绝、提交后结果不明确。
   # 重试前会重新检查购物车（商品不在了 = 被别人买走 → 停止）。coban 等其它支付方式提交后结果不明确时不重试。
   retries: 3                 # 最多再试几次
@@ -120,6 +120,14 @@ checkout:
   # 逐轮 12/15 更快（p=0.04，3 段一致），加购没有变慢（P50 114→111），45 次里命中 42 次 → 现在默认开启。
   # 不写或写 [] = 默认 [30, 90]；写 off 关闭；运行时也可以加 --early-confirm 30 90 / --early-confirm off。
   early_confirm_ms: [30, 90]
+  # 实验：计划开售前 10 秒先用官方脚本生成一个 reCAPTCHA 令牌（同样的 site key / action，2 分钟内有效、只用一次），
+  # 发现有货时直接用（第 3 轮 4 次放货里令牌 3 次是最后完成的一步，最多晚 825ms）。只在 window.start 填了时生效；
+  # 开售后 100 秒没用掉就作废、不再生成。BOOTH 拒绝时自动停用、现场生成。需要一次真实下单确认 BOOTH 接受。
+  token_premint: false
+  # 单件抢购时确认页怎么取：true（默认，现状）= HTTP 引擎在加购完成后取；false = 浏览器起跳页里提前取（early_confirm_ms）。
+  # 第 3 轮 4 次真实放货走的都是 HTTP：加购发出 → 可以提交 P50 约 1.1s；L5 里浏览器提前取 P50 567ms（不同时间、不是逐轮对比）。
+  # 第 4 轮放货测试时交替用 run.bat bot --route http / --route early，release_report 会按路线分开汇总，再决定默认值。
+  http_step3: true
   # （实验，默认不变）pixiv 支付确认按钮怎么点：pw = Playwright 的 click（会先检查按钮可见/稳定，现状）；
   # mouse = 按钮一出现就直接在按钮中心发一次真实鼠标点击（浏览器里和手点一样），省掉那几项检查。
   # 你说库存是在 3D 验证弹出时才被占住，所以「点确认 → 3D 页」这一段也算抢购时间。用 probe_lab 的 L7 比较后再决定。
@@ -151,7 +159,7 @@ notify:
   # Server酱（手机推送）：填 SendKey 即可，支持 Server酱³（sctp 开头）和 Turbo 版（SCT 开头）
   serverchan_sendkey: ""
   # 推送哪些事件：all，或从下面选：
-  #   started 启动 / detected 发现有货 / locked 已锁单（5 分钟内去 App 确认，最重要）/ paid 支付完成 /
+  #   started 启动 / detected 发现有货 / locked 已进入 3D 等待确认（5 分钟内去 App 确认，最重要；付款完成前库存没被占住）/ paid 支付完成 /
   #   need_human 需要人工（验证、登录、结果不明确、没能点 pixiv 确认）/ result 其它结果
   events: [all]
   discord_webhook: ""

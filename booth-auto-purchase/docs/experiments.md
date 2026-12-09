@@ -115,6 +115,37 @@ run.bat probe_lab --target-item <A> --test-item <B> --spec-item <A> --payment uc
 
 每次结果在 `logs/lab-<时间>/`：`report.txt`、`trials.jsonl`、`netlog-*.jsonl`，整个文件夹打包发我。
 
+## 3b. 第 4 轮运行顺序（2026-12-09 之后）
+
+第 3 轮的结论：到 3D 验证页库存都没被占住（BOOTH：付款完成、订单确定时才确保库存）。所以比赛的终点是**付款完成**，
+不是「进入 3D」。这一轮回答三件事，真实下单都在你自己的店铺、100 円商品上：
+
+```
+# A. 归属实验（1 次，最多一笔 100 円预授权）：你已经进 3D、还没付款时库存被「别人」拿走，你再付款会怎样
+#    进 3D 后程序会提示：先到卖家后台把库存改成 0 → 再在 App 里【确认】付款 → 程序记下 BOOTH 怎么处理
+run.bat probe_lab --target-item <A> --test-item <A> --payment ucc --only L9 --lock-mode 3ds --lock-race
+#    之后看银行 App：这笔是自动撤销，还是「待入账」再退款。BOOTH 的购买记录里有没有这笔订单。
+
+# B. coban vs 银行卡：放货 → 付款完成（BOOTH 订单确定）。正式抢购本来就要真实付款，这里各做 1~2 次
+#    1) start_chrome_seller_windows.bat、run.bat probe_release（同第 3 轮）
+#    2) config.yaml：items 填 A，dry_run: false，checkout.payment_type: pixivcoban（coban 先充值好）
+#    3) run.bat bot → 卖家后台把 A 的库存改成 1 → bot 下单、打开 coban 支付页 → 你马上点确认付款
+#       （coban 页还没自动点击：这次程序会把页面上的按钮记到日志「coban 支付页结构」，下一轮据此加自动点击）
+#    4) 换成 payment_type: ucc 再来一次（进 3D 后马上在 App 里确认）
+#    5) run.bat release_report → 每次都有「放货 → … → 支付完成（订单确认）」
+#    卖家那边收到的钱扣掉手续费后回到你自己手里；记得把订单按正常流程处理（取消 / 发货给自己）。
+
+# C. 只测速度（不下单，dry_run: true）：再做 6~8 次放货，交替 run.bat bot --route http 和 run.bat bot --route early
+#    （http = 现在的 HTTP 取确认页；early = 浏览器起跳页提前取确认页）。release_report 按路线分开汇总 P50 / P95，
+#    也看令牌 iframe 保活后「令牌是最后一步」有没有消失（第 3 轮令牌最后完成 3/4 次）
+
+# D. 可选：备用令牌（checkout.token_premint: true，window.start 填计划开售时刻）。只有真实提交才能确认 BOOTH
+#    接受提前几十秒生成的令牌，所以放在 B 的某一次里一起试；被拒时程序会自动停用并现场生成，日志里有提示。
+```
+
+报告要看：每种做法的样本数、P50、P95、P95−P50、失败 / 超时 / 退回 / 结果不明确的次数；线路稳定性三项
+（出口 IP 不一致、轮询超时卡顿、保活时连接同时重建）在日志末尾「线路稳定性」里单独列出。
+
 ## 4. 之后的路线
 
 1. ~~A、B 第 1 轮~~（2026-12-08 已完成）：提前取确认页 30+90 改为默认；S6~S8 拆清；找到连接冷热问题并修复；

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import random
 import sys
@@ -30,14 +31,14 @@ from urllib.parse import parse_qs, urlparse
 from booth.checkout import (ABORTED, CART_EMPTY, CHECKOUT, FAILED, LAUNCHPAD, LOCKED, NEED_3DS, NEED_COBAN, NEED_HUMAN,
                             NEED_LOGIN, PIXIV_CARD_CONFIRM, READY, RECAPTCHA_ACTION, RECAPTCHA_SITE_KEY,
                             RECAPTCHA_SRC, SUCCESS, CheckoutResult, _pre_lock, amount_stop, capture_profile, cart_verdict, classify,
-                            confirm_pixiv_payment, fast_prepare, is_locked_url, open_launchpad_page, post_nav, recaptcha_token, run_checkout, start_early_probes, early_hit_ok,
+                            confirm_pixiv_payment, fast_prepare, page_buttons, is_locked_url, open_launchpad_page, post_nav, recaptcha_token, run_checkout, start_early_probes, early_hit_ok,
                             step3_fields, verdict_stop, warm_recaptcha)
 from booth.common import (JS_CART_ADD, JS_CART_ADD_FORM, JS_CART_ENSURE, JS_CART_REMOVE, LOG_DIR,
                           Config, ItemCfg, beep, connect, dump, fetch_json, fmt_ms,
                           flush_notify, is_cf_challenge_html, load_config, log, notify, parse_ms_list, pick_variations,
                           resolve_proxy, snapshot)
 from booth.http_engine import HttpEngine, parse_trace
-from booth.monitor import HttpMonitor
+from booth.monitor import HttpMonitor, stall_summary
 from booth.netlog import NetLog
 from booth.timeline import Timeline, wall
 from booth.timesync import Clock, date_offset, describe, ntp_offset
@@ -63,6 +64,10 @@ PAY_PREWARM_URLS = [
 # reCAPTCHA 生成令牌的请求在 recaptcha.net 的 iframe 里发（跨站 iframe 又是另一组连接）：
 # 在预热页里放一个同样跨站的隐藏 iframe，定时刷新它，保持这组连接
 PAY_PREWARM_FRAMES = ["https://www.recaptcha.net/robots.txt"]
+# 起跳页（checkout.booth.pm）上生成令牌：reCAPTCHA 的 reload 请求在 www.google.com 的跨站 iframe 里发，用的是
+# 「booth.pm 页面里的跨站 iframe」那一组连接，主页面里 fetch google.com 保活不到它。第 3 轮 4 次真实放货里有 3 次
+# reload 新建了连接（握手 283 / 560 / 1498ms），令牌因此成了最后完成的一步。放一个同样跨站的隐藏 iframe 定时刷新它。
+TOKEN_PREWARM_FRAMES = ["https://www.google.com/robots.txt"]
 # PayPal 3D 验证页是 www.paypal.com 的顶级页面：只有 paypal.com 顶级页面里的请求能和它共用连接
 PAYPAL_PREWARM_URL = "https://www.paypal.com/robots.txt"
 PAYPAL_PREWARM_URLS = [
@@ -101,9 +106,9 @@ HTTP_TRANSPORT = None                              # 测试时替换为模拟的
 STATUS_MSG = {
     SUCCESS: "✔ 下单完成",
     READY: "🧪 dry-run 已到最终确认（未下单）",
-    NEED_COBAN: "💰 订单已提交，请在 Chrome 中完成 coban 支付确认",
-    NEED_3DS: "💳 BOOTH 订单已提交但还没锁单：请在 Chrome 里点 pixiv 支付确认",
-    LOCKED: "🔒 已锁单：请在 5 分钟内到手机发卡行 App 确认付款",
+    NEED_COBAN: "💰 订单已提交：请立刻在 Chrome 里完成 coban 支付确认（付款完成才占住库存）",
+    NEED_3DS: "💳 BOOTH 订单已提交、还没进入 3D 验证：请在 Chrome 里点 pixiv 支付确认",
+    LOCKED: "💳 已进入 3D，等待确认：请立刻到手机发卡行 App 确认付款（付款完成前库存没被占住，谁先付完归谁）",
     NEED_HUMAN: "👀 需要人工查看",
     NEED_LOGIN: "🔑 需要重新登录",
     ABORTED: "⛔ 已中止（购物车或金额异常，未下单）",
@@ -193,11 +198,15 @@ class Bot:
         self.clock = Clock(0.0)
         self.drill = drill
         self.drill_until = 0.0
+        self.premint: dict | None = None       # 提前备好的 reCAPTCHA 令牌（实验 token_premint）
+        self.premint_off = False
+        self.last_tok_premint = False
+        self.egress_mismatch: list[str] = []   # 预检时浏览器 / HTTP 出口 IP 不一致的说明（运行结束时汇总）
         self.reports: list[str] = []
         self.results: list[CheckoutResult] = []
         self.http_wrote = False          # HTTP 引擎做过写操作（之后要把 Cookie 写回浏览器）
         self.egress_same: bool | None = None
-        self.watch_seconds = 330.0        # 锁单后观察支付页的时长（5 分钟时限 + 余量）
+        self.watch_seconds = 330.0        # 进入 3D / coban 页后观察支付结果的时长（5 分钟时限 + 余量）
         self.cookies_stale = False        # 浏览器做过写操作（加购/结算），HTTP 引擎的 Cookie 可能旧了
         self.cookie_syncs: list[float] = []   # 每次「浏览器 → HTTP」Cookie 同步的耗时（ms）
         self.pay_page = None              # 预热 pixiv 支付页资源用的标签页
@@ -271,6 +280,7 @@ class Bot:
         t = time.perf_counter()
         rc = await warm_recaptcha(p)
         self.caps["token"] = bool(rc.get("ok"))
+        await self._eval_quiet(p, JS_PAY_PREWARM, {"urls": [], "frames": TOKEN_PREWARM_FRAMES})
         if tl:
             tl.mark("浏览器：加载 reCAPTCHA + 预热一次令牌", f"首个令牌 {fmt_ms(rc.get('first_token_ms'))}"
                     if rc.get("ok") else f"✘ {rc}", start=t)
@@ -377,7 +387,8 @@ class Bot:
         if not self.caps["token"]:
             for shop in self.shops.values():
                 shop.launch_bad = True    # 起跳页本身打不开（如验证页），不再为每个店铺等一遍
-        elif not self.caps["checkout"]:
+        elif not self.caps["checkout"] or (not cfg.http_step3 and cfg.early_confirm_ms):
+            # HTTP 结算不可用，或者选了 --route early（浏览器起跳页提前取确认页）：每个店铺预开一个起跳页
             for shop in self.shops.values():
                 t = time.perf_counter()
                 await self.open_launchpad(shop)
@@ -597,24 +608,65 @@ class Bot:
         if br.get("ip"):
             self.egress_ip = br["ip"]
 
-        def mask(ip: str | None) -> str:
-            if not ip:
-                return "?"
-            sep = ":" if ":" in ip else "."
-            parts = ip.split(sep)
-            return sep.join(parts[:2] + ["x"] * max(0, min(2, len(parts) - 2)))
-        same = bool(br.get("ip")) and br.get("ip") == ht.get("ip")
-        note = (f"浏览器 {mask(br.get('ip'))}({br.get('loc', '?')}) / HTTP {mask(ht.get('ip'))}({ht.get('loc', '?')})"
-                f" {'一致 ✔' if same else '不一致 ⚠'}")
+        rel = egress_relation(br.get("ip"), ht.get("ip"), br.get("loc"), ht.get("loc"))
+        same = rel == "same"
+        word = {"same": "一致 ✔", "same_net": "同网段、不同 IP ⚠（代理出口有多个 IP）", "different": "不一致 ⚠"}[rel]
+        note = (f"浏览器 {mask_ip(br.get('ip'))}({br.get('loc', '?')}) / HTTP {mask_ip(ht.get('ip'))}({ht.get('loc', '?')})"
+                f" {word}")
         tl.mark("出口 IP 对比（Cloudflare trace）", note, start=t)
         self.egress_same = same
-        if not same:
+        if rel == "same_net":
+            self.egress_mismatch.append(note)
+            log("⚠ 浏览器和 HTTP 引擎走的是同一个代理出口网段，但这次拿到的是不同 IP（#后面的标记不同）："
+                "代理软件按连接轮换出口 IP（负载均衡 / 多 IP 节点）。第 3 轮的两次这种情况下 HTTP 确认页照常 200、"
+                "没被 Cloudflare 拦；想彻底一致：V2RayN 里只选一个节点，关掉负载均衡 / 自动切换", tag="preflight")
+        elif not same:
+            self.egress_mismatch.append(note)
             log("⚠ 浏览器和 HTTP 引擎的出口 IP 不一致：两边走的网络不同（常见：Chrome 走代理/加速器，Python 直连）。"
                 "影响：① HTTP 写请求（加购）会被 Cloudflare 要求验证；② 直连线路可能不稳定、经常超时。"
                 "解决：config.yaml 里 http_proxy 填你代理软件的 HTTP 代理地址（如 http://127.0.0.1:7890），"
                 "或把代理软件切到 TUN/全局模式", tag="preflight")
 
-    async def get_token(self) -> dict:
+    PREMINT_LEAD = 10.0        # 计划开售前几秒生成备用令牌
+    PREMINT_MAX_AGE = 100.0    # 备用令牌超过这个秒数就不用（reCAPTCHA 令牌 2 分钟过期，留余量）
+
+    def take_premint(self) -> dict | None:
+        """取走备用令牌（只能用一次）。太旧、没有、或者本次运行已经停用时返回 None。"""
+        pm, self.premint = getattr(self, "premint", None), None
+        if not pm or getattr(self, "premint_off", False):
+            return None
+        age = time.perf_counter() - pm["t1"]
+        if age > self.PREMINT_MAX_AGE:
+            return None
+        return {**pm, "premint": True, "age_s": round(age, 1)}
+
+    async def premint_loop(self) -> None:
+        """实验（checkout.token_premint）：计划开售前 PREMINT_LEAD 秒用官方脚本生成一个令牌备用（和平时完全一样的
+        site key / action，只是提前了几秒到一分多钟；令牌 2 分钟内有效、只能用一次）。发现有货时直接拿来提交，
+        令牌不再是「最后完成的一步」。只在有计划开售时刻时做，开售后 PREMINT_MAX_AGE 秒内没用掉就作废、不再生成
+        （补货监控可能挂几个小时，不反复生成）。提交被拒（仍是确认页 / 403 / 422）且用的是备用令牌 → 本次运行停用。"""
+        if not (self.cfg.token_premint and self.cfg.window_start and not self.drill and self.caps["token"]):
+            return
+        wait = self.cfg.window_start.timestamp() - self.PREMINT_LEAD - self.clock.now()
+        if wait < -self.PREMINT_LEAD:
+            return
+        await asyncio.sleep(max(0.0, wait))
+        if self.all_done():
+            return
+        r = await self.get_token(fresh=True)
+        if r.get("ok"):
+            self.premint = r
+            log(f"已备好一个 reCAPTCHA 令牌（生成 {fmt_ms(r.get('ms'))}，{self.PREMINT_MAX_AGE:.0f} 秒内发现有货就直接用）",
+                tag="token")
+        else:
+            log(f"备用令牌生成失败（{r.get('err')}），发现有货时照常现场生成", tag="token")
+
+    async def get_token(self, fresh: bool = False) -> dict:
+        if not fresh:
+            pm = self.take_premint()
+            if pm:
+                t = time.perf_counter()
+                return {**pm, "t0": t, "t1": t}
         t0 = time.perf_counter()
         if not self.token_page or self.token_page.is_closed():
             await self.open_token_page()
@@ -759,6 +811,7 @@ class Bot:
             jobs = []
             if self.token_page and not self.token_page.is_closed():
                 jobs.append(self._eval_quiet(self.token_page, JS_KEEPALIVE_PAGE, RECAPTCHA_SRC))
+                jobs.append(self._eval_quiet(self.token_page, JS_PAY_PREWARM, {"urls": [], "frames": TOKEN_PREWARM_FRAMES}))
             jobs.append(self.pay_warm_tick())
             pings = []
             if self.cfg.tab_keepalive:     # 正在购买的店铺不用保活：它的页面正在发真正的请求
@@ -885,7 +938,12 @@ class Bot:
                                    "pos_sent": round(rel_sale(det.sent)), "pos_recv": round(rel_sale(det.recv))})
 
         async with shop.lock:
-            http_checkout = self.caps["checkout"] and self.caps["token"]
+            n_todo = len([1 for st, _ in picks if not st.done])
+            http_checkout = self.caps["checkout"] and self.caps["token"] and (
+                cfg.http_step3 or n_todo != 1 or not cfg.early_confirm_ms)
+            tl.mark("结算路线", route_note(http_checkout, n_todo, cfg,
+                                       self.premint is not None and not self.premint_off)
+                    + f"；商品 {sorted({st.cfg.id for st, _ in picks})}", at=det.recv, quiet=True)
             tok_task = self.spawn(self.get_token()) if http_checkout else None   # 令牌与加购/确认页并行
 
             added: list[tuple[ItemState, dict]] = []
@@ -910,7 +968,7 @@ class Bot:
             ensure_task = self.spawn(self.cart_ensure(shop, expected, tl))
             res = await self.checkout_once(shop, http_checkout, ensure_task, tok_task, expected, expected_total, tl,
                                            early=early)
-            # 银行卡在锁单（点 pixiv 支付确认）之前商品一直在购物车里：网络错误 / 错误页 / 提交被拒绝 / 结果不明确
+            # 银行卡在点 pixiv 支付确认之前商品一直在购物车里：网络错误 / 错误页 / 提交被拒绝 / 结果不明确
             # 都可以安全地重走结算。重试前重新检查购物车（商品不在了 = 被买走 → 中止）。
             tries = 1
             ambiguous = False        # 之前有一次提交结果不明确（服务器可能已经受理）
@@ -941,7 +999,7 @@ class Bot:
                                          res.timings, res.amount)
                     break
                 tries += 1
-                log(f"结算未完成（{res.status}：{res.detail[:100]}）→ 第 {tries} 次结算（还没锁单，可以安全重试）", tag=tag)
+                log(f"结算未完成（{res.status}：{res.detail[:100]}）→ 第 {tries} 次结算（还没进入 3D 验证，可以安全重试）", tag=tag)
                 tl.mark(f"重试结算 #{tries}", res.detail[:60])
                 ensure_task = self.spawn(self.cart_ensure(shop, expected, tl))
                 tok_task = self.spawn(self.get_token()) if http_checkout and self.caps["checkout"] else None
@@ -973,8 +1031,8 @@ class Bot:
                     s.attempts -= 1
                 s.sold_hold = time.perf_counter() + SOLD_HOLD_S
             log(f"确认已被抢走/售罄 → 继续监控；商品接口显示售罄之前（最多 {SOLD_HOLD_S:.0f}s）不再重复加购", tag=tag)
-        if res.status == LOCKED and res.page is not None:
-            self.spawn(self.watch_payment(res.page, tag, names))
+        if res.status in (LOCKED, NEED_COBAN) and res.page is not None:
+            self.spawn(self.watch_payment(res.page, tag, names, tl=tl, coban=res.status == NEED_COBAN))
         if self.drill and res.status == READY and self.caps["cart"]:
             t = time.perf_counter()
             sts = await asyncio.gather(*[self.engine.cart_set(shop.sub, v["id"], 0, shop.csrf) for _, v in added])
@@ -986,14 +1044,14 @@ class Bot:
             beep()
         extra = ""
         if res.status == LOCKED:
-            extra = f"\n付款期限约 {time.strftime('%H:%M:%S', time.localtime(time.time() + 300))}（锁单后 5 分钟）"
+            extra = f"\n付款期限约 {time.strftime('%H:%M:%S', time.localtime(time.time() + 300))}（进入 3D 后约 5 分钟；越早确认越好，付款完成才占住库存）"
         await notify(cfg, f"{STATUS_MSG.get(res.status, res.status)} [{shop.sub}] 商品 {names} 金额 {res.amount}{extra}\n"
                           f"{res.detail}\n{res.url}", event=self.event_of(res.status),
                      title=f"{STATUS_MSG.get(res.status, res.status)[:20]} {names}")
 
     def record_moments(self, tag: str, t_det: float, t_cart: float, res: CheckoutResult) -> None:
         """5 个关键时间点（相对「收到有货响应」，单调时钟，毫秒）：
-        ① 有货响应 ② 加购完成 ③ 提交请求实际发出 ④ 提交的响应到达（commit / HTTP 响应） ⑤ 支付按钮可点 / 锁单。"""
+        ① 有货响应 ② 加购完成 ③ 提交请求实际发出 ④ 提交的响应到达（commit / HTTP 响应） ⑤ 支付按钮可点 / 进入 3D 验证页。"""
         T = res.timings or {}
 
         def rel(k):
@@ -1005,7 +1063,7 @@ class Bot:
              "cookie_syncs": list(self.cookie_syncs), "end": round((time.perf_counter() - t_det) * 1000)}
         self.moments.append(m)
         log("关键时间点（ms，从收到有货响应算起）：加购完成 {cart_done} → 提交发出 {create_sent} → "
-            "提交响应 {create_commit} → 支付按钮可点 {pay_ready} → 锁单 {locked}".format(**m), tag=tag)
+            "提交响应 {create_commit} → 支付按钮可点 {pay_ready} → 进入 3D {locked}".format(**m), tag=tag)
 
     async def stock_state(self, added, tl: Timeline) -> tuple[str, str]:
         """用公开的商品接口（HTTP，约 150ms，不带登录）看一眼要买的购买项：
@@ -1108,20 +1166,56 @@ class Bot:
             log(f"结算异常: {e!r}", tag=tl.name)
             return CheckoutResult(FAILED, "", f"结算异常 {e!r}"[:200], retryable=_pre_lock(self.cfg))
 
-    async def watch_payment(self, page, tag: str, names: str) -> None:
-        """锁单后观察支付页（最多约 5.5 分钟）：你在 App 里确认后页面会跳回 pixiv/BOOTH。
+    def stability_lines(self) -> list[str]:
+        """线路稳定性汇总（运行结束 / Ctrl+C 时都打印），三类分开记：出口 IP、轮询超时、保活时连接同时重建。"""
+        out = []
+        if self.egress_mismatch:
+            out.append(f"出口 IP：预检时浏览器 / HTTP 不一致 {len(self.egress_mismatch)} 次：{self.egress_mismatch[-1]}")
+        if getattr(self, "egress_changes", 0):
+            out.append(f"出口 IP：运行中浏览器出口变化 {self.egress_changes} 次")
+        errs = getattr(self.hmon, "net_errs", None) if self.hmon else None
+        if errs:
+            ss = stall_summary(errs)
+            out.append(f"轮询网络错误 {ss['errors']} 次（{ss['kinds']}），聚成 {ss['stalls']} 次卡顿，其中两条连接同时出错 "
+                       f"{ss['both_lanes']} 次（= 本机代理 / 线路整体卡住），最长 {ss['longest_s']}s；"
+                       f"时刻 {[time.strftime('%H:%M:%S', time.localtime(x)) for x in ss['times'][:6]]}")
+        if getattr(self, "conn_resets", 0):
+            out.append(f"保活时所有标签页连接同时重建 {self.conn_resets} 次")
+        return out
+
+    def log_stability(self) -> None:
+        lines = self.stability_lines()
+        if not lines:
+            return
+        log("线路稳定性（都应该是 0；不是 0 请固定代理节点、关掉自动切换）：", tag="main")
+        for x in lines:
+            log("  " + x, tag="main")
+
+    async def watch_payment(self, page, tag: str, names: str, tl: Timeline | None = None,
+                            coban: bool = False) -> None:
+        """进入 3D 后观察支付页（最多约 5.5 分钟）：你在 App 里确认后页面会跳回 pixiv/BOOTH。
         2026-12-08 实测：在 3D 页上取消（或验证失败）后，PayPal 会在同一笔订单上再发起一次 3D 验证
-        （App 再收到一条、倒计时重新开始）——不是重复下单：6 次锁单在 BOOTH 只有 6 次提交、6 次回调。
+        （App 再收到一条、倒计时重新开始）——不是重复下单：6 次进入 3D 在 BOOTH 只有 6 次提交、6 次回调。
         最终失败时 PayPal → pixiv → BOOTH 回调（checkout/callback?payment_result=…）→ 购物车页
         （页面显示 Sorry, something went wrong），这笔订单作废。"""
         t_end = time.time() + self.watch_seconds
-        st = {"n3ds": 1, "result": None}      # 调用时已经在第 1 次 3D 验证页上
+        st = {"n3ds": 0 if coban else 1, "result": None, "navs": 0}   # 银行卡：调用时已经在第 1 次 3D 验证页上
+
+        def mark(label: str, note: str = "") -> None:
+            """支付结果补记进这次下单的时间线（同一个文件），release_report 用它算「放货 → 付款完成」。"""
+            if tl is None:
+                return
+            tl.mark(label, note, quiet=True)
+            tl.save()
 
         def on_nav(fr) -> None:
             try:
                 if fr != page.main_frame:
                     return
                 u = urlparse(fr.url)
+                st["navs"] += 1
+                if st["navs"] <= 12:      # 只记域名 + 路径（不记参数），看清 coban / 3D 之后经过了哪些页面
+                    mark(f"支付页跳转 {u.netloc}{u.path[:40]}")
                 if u.netloc.endswith("paypal.com") and "/heliosnext/threeDS" in u.path:
                     st["n3ds"] += 1
                     if st["n3ds"] >= 2:
@@ -1136,6 +1230,10 @@ class Bot:
             page.on("framenavigated", on_nav)
         except Exception:
             pass
+        if coban:      # 还没见过真实的 coban 支付页：记下按钮 / 表单（只有文字和去向），下一轮据此写自动点击
+            info = await page_buttons(page)
+            log(f"coban 支付页结构（请把这行发给开发者）：{json.dumps(info, ensure_ascii=False)[:900]}", tag=tag)
+            mark("coban 支付页（等你点确认）", json.dumps(info, ensure_ascii=False)[:300])
         try:
             while time.time() < t_end:
                 await asyncio.sleep(1.0)
@@ -1145,18 +1243,21 @@ class Bot:
                     u = urlparse(page.url)
                 except Exception:
                     return
-                if u.netloc.endswith("booth.pm") or u.netloc.endswith("pixiv.net"):
+                done_host = u.netloc.endswith("booth.pm") or (u.netloc.endswith("pixiv.net") and not coban)
+                if done_host:
                     if any(x in u.path for x in ("complete", "thank", "orders", "success")):
+                        mark("支付完成（BOOTH 订单确认）", f"{u.netloc}{u.path[:40]}")
                         await notify(self.cfg, f"✔ 支付完成 商品 {names}\n{page.url}", event="paid",
                                      title=f"✔ 支付完成 {names}")
                         return
                     if u.path.rstrip("/").endswith("/cart"):
                         why = f"（回调结果 payment_result={st['result']}）" if st["result"] else ""
+                        mark("支付未完成（回到购物车）", why)
                         await notify(self.cfg, f"✘ 3D 验证没有通过或被取消{why}：BOOTH 已作废这笔订单、回到购物车。"
                                                f"商品 {names}（3D 验证共 {st['n3ds']} 次）", event="need_human",
                                      title=f"✘ 支付未完成 {names}")
                         return
-            log(f"锁单 5 分钟内没有检测到支付完成，请查看浏览器/订单列表（商品 {names}）", tag=tag)
+            log(f"进入 3D 后 5 分钟内没有检测到支付完成，请查看浏览器/订单列表（商品 {names}）", tag=tag)
         finally:
             try:
                 page.remove_listener("framenavigated", on_nav)
@@ -1292,8 +1393,10 @@ class Bot:
             return stop_r
 
         tok = await tok_task
-        tl.mark("reCAPTCHA 令牌（浏览器，并行）", "✔" if tok.get("ok") else f"✘ {tok.get('err')}",
+        tl.mark("reCAPTCHA 令牌（浏览器，并行）", ("✔" if tok.get("ok") else f"✘ {tok.get('err')}") +
+                (f" 提前备好的（{tok.get('age_s')}s 前生成）" if tok.get("premint") else ""),
                 start=tok["t0"], at=tok["t1"])
+        self.last_tok_premint = bool(tok.get("premint"))
         if cfg.dry_run or not cfg.auto_click_create:
             if not self.drill:
                 self.spawn(self.show_confirm_page(shop))
@@ -1327,12 +1430,16 @@ class Bot:
                 msg = "订单已提交（HTTP），请在浏览器中完成支付确认"
                 if p and k == NEED_3DS and PIXIV_CARD_CONFIRM in p.url and cfg.auto_confirm_payment:
                     t = time.perf_counter()
-                    state, m = await confirm_pixiv_payment(p)
+                    pay_names = {"pay_ready": "pixiv 支付确认按钮可点", "pay_click": "pixiv 支付确认：点击已发出",
+                                 "pay_locked": "进入 3D 验证页（等待 App 确认，库存还没占住）"}
+                    state, m = await confirm_pixiv_payment(
+                        p, mark=lambda k: tl.mark(pay_names.get(k, k), quiet=True),
+                        click_mode=cfg.pay_click, expected_amount=amount, amount_check=cfg.pay_amount_check)
                     tl.mark("点击 pixiv 支付确认", m, start=t)
                     if state == "locked":
-                        return CheckoutResult(LOCKED, p.url, f"已锁单：{m}。请在约 5 分钟内到手机发卡行 App 确认付款",
+                        return CheckoutResult(LOCKED, p.url, f"已进入 3D，等待确认：{m}。请立刻到手机发卡行 App 确认付款（约 5 分钟时限；付款完成前库存没被占住）",
                                               amount=amount, page=p)
-                    msg = f"BOOTH 订单已提交，但还没锁单：{m}"
+                    msg = f"BOOTH 订单已提交，但还没进入 3D 验证：{m}"
                 return CheckoutResult(k, loc, msg, amount=amount, page=p)
             if host == "checkout.booth.pm" and path.startswith("/checkout/step"):
                 return await self.checkout_browser(shop, ensure_task, expected, expected_total, tl,
@@ -1343,13 +1450,18 @@ class Bot:
             await self.open_in_browser(loc, tl, "结果页")
             ok = any(x in path for x in ("complete", "thank", "orders"))
             return CheckoutResult(SUCCESS if ok else NEED_HUMAN, loc, "提交后跳转到此页面，请确认", amount=amount)
+        if self.last_tok_premint and (cr["status"] in (403, 422) or (
+                cr["status"] == 200 and cr.get("resp") is not None and parse_ok(cr["resp"].text))):
+            self.premint_off = True
+            log("⚠ 提交被拒，这次用的是提前备好的令牌 → 本次运行不再用备用令牌（重试会现场生成）。"
+                "请把这条日志发给开发者：说明 BOOTH 不接受提前几十秒生成的令牌", tag=tag)
         if cr["status"] == 200 and cr.get("resp") is not None and parse_ok(cr["resp"].text):
             return await self.checkout_browser(shop, ensure_task, expected, expected_total, tl,
                                                "提交后仍是确认页（校验未通过，未成交）")
         if cr["status"] in (403, 422):
             return await self.checkout_browser(shop, ensure_task, expected, expected_total, tl,
                                                f"提交被拒绝 {cr['status']}（令牌/CSRF 校验失败，未成交）")
-        # 超时 / 5xx / 其它：结果不明确。银行卡还没锁单 → 可以重走结算；其它支付方式不重试
+        # 超时 / 5xx / 其它：结果不明确。银行卡还没进入 3D 验证 → 可以重走结算；其它支付方式不重试
         if _pre_lock(cfg):
             return CheckoutResult(NEED_HUMAN, loc, f"提交后结果不明确（status={cr['status']} {cr.get('error', '')[:60]}）",
                                   amount=amount, retryable=True)
@@ -1397,7 +1509,7 @@ class Bot:
         names = {"fast_prepare": "确认页数据 ∥ 令牌（页面内并行）", "cart_check_wait": "等待购物车检查结论",
                  "create": None, "create_call": "调用提交订单", "create_sent": "提交请求实际发出（网络事件）",
                  "create_commit": "收到提交的响应（commit，不代表已付款）", "create_dom": "新页面 DOM 加载完（旧行为）",
-                 "pay_ready": "pixiv 支付确认按钮可点", "pay_click": "pixiv 支付确认：点击已发出", "pay_locked": "进入 3D 验证页 = 已锁单",
+                 "pay_ready": "pixiv 支付确认按钮可点", "pay_click": "pixiv 支付确认：点击已发出", "pay_locked": "进入 3D 验证页（等待 App 确认，库存还没占住）",
                  "token": "生成令牌", "direct_step3": "跳转到确认页", "launchpad": "打开起跳页",
                  "pay_confirm_ms": None, "fast_step3_ms": None, "fast_token_ms": None, "fast_total_ms": None,
                  "fast_js0_perf": None}
@@ -1450,7 +1562,7 @@ class Bot:
         except Exception:
             pass
         if tm.get("pay_confirm_ms"):
-            tl.mark("点击 pixiv 支付确认" + (" → 已锁单" if res.status == LOCKED else "（未确认锁单）"),
+            tl.mark("点击 pixiv 支付确认" + (" → 已到 3D 页" if res.status == LOCKED else "（没确认到 3D 页）"),
                     start=time.perf_counter() - tm["pay_confirm_ms"] / 1000, quiet=True)
         tl.mark("浏览器结算完成", res.status, start=t)
         if self.cfg.route == "direct_step3" and not shop.launch_bad:   # 为下一次下单补一个起跳页（关键路径之后）
@@ -1507,6 +1619,7 @@ class Bot:
         self.hmon.start(targets)
         ka = asyncio.create_task(self.keepalive_http())
         ka_tabs = asyncio.create_task(self.keepalive_tabs())
+        self.spawn(self.premint_loop())
         announced = False
         try:
             while not self.all_done():
@@ -1942,7 +2055,8 @@ class Bot:
         cfg = self.cfg
         t_start = time.perf_counter()
         log(f"启动：引擎={cfg.engine} dry_run={cfg.dry_run}{' 演练=' + str(self.drill) + 's' if self.drill else ''}"
-            f"{' 提前取确认页@' + '/'.join(f'{d:g}' for d in cfg.early_confirm_ms) + 'ms（实验）' if cfg.early_confirm_ms else ''}",
+            f"{' 提前取确认页@' + '/'.join(f'{d:g}' for d in cfg.early_confirm_ms) + 'ms（只在浏览器结算路线生效）' if cfg.early_confirm_ms else ''}"
+            f"{' 备用令牌（实验）' if cfg.token_premint else ''}",
             tag="main")
         pw, browser, self.ctx = await connect(cfg.cdp_url)
         log(f"已连接 Chrome（{(time.perf_counter() - t_start) * 1000:.0f}ms）", tag="main")
@@ -1974,12 +2088,10 @@ class Bot:
                 for rep in self.reports:
                     for line in rep.splitlines():
                         log(line, tag="report")
-            if getattr(self, "conn_resets", 0) or getattr(self, "egress_changes", 0):
-                log(f"线路稳定性：保活期间所有连接同时重建 {getattr(self, 'conn_resets', 0)} 次，"
-                    f"出口 IP 变化 {getattr(self, 'egress_changes', 0)} 次（都应该是 0；不是 0 请固定代理节点）", tag="main")
             log("所有商品已处理完毕", tag="main")
             await notify(cfg, "BOOTH bot：所有商品已处理完毕")
         finally:
+            self.log_stability()
             pend = [t for t in self.netlog_pending if not t.done()]
             if pend:                      # 等最后一段对话记录写完（最多 10 秒）
                 await asyncio.wait(pend, timeout=10)
@@ -1987,6 +2099,45 @@ class Bot:
             if self.engine:
                 await self.engine.close()
             await pw.stop()  # 只断开连接，不会关闭你的 Chrome
+
+
+def route_note(http_checkout: bool, n_items: int, cfg: Config, premint: bool) -> str:
+    """这次下单实际走的结算路线（第 3 轮：报告里写着「提前取确认页@30/90」，实际 4 次放货走的都是 HTTP 结算，
+    提前取确认页根本没参与——报告要写清楚实际路线）。"""
+    if http_checkout:
+        r = "HTTP 结算：确认页 step3 走 HTTP，令牌在起跳页生成，两者并行（提前取确认页不参与）"
+    elif n_items == 1 and cfg.early_confirm_ms:
+        r = "浏览器结算：提前取确认页 @" + "/".join(f"{d:g}" for d in cfg.early_confirm_ms) + "ms"
+    else:
+        r = "浏览器结算：加购完成后取确认页"
+    return r + ("；令牌用提前备好的" if premint else "") + f"；支付={cfg.payment_type}"
+
+
+def mask_ip(ip: str | None) -> str:
+    """日志里的 IP 只留前两段，再加一个短标记（完整 IP 的哈希前 2 位）：发出来的日志看不到完整 IP，
+    但两个 IP 是不是同一个一眼能看出来（第 3 轮两边都显示 a.b.x.x 却报「不一致」，看不出差在哪）。"""
+    if not ip:
+        return "?"
+    sep = ":" if ":" in ip else "."
+    parts = ip.split(sep)
+    keep = 3 if sep == ":" else 2
+    return sep.join(parts[:keep] + ["x"] * max(0, min(2, len(parts) - keep))) + \
+        "#" + hashlib.sha1(ip.encode()).hexdigest()[:2]
+
+
+def egress_relation(a: str | None, b: str | None, loc_a=None, loc_b=None) -> str:
+    """same = 同一个 IP；same_net = 同一网段（IPv4 前两段 / IPv6 前三组相同且地区相同，多半是代理出口的多个 IP）；different。"""
+    if not a or not b:
+        return "different"
+    if a == b:
+        return "same"
+    sep = ":" if ":" in a else "."
+    if (":" in b) != (sep == ":"):
+        return "different"
+    keep = 3 if sep == ":" else 2
+    if a.split(sep)[:keep] == b.split(sep)[:keep] and (loc_a or "?") == (loc_b or "?"):
+        return "same_net"
+    return "different"
 
 
 def wall_of(perf: float) -> str:
@@ -1998,6 +2149,19 @@ def parse_ok(html: str) -> bool:
     return bool(parse_confirm(html, CHECKOUT).get("ok"))
 
 
+def quiet_exit_noise() -> None:
+    """Ctrl+C 之后解释器回收对象时，Windows 的 asyncio（Proactor）常打印 Exception ignored ... Event loop is closed /
+    I/O operation on closed pipe。只吞掉这两种，其它照常打印。"""
+    old = sys.unraisablehook
+
+    def hook(u):
+        msg = f"{type(u.exc_value).__name__}: {u.exc_value}"
+        if "Event loop is closed" in msg or "closed pipe" in msg:
+            return
+        old(u)
+    sys.unraisablehook = hook
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="config.yaml")
@@ -2005,12 +2169,16 @@ def main() -> None:
     ap.add_argument("--engine", choices=["http", "browser"], help="覆盖配置中的 engine")
     ap.add_argument("--early-confirm", metavar="毫秒", nargs="+",
                     help="覆盖 checkout.early_confirm_ms：加购发出后第几毫秒各试一次取确认页，如 30 90；off = 关闭")
+    ap.add_argument("--route", choices=["http", "early"],
+                    help="覆盖 checkout.http_step3：http = 确认页走 HTTP（默认）；early = 浏览器起跳页 + 提前取确认页（单件时）")
     ap.add_argument("--drill", type=float, default=0.0, metavar="秒",
                     help="演练：前 N 秒当作未开售，之后当作开售，测全链路耗时（强制 dry-run，商品需当前有货）")
     a = ap.parse_args()
     cfg = load_config(a.config)
     if a.engine:
         cfg.engine = a.engine
+    if a.route:
+        cfg.http_step3 = a.route == "http"
     if a.early_confirm:
         try:
             cfg.early_confirm_ms = parse_ms_list(" ".join(a.early_confirm))
@@ -2027,7 +2195,9 @@ def main() -> None:
     try:
         asyncio.run(Bot(cfg, drill=a.drill).run())
     except KeyboardInterrupt:
-        log("已手动停止（Ctrl+C）", tag="main")
+        quiet_exit_noise()
+        log("已手动停止（Ctrl+C）。上面「线路稳定性」是这次运行的汇总；退出时如果再出现 Event loop is closed / "
+            "closed pipe 之类的提示，是 Windows 上 asyncio 关闭浏览器连接管道的已知噪音，不影响结果", tag="main")
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import statistics
 from datetime import datetime
 from pathlib import Path
@@ -26,7 +27,11 @@ MILESTONES = [
     ("pixiv 支付页按钮可点", ("pixiv 支付确认按钮可点",)),
     ("点击 pixiv 确认", ("pixiv 支付确认：点击已发出", "点击 pixiv 支付确认")),
     ("3D 验证页", ("进入 3D 验证页",)),
+    ("coban 支付页", ("coban 支付页",)),
+    ("支付完成（订单确认）", ("支付完成",)),
 ]
+# 提交前并行进行的几步：最后完成的那一步决定「可以提交」的时刻
+PARALLEL = [("购物车核对", "购物车检查"), ("确认页数据", "确认页数据"), ("令牌", "reCAPTCHA 令牌")]
 
 
 def wall(ts: float) -> str:
@@ -55,8 +60,24 @@ def load_timeline(path: Path) -> dict | None:
     return d
 
 
-def pick_release(writes: list[dict], t_detect: float) -> dict | None:
-    """发现有货之前最后一个已经收到响应的写请求；都没收到响应时取发现之前最后发出的那个。"""
+def timeline_items(marks: list[dict]) -> list[int]:
+    """时间线「结算路线」一步里记着这次买的商品 ID（这一版 bot 起才有）。"""
+    for m in marks:
+        if m["step"] == "结算路线":
+            g = re.search(r"商品 \[([\d, ]+)\]", m.get("note") or "")
+            if g:
+                return [int(x) for x in g.group(1).replace(",", " ").split()]
+    return []
+
+
+def pick_release(writes: list[dict], t_detect: float, items: list[int] | None = None) -> dict | None:
+    """放货 = 发现有货之前最后一个已经收到响应的卖家写请求；都没收到响应时取发现之前最后发出的那个。
+    知道商品 ID 时只看这个商品的写请求，并优先用保存库存的 /variations（同一个商品的 PATCH 公开设置不算）：
+    第 3 轮第一次你在后台改的是另一个商品，按「最后一个写请求」会对错。对齐到它可能得到负数（轮询比保存响应先到），正常。"""
+    if items:
+        mine = [w for w in writes if any(f"/items/{i}" in (w.get("path") or "") for i in items)]
+        var = [w for w in mine if (w.get("path") or "").endswith("/variations")]
+        writes = var or mine or writes
     done = [w for w in writes if (w.get("head") or w.get("end") or 0) <= t_detect and not w.get("failed")]
     if done:
         return done[-1]
@@ -68,8 +89,12 @@ def analyze(writes: list[dict], tl: dict) -> dict:
     marks = tl["marks"]
     det = next((m for m in marks if "发现有货" in m["step"]), None)
     t_det = det["epoch"] if det else tl["start_epoch"]
-    rel = pick_release(writes, t_det)
-    out: dict = {"name": tl["name"], "release": rel, "milestones": [], "marks": marks}
+    items = timeline_items(marks)
+    rel = pick_release(writes, t_det, items)
+    if not rel and items:                 # 这个商品在发现之前没有写请求：可能是 2 秒内先到了轮询，放宽到发现后 2 秒内
+        rel = pick_release(writes, t_det + 2, items)
+    route = next((m.get("note") for m in marks if m["step"] == "结算路线"), None)
+    out: dict = {"name": tl["name"], "release": rel, "milestones": [], "marks": marks, "route": route}
     if not rel:
         return out
     t_rel = rel.get("head") or rel.get("end") or rel["sent"]
@@ -78,6 +103,17 @@ def analyze(writes: list[dict], tl: dict) -> dict:
         m = next((m for m in marks if any(k in m["step"] for k in keys)), None)
         if m:
             out["milestones"].append((name, round((m["epoch"] - t_rel) * 1000), m["step"]))
+    par = []
+    for nm, key in PARALLEL:
+        m = next((m for m in marks if m["step"].startswith(key)), None)
+        if m:
+            par.append((round((m["epoch"] - t_rel) * 1000), nm))
+    if len(par) >= 2:
+        par.sort()
+        out["last_step"], out["last_margin"] = par[-1][1], par[-1][0] - par[-2][0]
+        k = next((i for i, x in enumerate(out["milestones"]) if x[0] == "订单提交发出"), len(out["milestones"]))
+        if not any(x[0] == "订单提交发出" for x in out["milestones"]) or out["milestones"][k][1] >= par[-1][0]:
+            out["milestones"].insert(k, ("可以提交（并行步骤都完成）", par[-1][0], f"最后完成：{par[-1][1]}"))
     neg = next((m for m in marks if "上一次「无货」轮询：发出" in m["step"]), None)
     if neg and neg["epoch"] > t_rel:
         # 卖家那边已经保存成功之后才发出的轮询仍然显示「无货」：商品接口比后台晚更新了至少这么久
@@ -95,6 +131,10 @@ def report(results: list[dict]) -> list[str]:
             continue
         L.append(f"  放货：{rel['method']} {rel['host']}{rel['path']}  发出 {wall(rel['sent'])}"
                  f"  服务器响应 {wall(r['t_release'])}（HTTP {rel.get('status')}） = 起点 0ms")
+        if r.get("route"):
+            L.append(f"  实际结算路线：{r['route']}")
+        if r.get("last_step"):
+            L.append(f"  提交前最后完成的并行步骤：{r['last_step']}，比倒数第二步晚 {r['last_margin']}ms")
         if r.get("api_lag_min") is not None:
             L.append(f"  ⚠ 放货保存成功 {r['api_lag_min']}ms 之后发出的轮询仍然是「无货」：商品接口比后台晚更新（≥ 这么久）")
         prev = 0
@@ -105,9 +145,30 @@ def report(results: list[dict]) -> list[str]:
         for m in r["marks"]:
             L.append(f"    {round((m['epoch'] - r['t_release']) * 1000):>+7}ms  {m['step']}  {m.get('note') or ''}"[:160])
     ok = [r for r in results if r.get("milestones")]
+    groups: dict = {}
+    for r in ok:
+        groups.setdefault((r.get("route") or "").split("；")[0] or "（旧版时间线没记路线）", []).append(r)
+    if len(groups) >= 2:          # 交替用不同结算路线时，分路线各出一份汇总
+        for g, rs in groups.items():
+            if len(rs) >= 2:
+                L += [x.replace("===== 汇总（多次放货）=====", f"===== 汇总：{g} =====") for x in summary(rs)]
+    L += summary(ok)
+    return L
+
+
+def summary(ok: list[dict]) -> list[str]:
+    L = []
     if len(ok) >= 2:
         L.append("===== 汇总（多次放货）=====")
         names = [n for n, _ in MILESTONES]
+        names.insert(names.index("订单提交发出"), "可以提交（并行步骤都完成）")
+        last = [r["last_step"] for r in ok if r.get("last_step")]
+        if last:
+            cnt = {x: last.count(x) for x in dict.fromkeys(last)}
+            mg = sorted(r["last_margin"] for r in ok if r.get("last_step"))
+            L.append(f"  提交前最后完成的并行步骤：{cnt}，比倒数第二步晚 中位 {round(statistics.median(mg))}ms")
+        routes = {r.get("route") or "（旧版时间线没记）" for r in ok}
+        L.append(f"  结算路线：{' / '.join(sorted(x.split('；商品')[0] for x in routes))}")
         for n in names:
             xs = [ms for r in ok for (nm, ms, _) in r["milestones"] if nm == n]
             if xs:

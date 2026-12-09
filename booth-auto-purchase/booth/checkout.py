@@ -33,7 +33,7 @@ NEED_HUMAN = "NEED_HUMAN"
 CART_EMPTY = "CART_EMPTY"
 ABORTED = "ABORTED"
 FAILED = "FAILED"
-LOCKED = "LOCKED_PAY_IN_APP"      # 银行卡：已点 pixiv 支付确认，进入 3D 验证 = 已锁单，约 5 分钟内在发卡行 App 确认
+LOCKED = "LOCKED_PAY_IN_APP"      # 银行卡：已点 pixiv 支付确认，进入 3D 验证（不是锁单：付款完成才占库存），约 5 分钟内在发卡行 App 确认
 
 
 @dataclass
@@ -43,8 +43,8 @@ class CheckoutResult:
     detail: str = ""
     timings: dict | None = None
     amount: int | None = None
-    retryable: bool = False   # 可以安全重试（确定没有锁单）：例如网络错误、错误页、提交被拒绝
-    page: object = field(default=None, repr=False)   # 结果所在的浏览器标签页（锁单后用来观察支付是否完成）
+    retryable: bool = False   # 可以安全重试（确定还没进入 3D 验证）：例如网络错误、错误页、提交被拒绝
+    page: object = field(default=None, repr=False)   # 结果所在的浏览器标签页（进入 3D / coban 后用来观察支付是否完成）
     t0: float = 0.0           # 本次结算开始的 perf_counter（timings 都是相对它的毫秒数）
     submitted: bool = False   # 已经发出过订单提交（之后的 NEED_HUMAN = 结果不明确，服务器可能已受理）
     not_sent: bool = False    # 调用了提交，但浏览器没有发出请求（服务器不可能收到）
@@ -864,7 +864,7 @@ JS_FORM_PAIRS = """
 
 
 def is_locked_url(url: str) -> bool:
-    """点了 pixiv 支付确认之后进入 PayPal / 发卡行的 3D 验证页 = 已锁单（开始 5 分钟付款时限）。"""
+    """点了 pixiv 支付确认之后进入 PayPal / 发卡行的 3D 验证页（开始约 5 分钟付款时限；库存要到付款完成才占住）。"""
     u = urlparse(url)
     host = u.netloc
     # 只认真实网页：浏览器的网络错误页（chrome-error://chromewebdata/）、about:blank 等不是 3D 验证页
@@ -927,6 +927,34 @@ JS_PAY_PAGE_INFO = """
 """
 
 
+# coban 支付页（还没见过真实页面）：只记录按钮 / 表单的文字和去向（不含金额以外的数字、不读输入框），
+# 下一轮据此写准确的自动点击。
+JS_PAGE_BUTTONS = """
+() => {
+  const out = [];
+  for (const el of document.querySelectorAll('button, input[type=submit], input[type=button], a[role=button], form')) {
+    let t = el.tagName === 'FORM' ? '' : ((el.innerText || el.value || '') + '').trim().replace(/\\s+/g, ' ').slice(0, 30);
+    t = t.replace(/\\d/g, '#');
+    let to = '';
+    try {
+      const a = el.tagName === 'FORM' ? el.getAttribute('action') : (el.form ? el.form.getAttribute('action') : el.getAttribute('href'));
+      if (a) { const u = new URL(a, location.href); to = u.host + u.pathname.replace(/\\d{3,}/g, '#'); }
+    } catch (e) {}
+    out.push({tag: el.tagName.toLowerCase(), t, to, dis: !!el.disabled, id: el.id || '', cls: (el.className || '').toString().slice(0, 40)});
+    if (out.length >= 15) break;
+  }
+  return {host: location.host, path: location.pathname.replace(/\\d{3,}/g, '#'), title: document.title.slice(0, 40), els: out};
+}
+"""
+
+
+async def page_buttons(page) -> dict:
+    try:
+        return await asyncio.wait_for(page.evaluate(JS_PAGE_BUTTONS), 3)
+    except Exception as e:
+        return {"err": repr(e)[:80]}
+
+
 async def pay_page_info(page, expected) -> dict:
     try:
         return await asyncio.wait_for(page.evaluate(JS_PAY_PAGE_INFO, expected), 3)
@@ -982,12 +1010,12 @@ async def confirm_pixiv_payment(page, timeout: float = 20.0, max_clicks: int = 2
                                 expected_amount: int | None = None, amount_check: str = "warn",
                                 no_click: bool = False, info_out: dict | None = None) -> tuple[str, str]:
     """银行卡（ucc）：BOOTH 提交订单后会跳到 pixiv 自己的支付确认页（payment.pixiv.net），
-    点了这里的确认按钮才会进入 PayPal 3D 验证（= 锁单，发卡行 App 收到确认请求，约 5 分钟时限）。
-    返回 (状态, 说明)：状态 = locked（已锁单）/ unknown（点了但没确认到跳转）/ failed（没能点）/
+    点了这里的确认按钮才会进入 PayPal 3D 验证（发卡行 App 收到确认请求，约 5 分钟时限）。
+    返回 (状态, 说明)：状态 = locked（已进入 3D 验证页）/ unknown（点了但没确认到跳转）/ failed（没能点）/
     mismatch（页面金额对不上且 amount_check=stop，没点）/ ready（no_click：试验用，停在按钮可点，没点）。
     - 点之前读页面上显示的金额和 expected_amount 核对（结果写进 info_out）。
     - 按钮没加载出来、错误页、白屏：刷新这个确认页（GET，安全）后再等按钮，最多 max_reloads 次。
-    - 点击后没有跳转、仍停在确认页且按钮可用：再点一次（还没锁单，安全），最多 max_clicks 次。"""
+    - 点击后没有跳转、仍停在确认页且按钮可用：再点一次（还没进入 3D 验证，安全），最多 max_clicks 次。"""
     deadline = time.time() + 90
     clicks = reloads = 0
     btn = page.locator(PAY_BTN)
@@ -1039,7 +1067,7 @@ async def confirm_pixiv_payment(page, timeout: float = 20.0, max_clicks: int = 2
                     mark("pay_click")      # 点击事件已经发出
         except Exception as e:
             log(f"点击 pixiv 支付确认后 25 秒没有跳转（{type(e).__name__}）", tag="pay")
-            continue          # 回到循环开头：已锁单就返回；还在确认页、按钮可用就再点一次
+            continue          # 回到循环开头：已进入 3D 就返回；还在确认页、按钮可用就再点一次
         if not is_locked_url(page.url):      # 中间可能经过 pixiv 的跳转页：再等一下 3D 验证页
             try:
                 await page.wait_for_url(lambda u: is_locked_url(u), timeout=10000, wait_until="commit")
@@ -1075,13 +1103,13 @@ async def _after_create(page, T: dict, amount: int | None, cfg: Config | None = 
         T["pay_confirm_ms"] = round((time.perf_counter() - t0) * 1000)
         log(msg, tag="pay")
         if state == "locked":
-            r = CheckoutResult(LOCKED, page.url, f"已锁单：{msg}。请在约 5 分钟内到手机发卡行 App 确认付款", T, amount)
+            r = CheckoutResult(LOCKED, page.url, f"已进入 3D，等待确认：{msg}。请立刻到手机发卡行 App 确认付款（约 5 分钟时限；付款完成前库存没被占住）", T, amount)
         else:
-            r = CheckoutResult(NEED_3DS, page.url, f"BOOTH 订单已提交，但还没锁单：{msg}", T, amount)
+            r = CheckoutResult(NEED_3DS, page.url, f"BOOTH 订单已提交，但还没进入 3D 验证：{msg}", T, amount)
         r.pay_info = info or None
         return r
     if c in (NEED_COBAN, NEED_3DS):
-        return CheckoutResult(c, page.url, "订单已提交，等待支付确认", T, amount)
+        return CheckoutResult(c, page.url, "订单已提交，等待支付确认（付款完成才占住库存，请马上确认）", T, amount, page=page)
     host, path = _path(page.url)
     if host == "checkout.booth.pm" and path.startswith("/checkout/step"):
         p = await snapshot(page, "create-back")
@@ -1132,7 +1160,7 @@ def amount_stop(amount, expected_total, cfg, url: str, T: dict) -> CheckoutResul
 
 
 def _pre_lock(cfg: Config | None) -> bool:
-    """银行卡（ucc）在点 pixiv 支付确认之前不会锁单，商品还在购物车里：提交结果不明确时可以安全地重走结算。"""
+    """银行卡（ucc）在点 pixiv 支付确认之前不会进入 3D 验证，商品还在购物车里：提交结果不明确时可以安全地重走结算。"""
     return bool(cfg and cfg.payment_type == "ucc" and cfg.checkout_retries > 0)
 
 

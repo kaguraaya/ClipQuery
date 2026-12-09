@@ -42,6 +42,7 @@ class HttpMonitor:
         self.inflight: dict[tuple[int, int], int] = {}    # (商品, 连接) → 在途请求数
         self.seq = 0
         self.lane_stats = [{"n": 0, "err": 0, "reset": 0}, {"n": 0, "err": 0, "reset": 0}]
+        self.net_errs: list[tuple[float, int, str]] = []   # (本机时间, 连接, 错误)：运行结束时单独汇总
         self._lane_reset_at = [0.0, 0.0]
         self._seen_404: set[int] = set()
         self.stats = {"n": 0, "err": 0, "limited": 0, "lat": [], "codes": {}, "cache": {}}
@@ -146,6 +147,8 @@ class HttpMonitor:
             r = await self.engine.item(iid, self.targets.get(iid), timeout=self.timeout, lane=lane)
             if r.get("status") == 0:
                 self.lane_stats[lane]["err"] += 1
+                if len(self.net_errs) < 5000:
+                    self.net_errs.append((time.time(), lane, (r.get("error") or "")[:40]))
                 self._spawn(self._reset_lane(lane, r.get("error", "")))
                 # 立即在另一条连接上补发一次（不必等下一个节拍）。补发也计入在途上限和总请求预算：
                 # 服务器越慢越不该堆积请求
@@ -249,3 +252,24 @@ def _retry_after(v) -> float:
         return max(0.0, float(v))
     except (TypeError, ValueError):
         return 0.0
+
+
+def stall_summary(errs: list[tuple[float, int, str]], gap: float = 3.0) -> dict:
+    """把轮询的网络错误（超时等）按时间聚成「卡顿」：相邻错误间隔 < gap 秒算同一次。
+    一次卡顿里两条连接都出错 = 本机代理 / 线路整体卡住（两条连接是各自独立的 TCP 连接）；只有一条 = 那条连接自己的问题。"""
+    errs = sorted(errs)
+    groups: list[list] = []
+    for e in errs:
+        if groups and e[0] - groups[-1][-1][0] < gap:
+            groups[-1].append(e)
+        else:
+            groups.append([e])
+    both = [g for g in groups if len({x[1] for x in g}) >= 2]
+    kinds: dict = {}
+    for e in errs:
+        k = e[2].split("(")[0] or "?"
+        kinds[k] = kinds.get(k, 0) + 1
+    return {"errors": len(errs), "stalls": len(groups), "both_lanes": len(both), "kinds": kinds,
+            "longest_s": round(max((g[-1][0] - g[0][0] for g in groups), default=0.0), 1),
+            "times": [g[0][0] for g in groups]}
+

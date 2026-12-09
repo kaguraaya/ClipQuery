@@ -308,7 +308,7 @@ async def main() -> None:
                                     "detail": res.detail[:200]}
                 log(f"E5 {res.status} {res.timings} → {res.url.split('?')[0]}", tag="probe")
                 if res.status == "LOCKED_PAY_IN_APP":
-                    log(f"🔒 已锁单（点 pixiv 支付确认用了 {res.timings.get('pay_confirm_ms')}ms）：5 分钟内在手机发卡行 App "
+                    log(f"💳 已进入 3D，等待确认（点 pixiv 支付确认用了 {res.timings.get('pay_confirm_ms')}ms）：5 分钟内在手机发卡行 App "
                         "确认 = 付款；不想付款就拒绝或等它超时（不会扣款）", tag="probe")
                 elif cfg.payment_type == "ucc":
                     log(f"银行卡：{res.status} {res.detail[:160]}", tag="probe")
