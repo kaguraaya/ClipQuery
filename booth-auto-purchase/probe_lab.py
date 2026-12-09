@@ -50,7 +50,7 @@ import httpx
 import probe_drill as PD
 from booth.checkout import (LOCKED, CheckoutResult, cart_verdict, fast_prepare, open_launchpad_page, pairs_diff,
                             recaptcha_token, run_checkout, spec_pairs, start_early_probes, step3_fields, warm_recaptcha,
-                            early_hit_ok)
+                            early_hit_ok, set_premint)
 from booth.common import (JS_CART_ADD, JS_CART_ENSURE, JS_CART_REMOVE, LOG_DIR, connect, fetch_json, load_config, log,
                           pick_variations, resolve_proxy)
 from booth.http_engine import HttpEngine
@@ -583,6 +583,17 @@ class L7Lock(Exp):
             tok = await recaptcha_token(lp)              # 正式流程里由起跳页事先滚动生成
             if not tok.get("ok"):
                 return {"ok": False, "err": f"令牌失败 {tok.get('err')}"}
+        pm_age = None
+        if v == "premint":
+            # 备用令牌：先生成令牌，等 --premint-age 秒（正式流程里令牌最多是 90 秒前生成的），再放进起跳页，
+            # 走普通路线提交。到了 pixiv 支付页 = BOOTH 接受了这个提前生成的令牌（page 模式不点确认、不付款）。
+            pt = await recaptcha_token(lp)
+            if not pt.get("ok"):
+                return {"ok": False, "err": f"令牌失败 {pt.get('err')}"}
+            t_pm = time.perf_counter()
+            await asyncio.sleep(self.lab.args.premint_age)
+            await set_premint(lp, pt["token"])
+            pm_age = time.perf_counter() - t_pm
         t_add0 = time.perf_counter()
         add_task = asyncio.ensure_future(self.shop.evaluate(JS_CART_ADD, {"vid": t["vid"], "manual": True}))
         early = ver = None
@@ -595,7 +606,7 @@ class L7Lock(Exp):
                     p = await fast_prepare(lp, t["uuid"], cfg.payment_type, self.csrf, max_tries=2, token_mode="none")
                 return p, time.perf_counter()
             ver = asyncio.ensure_future(verify())
-        elif cfg.early_confirm_ms:
+        elif cfg.early_confirm_ms and v != "premint":
             early = start_early_probes(lp, t["uuid"], cfg.payment_type, self.csrf, cfg.early_confirm_ms, add_task,
                                        accept=lambda q: early_hit_ok(q, t["price"], cfg))
         try:
@@ -637,7 +648,11 @@ class L7Lock(Exp):
             if not live:
                 await self.shop.evaluate(JS_CART_REMOVE, {"vid": t["vid"]})
         T = res.timings or {}
-        off = ((res.t0 or t_add0) - t_add0) * 1000        # run_checkout 的计时起点相对「加购发出」
+        off = ((res.t0 or t_add0) - t_add0) * 1000
+        if pm_age is not None:          # 令牌年龄算到「提交发出」那一刻
+            sent = T.get("create_sent")
+            out.update(premint_age=round(pm_age + ((off + sent) / 1000 if sent is not None else 0), 1),
+                       premint_used=bool(T.get("fast_tok_premint")))        # run_checkout 的计时起点相对「加购发出」
 
         def at(k):
             return None if T.get(k) is None else round(T[k] + off)
@@ -1252,6 +1267,13 @@ def analyze(trials: list[dict], exps: list[Exp]) -> tuple[list[str], dict]:
                     L.append(f"         经过的页面 {rc.get('seq')}")
         if e.id == "L7":
             for t in ts:
+                if t.get("premint_age") is not None:
+                    acc = t.get("ok") and t.get("premint_used")
+                    L.append(f"  [备用令牌] 段{t.get('block')} 轮{t.get('round')}：令牌生成约 {t['premint_age']} 秒后提交 → "
+                             + ("BOOTH 接受（到了 pixiv 支付页）✔" if acc else
+                                "没用上备用令牌（页面里没取到）" if not t.get("premint_used") else
+                                f"没到 pixiv 支付页：{t.get('status')} {str(t.get('detail') or t.get('err') or '')[:80]}"))
+            for t in ts:
                 L.append(f"  {t['variant']} 段{t.get('block')} 轮{t.get('round')}：{t.get('status')} {t.get('seg')}")
                 L.append(f"      提交金额 {t.get('amount')}，pixiv 页金额 {t.get('pay_amounts')} → {t.get('pay_verdict')}"
                          f"  {t.get('pay_ctx') or ''}"
@@ -1416,8 +1438,11 @@ async def main() -> None:
                     help="L7：page（默认）= 提交订单后停在 pixiv 支付页、不点确认（不触发 3D 验证，App 不会收到请求），"
                          "读页面金额并点页面上的取消；3ds = 点确认进入 3D 验证（每次要在 App 里取消）")
     ap.add_argument("--lock-variants", nargs="+", default=None,
-                    help="L7 做法。page 模式：normal（现状：提前取确认页 + 提交）/ spec（预算字段：先核对模板和这次的确认页一致再提交，只验证能用，不测提速）；"
+                    help="L7 做法。page 模式：normal（现状：提前取确认页 + 提交）/ spec（预算字段：先核对模板和这次的确认页一致再提交，只验证能用，不测提速）"
+                         " / premint（用 --premint-age 秒前生成的备用令牌提交，看 BOOTH 接不接受）；"
                          "3ds 模式：pw-click / mouse-click / front-pw / front-mouse")
+    ap.add_argument("--premint-age", type=float, default=60.0,
+                    help="L7 premint 做法：令牌生成后等几秒再提交（默认 60；正式流程里最多约 90）")
     ap.add_argument("--lock-race", action="store_true",
                     help="L9（配合 --lock-mode 3ds）：进 3D 后先在卖家后台把库存改成 0，再在 App 里确认付款，"
                          "看后付款的一方会不会被作废（回答「先进 3D、后付款，订单归谁」）")
@@ -1457,7 +1482,7 @@ async def main() -> None:
     if a.lock_variants is None:
         a.lock_variants = ["normal", "spec"] if a.lock_mode == "page" else ["pw-click", "mouse-click"]
     a.lock_variants = [x for y in a.lock_variants for x in y.split(",") if x]
-    allowed = ("normal", "spec") if a.lock_mode == "page" else ("pw-click", "mouse-click", "front-pw", "front-mouse")
+    allowed = ("normal", "spec", "premint") if a.lock_mode == "page" else ("pw-click", "mouse-click", "front-pw", "front-mouse")
     bad = [v for v in a.lock_variants if v not in allowed]
     if bad:
         ap.error(f"L7 {a.lock_mode} 模式不认识的做法 {bad}（可选 {allowed}；spec 只在 page 模式里跑，不会点确认）")

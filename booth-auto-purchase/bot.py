@@ -26,12 +26,13 @@ import sys
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
+from datetime import timedelta, timezone
 from urllib.parse import parse_qs, urlparse
 
 from booth.checkout import (ABORTED, CART_EMPTY, CHECKOUT, FAILED, LAUNCHPAD, LOCKED, NEED_3DS, NEED_COBAN, NEED_HUMAN,
                             NEED_LOGIN, PIXIV_CARD_CONFIRM, READY, RECAPTCHA_ACTION, RECAPTCHA_SITE_KEY,
                             RECAPTCHA_SRC, SUCCESS, CheckoutResult, _pre_lock, amount_stop, capture_profile, cart_verdict, classify,
-                            confirm_pixiv_payment, fast_prepare, page_buttons, is_locked_url, open_launchpad_page, post_nav, recaptcha_token, run_checkout, start_early_probes, early_hit_ok,
+                            confirm_pixiv_payment, fast_prepare, page_buttons, set_premint, is_locked_url, open_launchpad_page, post_nav, recaptcha_token, run_checkout, start_early_probes, early_hit_ok,
                             step3_fields, verdict_stop, warm_recaptcha)
 from booth.common import (JS_CART_ADD, JS_CART_ADD_FORM, JS_CART_ENSURE, JS_CART_REMOVE, LOG_DIR,
                           Config, ItemCfg, beep, connect, dump, fetch_json, fmt_ms,
@@ -627,39 +628,92 @@ class Bot:
                 "解决：config.yaml 里 http_proxy 填你代理软件的 HTTP 代理地址（如 http://127.0.0.1:7890），"
                 "或把代理软件切到 TUN/全局模式", tag="preflight")
 
-    PREMINT_LEAD = 10.0        # 计划开售前几秒生成备用令牌
+    PREMINT_LEAD = 10.0        # 计划开售前几秒开始准备备用令牌
     PREMINT_MAX_AGE = 100.0    # 备用令牌超过这个秒数就不用（reCAPTCHA 令牌 2 分钟过期，留余量）
+    PREMINT_EVERY = 90.0       # 没用掉的话每隔多久换一个新的（< PREMINT_MAX_AGE，保证随时有一个能用）
+    PREMINT_SPAN = 1800.0      # 没写 window.end 时，计划开售后最多准备 30 分钟
 
     def take_premint(self) -> dict | None:
-        """取走备用令牌（只能用一次）。太旧、没有、或者本次运行已经停用时返回 None。"""
+        """取走备用令牌（只能用一次）。太旧、没有、或者本次运行已经停用时返回 None。取走后通知滚动任务马上补一个。"""
         pm, self.premint = getattr(self, "premint", None), None
         if not pm or getattr(self, "premint_off", False):
             return None
+        used = getattr(self, "premint_used", None)
+        if used:
+            used()
         age = time.perf_counter() - pm["t1"]
         if age > self.PREMINT_MAX_AGE:
             return None
         return {**pm, "premint": True, "age_s": round(age, 1)}
 
+    def premint_used(self, clear_page: bool = True) -> None:
+        """备用令牌被用掉了（或者可能被用掉了）：本地作废、清掉起跳页里那份、叫醒滚动任务补一个新的。
+        浏览器结算路线用的是起跳页里的那份，用没用到 Python 这边不一定知道——只要那个起跳页结算过一次就当作用掉，
+        宁可浪费一个，也不重复提交同一个令牌。"""
+        self.premint = None
+        pg = getattr(self, "premint_page", None)
+        self.premint_page = None
+        if clear_page and pg is not None and not pg.is_closed():
+            self.spawn(set_premint(pg, None))
+        ev = getattr(self, "premint_wake", None)
+        if ev is not None:
+            ev.set()
+
+    def premint_window(self) -> tuple[float, float] | None:
+        cfg = self.cfg
+        if not (cfg.token_premint and cfg.window_start) or self.drill:
+            return None
+        a = cfg.window_start.timestamp() - self.PREMINT_LEAD
+        b = cfg.window_end.timestamp() if cfg.window_end else cfg.window_start.timestamp() + self.PREMINT_SPAN
+        return a, b
+
+    async def publish_premint(self, token: str) -> None:
+        """只有一个店铺时，把备用令牌也放进它的起跳页：浏览器结算路线（--route early）取确认页时直接用。"""
+        shops = list(self.shops.values())
+        if len(shops) != 1:
+            return
+        pg = shops[0].launch
+        if pg is not None and not pg.is_closed() and await set_premint(pg, token):
+            self.premint_page = pg
+
     async def premint_loop(self) -> None:
-        """实验（checkout.token_premint）：计划开售前 PREMINT_LEAD 秒用官方脚本生成一个令牌备用（和平时完全一样的
-        site key / action，只是提前了几秒到一分多钟；令牌 2 分钟内有效、只能用一次）。发现有货时直接拿来提交，
-        令牌不再是「最后完成的一步」。只在有计划开售时刻时做，开售后 PREMINT_MAX_AGE 秒内没用掉就作废、不再生成
-        （补货监控可能挂几个小时，不反复生成）。提交被拒（仍是确认页 / 403 / 422）且用的是备用令牌 → 本次运行停用。"""
-        if not (self.cfg.token_premint and self.cfg.window_start and not self.drill and self.caps["token"]):
+        """实验（checkout.token_premint）：从计划开售前 PREMINT_LEAD 秒到 window.end（没写就是开售后 30 分钟），
+        一直保持手里有一个「生成不到 PREMINT_EVERY 秒」的 reCAPTCHA 令牌（官方脚本、同样的 site key / action，
+        2 分钟内有效、只能用一次）。用掉了立刻补，没用掉每 90 秒换一个。卖家说 20:00、实际 20:05 上架也照样有。
+        令牌在单独的起跳页里生成，不碰加购 / 结算用的页面和连接。30 分钟大约生成 20 次。
+        提交被拒（仍是确认页 / 403 / 422）且用的是备用令牌 → 本次运行停用。"""
+        w = self.premint_window()
+        if not w or not self.caps["token"]:
             return
-        wait = self.cfg.window_start.timestamp() - self.PREMINT_LEAD - self.clock.now()
-        if wait < -self.PREMINT_LEAD:
+        a, b = w
+        if self.clock.now() > b:
             return
-        await asyncio.sleep(max(0.0, wait))
-        if self.all_done():
-            return
-        r = await self.get_token(fresh=True)
-        if r.get("ok"):
-            self.premint = r
-            log(f"已备好一个 reCAPTCHA 令牌（生成 {fmt_ms(r.get('ms'))}，{self.PREMINT_MAX_AGE:.0f} 秒内发现有货就直接用）",
-                tag="token")
-        else:
-            log(f"备用令牌生成失败（{r.get('err')}），发现有货时照常现场生成", tag="token")
+        await asyncio.sleep(max(0.0, a - self.clock.now()))
+        self.premint_wake = asyncio.Event()
+        n = fails = 0
+        while not self.all_done() and self.clock.now() < b and not self.premint_off:
+            r = await self.get_token(fresh=True)
+            if r.get("ok") and not self.premint_off:
+                self.premint = r
+                n += 1
+                await self.publish_premint(r["token"])
+                if n == 1:
+                    log(f"备用令牌：已备好（生成 {fmt_ms(r.get('ms'))}）。到 {time.strftime('%H:%M:%S', time.localtime(b))} 为止"
+                        f"每 {self.PREMINT_EVERY:.0f} 秒换新、用掉立刻补", tag="token")
+            else:
+                fails += 1
+                log(f"备用令牌生成失败（{r.get('err')}），发现有货时照常现场生成", tag="token")
+                if fails >= 3:
+                    break
+            try:
+                await asyncio.wait_for(self.premint_wake.wait(), self.PREMINT_EVERY)
+            except asyncio.TimeoutError:
+                pass
+            self.premint_wake.clear()
+        self.premint = None
+        if getattr(self, "premint_page", None) is not None:
+            await set_premint(self.premint_page, None)
+        log(f"备用令牌：结束（共生成 {n} 个）", tag="token")
 
     async def get_token(self, fresh: bool = False) -> dict:
         if not fresh:
@@ -1479,6 +1533,8 @@ class Bot:
         page = None
         if shop.launch and not shop.launch.is_closed():
             page, shop.launch = shop.launch, None
+            if page is getattr(self, "premint_page", None):
+                self.premint_used(clear_page=False)     # 这个起跳页这次结算会用掉里面的备用令牌
             src = "预开起跳页"
         elif shop.launch_bad:
             page = await self.ctx.new_page()
@@ -1523,7 +1579,7 @@ class Bot:
                 if k == "fast_prepare":
                     note = f"确认页 {tm.get('fast_step3_ms')}ms ∥ 令牌 {tm.get('fast_token_ms')}ms" + \
                         ("（用的是提前取到的：确认页请求在加购完成之前就发出了）" if str(tm.get("early", "")).startswith("命中")
-                         else "")
+                         else "") + ("；令牌用的是提前备好的" if tm.get("fast_tok_premint") else "")
                 tl.mark(f"浏览器：{label}", note, at=t1 + ms / 1000, quiet=True)
         # 确认页请求拆开：调用 → 实际发出 → 响应头 → 正文读完 → 解析完成（看慢在网络/服务器还是本地）
         try:
@@ -1612,6 +1668,12 @@ class Bot:
         log(f"监控：{n} 个商品，每个每 {eff:.2f}s 一次（合计 ≈{n / eff:.1f} 次/秒，上限 {cfg.max_rps}），"
             f"在途上限 {cfg.max_inflight}，超时 {cfg.poll_timeout}s；预计平均发现延迟 ≈ {eff / 2 * 1000:.0f}ms + 一次请求",
             tag="main")
+        if not self.drill:
+            log("开售当天的安排（本机时间，已用 NTP 校准）：", tag="plan")
+            for line in schedule_lines(cfg, self.clock.now(), n, (self.KA_PRE_FIRE, self.KA_QUIET_BEFORE,
+                                                                  self.KA_QUIET_AFTER), self.REFRESH_MIN_LEAD,
+                                       self.PREMINT_LEAD, self.PREMINT_SPAN):
+                log("  " + line, tag="plan")
         if self.drill:
             self.drill_until = time.perf_counter() + self.drill
             log(f"（演练）{self.drill:g}s 后模拟开售：{wall_of(self.drill_until)}", tag="main")
@@ -2099,6 +2161,47 @@ class Bot:
             if self.engine:
                 await self.engine.close()
             await pw.stop()  # 只断开连接，不会关闭你的 Chrome
+
+
+def schedule_lines(cfg: Config, now: float, n_items: int, ka_quiet=(2.0, 0.5, 8.0), refresh_lead: float = 20.0,
+                   premint_lead: float = 10.0, premint_span: float = 1800.0) -> list[str]:
+    """开售当天的时间安排（启动时打印）：什么时候做什么、哪些动作会避开开售那一刻。卖家说 20:00、实际 20:05 上架这种情况，
+    窗口里每一刻都可能是「那一刻」，所以窗口里只做极小的保活，重的动作（刷新页面）都放在窗口开始之前。"""
+    if not cfg.window_start:
+        return ["没有设置 window.start（补货监控）：一直高频监控，保活每 "
+                f"{cfg.tab_keepalive_seconds:g}s；不会在某个时刻集中做准备动作"]
+    T = cfg.window_start.timestamp()
+    fmt = lambda x: time.strftime("%H:%M:%S", time.localtime(x))          # noqa: E731
+    eff = max(cfg.poll_interval, n_items / cfg.max_rps)
+    end = cfg.window_end.timestamp() if cfg.window_end else None
+    pre, q0, q1 = ka_quiet
+    L = [f"现在 {fmt(now)}：预检完成，页面 / 连接已准备好；保活每 {cfg.tab_keepalive_seconds:g}s 一个极小请求（不占监控和购买的连接）"]
+    if now < T - cfg.lead_seconds:
+        L.append(f"{fmt(now)} ~ {fmt(T - cfg.lead_seconds)}：低频监控，每 {cfg.idle_poll_interval:g}s 看一次"
+                 f"（卖家在这段时间提前上架，最多晚 {cfg.idle_poll_interval:g}s 发现）")
+    L.append(f"{fmt(T - cfg.lead_seconds)}：进入高频监控（{n_items} 个商品各每 {eff:.2f}s 一次，平均发现延迟约 "
+             f"{eff / 2 * 1000:.0f}ms + 一次请求），同时刷新店铺页 / 起跳页（开售前 {refresh_lead:g}s 内不再刷新）")
+    if cfg.token_premint:
+        L.append(f"{fmt(T - premint_lead)}：开始准备备用令牌，之后每 90s 换新、用掉立刻补（单独的起跳页里生成）")
+    L.append(f"{fmt(T - pre)}：最后一次保活；{fmt(T - q0)} ~ {fmt(T + q1)} 保活暂停（避开计划开售那一刻）")
+    jst = cfg.window_start.astimezone(timezone(timedelta(hours=9))).strftime("%H:%M")
+    L.append(f"{fmt(T)}：计划开售（日本时间 {jst}）")
+    tail = fmt(end) if end else (fmt(T + premint_span) + "（没写 window.end，备用令牌到这里为止；监控一直高频）"
+                                 if cfg.token_premint else "一直")
+    L.append(f"{fmt(T + q1)} ~ {tail}：继续高频监控 + 每 {cfg.tab_keepalive_seconds:g}s 保活"
+             + ("（+ 备用令牌每 90s）" if cfg.token_premint else "")
+             + "；实际上架晚几分钟也一样快：保活请求极小，和购买请求走 HTTP/2 同一条连接，不排队")
+    if end:
+        L.append(f"{fmt(end)}：窗口结束 → 回到低频监控")
+    warn = []
+    if cfg.lead_seconds < 300:
+        warn.append(f"lead_seconds={cfg.lead_seconds:g}：卖家可能提前几分钟上架，建议 300~600（窗口前每 "
+                    f"{cfg.idle_poll_interval:g}s 才看一次）")
+    if not end:
+        warn.append("没写 window.end：高频监控会一直持续到买完")
+    elif end - T < 900:
+        warn.append(f"window.end 只比 start 晚 {(end - T) / 60:.0f} 分钟：卖家可能晚很多，建议至少 30 分钟")
+    return L + ["⚠ " + w for w in warn]
 
 
 def route_note(http_checkout: bool, n_items: int, cfg: Config, premint: bool) -> str:

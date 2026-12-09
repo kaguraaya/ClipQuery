@@ -121,8 +121,8 @@ def choose_window(old_start) -> tuple[datetime, int, int]:
         print("  格式不对，例：2026-12-20 21:00")
     local = t.astimezone()
     print(f"  = 本机时间 {local:%Y-%m-%d %H:%M}（{local.tzname()}）")
-    mins = int(ask("  开售后持续抢多少分钟（时间可能有偏移，留足余量）", "20"))
-    lead = int(ask("  提前多少秒开始高频查询", "120"))
+    mins = int(ask("  开售后持续抢多少分钟（实际上架可能晚好几分钟，建议 30~40）", "40"))
+    lead = int(ask("  提前多少秒开始高频查询（卖家也可能提前上架，建议 300~600）", "600"))
     return t, mins, lead
 
 

@@ -146,6 +146,53 @@ run.bat probe_lab --target-item <A> --test-item <A> --payment ucc --only L9 --lo
 报告要看：每种做法的样本数、P50、P95、P95−P50、失败 / 超时 / 退回 / 结果不明确的次数；线路稳定性三项
 （出口 IP 不一致、轮询超时卡顿、保活时连接同时重建）在日志末尾「线路稳定性」里单独列出。
 
+## 3c. 第 4 轮：一次综合测试（第 9、10 轮的改动一起验证）
+
+第 9 轮的修复（令牌 iframe 保活、路线记录、出口 IP 分类、线路稳定性汇总、支付结果写进时间线、release_report 按路线汇总）
+和第 10 轮的新东西（滚动备用令牌、开售安排打印、probe_egress、probe_shipping、probe_ratelimit --hold）还没有真实验证，
+这一轮一次做完。按顺序跑，每一步的日志都在 logs/：
+
+```
+# 0. 线路（5 分钟）：V2RayN 每种用法各跑一次（只读、不登录）
+run.bat probe_egress --label tun-节点1 --browser
+run.bat probe_egress --label 系统代理-节点1
+run.bat probe_egress --label tun-节点2
+#    可选：V2RayN 打开 / 关闭 Mux 各一次（--label tun-节点1-mux开 / ...-mux关），再各跑一次短 L8：
+run.bat probe_lab --target-item <A> --only L8 --blocks 1
+
+# 1. 持续高频不被限流（15 分钟，用开售时同一个 IP，不要在别人的开售前几分钟跑）
+run.bat probe_ratelimit --item <目标店铺任意商品ID> --hold 8 --hold-minutes 15
+
+# 2. 运费（目标店铺如果有任何有货的商品；没有就跳过，用你自己店铺的商品验证工具本身）
+run.bat probe_shipping <有货的商品ID1> <ID2>
+
+# 3. 备用令牌（不付款）：页面模式 L7，在 pixiv 支付页之前停住，看 BOOTH 接不接受 60 秒前生成的令牌
+run.bat probe_lab --target-item <A> --test-item <A> --only L7 --blocks 1 --lock-reps 3 --lock-variants normal premint --premint-age 60
+#    （3 次 × 2 种 = 6 个订单，都停在 pixiv 支付页并自动取消，不付款）
+#    报告里「[备用令牌] … BOOTH 接受（到了 pixiv 支付页）✔」= 可以开 token_premint；被拒会写出原因
+
+# 4. 归属实验（1 次，银行卡，最多一笔 100 円预授权）：同 3b-A
+run.bat probe_lab --target-item <A> --test-item <A> --payment ucc --only L9 --lock-mode 3ds --lock-race
+
+# 5. coban 真实购买 1 次（只买你自己店铺里便宜的数字商品 / 无需地址的商品，coban 不能取消）
+#    config.yaml：items = 那件商品，payment_type: pixivcoban，token_premint: true，window.start = 几分钟后
+#    run.bat bot --live → 卖家后台放货 → coban 页打开后你点确认 → 程序记下「coban 支付页结构」（下一轮据此加自动点击）
+#    → 时间线里应该有「coban 支付页」「支付完成（订单确认）」，启动时应打印「开售当天的安排」
+
+# 6. 速度（不下单，dry_run: true）：放货 6~8 次，交替 --route http / --route early
+#    看：令牌还是不是最后一步（第 9 轮加了 iframe 保活）、两条路线的 P50 / P95
+run.bat release_report
+```
+
+要检查的第 9 轮修复：
+- L9 取消后的说明写「取消操作后首次查询仍有货」，不再说「恢复」；
+- 时间线第一行写实际结算路线（HTTP 结算时注明提前取确认页不参与）；
+- 预检出口 IP 写「同一个 / 同网段不同 IP / 不同」，IP 打码 + #标记；
+- 运行结束 / Ctrl+C 时打印「线路稳定性」（卡顿次数、两条连接同时出错的次数和时刻），没有 Event loop is closed 噪音；
+- release_report 按路线分开汇总，有「支付完成（订单确认）」节点。
+
+coban 链路以后只在「改了结算 / 支付相关的代码」或「测试流程有更新」时才再真实验证一次。
+
 ## 4. 之后的路线
 
 1. ~~A、B 第 1 轮~~（2026-12-08 已完成）：提前取确认页 30+90 改为默认；S6~S8 拆清；找到连接冷热问题并修复；

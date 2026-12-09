@@ -2,6 +2,7 @@
 
     python probe_ratelimit.py --item 8285350
     python probe_ratelimit.py --item 8285350 --max-rps 10 --stage-seconds 30
+    python probe_ratelimit.py --item 8285350 --hold 8 --hold-minutes 15   # 长时间保持 8 次/秒（开售窗口可能半小时）
 
 说明：
 - 只请求公开的商品 JSON（不需要登录、不带 Cookie），走店铺子域名（和正式监控相同），HTTP/2 长连接。
@@ -86,6 +87,29 @@ def summarize(rs: list[dict], seconds: float) -> dict:
             "retry_after": next((r["retry_after"] for r in rs if r.get("retry_after")), None)}
 
 
+async def hold(c: httpx.AsyncClient, url: str, rps: float, minutes: float, base: dict) -> None:
+    """长时间保持同一频率：每分钟一段，被限制（429/403/503/Cloudflare）立即停。"""
+    log(f"保持 {rps:g} 次/秒 {minutes:g} 分钟（开售窗口里 bot 的监控就是这样一直发）", tag="rate")
+    rows = []
+    for m in range(int(round(minutes))):
+        t = time.perf_counter()
+        s = summarize(await stage(c, url, rps, 60), time.perf_counter() - t)
+        rows.append(s)
+        log(f"第 {m + 1} 分钟：{s['rps']:.1f} 次/秒 p50={s['p50']:.0f}ms p90={s['p90']:.0f}ms 状态={s['codes']}"
+            f"{' 网络错误 ' + str(s['errors']) if s['errors'] else ''}", tag="rate")
+        if s["limited"]:
+            log(f"⚠ 第 {m + 1} 分钟被限制（{s['codes']}，Retry-After={s['retry_after']}）：开售窗口要短一些，"
+                f"或者把 polling.max_rps 调低", tag="rate")
+            break
+        if base["p90"] and s["p90"] > max(600, base["p90"] * 3):
+            log("⚠ 延迟明显变高，可能开始被降速", tag="rate")
+    else:
+        log(f"✔ {minutes:g} 分钟 {rps:g} 次/秒没有被限制", tag="rate")
+    out = LOG_DIR / f"ratelimit-hold-{datetime.now():%Y%m%d-%H%M%S}.json"
+    LOG_DIR.mkdir(exist_ok=True)
+    out.write_text(json.dumps({"url": url, "rps": rps, "minutes": rows}, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
 async def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--item", type=int, required=True, help="商品 ID（任意公开商品，建议用你要抢的店铺的商品）")
@@ -93,6 +117,9 @@ async def main() -> None:
     ap.add_argument("--stage-seconds", type=float, default=20)
     ap.add_argument("--host", choices=["shop", "market"], default="shop",
                     help="shop = 店铺子域名（正式监控用的）；market = booth.pm")
+    ap.add_argument("--hold", type=float, default=0, metavar="RPS",
+                    help="不走阶梯：一直保持这个频率 --hold-minutes 分钟，每分钟报告一次（验证开售窗口里长时间高频会不会被限流）")
+    ap.add_argument("--hold-minutes", type=float, default=15)
     ap.add_argument("--proxy", default="auto", help="auto = 跟随系统代理（默认）；none = 直连；或 http://127.0.0.1:7890")
     a = ap.parse_args()
     max_rps = min(HARD_CAP, a.max_rps)
@@ -120,6 +147,9 @@ async def main() -> None:
             log(f"⚠ 1 次/秒 的基线就有 {base['err_rate']:.0%} 请求失败（状态 0 = 没收到响应）：这不是 BOOTH 限流，"
                 "而是本机网络/代理节点不稳定。开售前请换稳定的线路（或关掉代理直连试试）；"
                 "程序已加超时重试和连接重建，但网络本身丢包时任何方案都会变慢", tag="rate")
+        if a.hold:
+            await hold(c, url, min(HARD_CAP, a.hold), a.hold_minutes, base)
+            return
         report = {"url": url, "baseline": base, "stages": [], "time": datetime.now().isoformat()}
         best_clean = 1.0 if not base["limited"] else 0.0
         stop_reason = ""

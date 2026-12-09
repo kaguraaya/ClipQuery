@@ -263,6 +263,11 @@ A 付款时库存已经没了，按 BOOTH 的处理这笔会失败作废（是�
 推送：在 `notify.serverchan_sendkey` 填 Server酱 的 SendKey 即可（Server酱³ / Turbo 都支持），
 `notify.events` 选择推送哪些事件（`locked` 最重要）。还没实测过真实推送，先用一次 `--drill` 看日志里的 `NOTIFY[...]` 行。
 
+## 开售当天（先看这个）
+
+**[docs/sale-day.md](docs/sale-day.md)**：必须填的信息、能让它更快的信息、卖家说 20:00 实际 20:05 时程序怎么安排时间、
+运费不知道时怎么办、V2RayN 怎么设置。程序启动时也会按你的配置打印一张「开售当天的安排」。
+
 ## 一次性准备（在开售前做完）
 
 1. 运行 `start_chrome_windows.bat`（或 `start_chrome_mac.sh`），会打开一个带调试端口、使用独立用户目录的 Chrome。
@@ -312,6 +317,18 @@ run.bat probe_drill --item <测试商品ID> --payment ucc --reps 5 --idle 25
 #    报告：logs/watch-*.jsonl + 第一次拿到的完整 JSON。正式抢购时可以另开一个窗口一起跑（被动记录售罄时刻）
 run.bat probe_watch <商品ID> --at 21:00:00
 run.bat probe_watch <商品ID> --at "2026-12-08 21:00"
+
+# 8) 持续高频不被限流：开售当天高频要持续约 50 分钟（窗口前 lead_seconds + 窗口），用 --hold 按某个频率连续跑 15 分钟，
+#    每分钟报告一次，被限制立即停。报告：logs/ratelimit-hold-*.json
+run.bat probe_ratelimit --item <商品ID> --hold 8 --hold-minutes 15
+
+# 9) 代理线路体检（只读、不登录）：出口 IP 有几个（每次新建连接会不会换）、新连接 / 复用连接各要多久、哪个 CF 机房。
+#    V2RayN 每个节点 / 模式各跑一次，结果累积到 logs/egress-summary.txt
+run.bat probe_egress --label tun-节点1 --browser
+
+# 10) 运费体检（需要 Chrome 已登录）：同一家店现在有货的商品，加购到确认页读金额（不提交），算出运费后自动移出购物车。
+#     购物车里有这家店的东西时不会动它。报告：logs/shipping-*.json，并给出 max_extra_yen 建议
+run.bat probe_shipping <商品ID1> <商品ID2>
 
 # 其它（engine: browser 用 / 单项测试）
 run.bat probe_checkout --item <测试商品ID>

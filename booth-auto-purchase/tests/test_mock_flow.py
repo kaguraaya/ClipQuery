@@ -666,6 +666,74 @@ def premint_unit() -> bool:
             and d is None and me.premint is None)
 
 
+def premint_roll_unit() -> bool:
+    """滚动备用令牌：取走时清掉起跳页里那份并叫醒补令牌的任务；浏览器路线用掉起跳页那份时不重复清。"""
+    from types import SimpleNamespace
+    spawned = []
+
+    class Pg:
+        def is_closed(self):
+            return False
+
+    ev = asyncio.Event()
+    me = SimpleNamespace(PREMINT_MAX_AGE=100.0, premint_off=False, premint_wake=ev, premint_page=Pg(),
+                         spawn=lambda c: (spawned.append(c), c.close()))
+    me.premint_used = lambda clear_page=True: botmod.Bot.premint_used(me, clear_page)
+    me.premint = {"ok": True, "token": "T", "t1": time.perf_counter() - 3}
+    a = botmod.Bot.take_premint(me)
+    ok1 = a and a["token"] == "T" and ev.is_set() and len(spawned) == 1 and me.premint_page is None
+    ev.clear()
+    me.premint, me.premint_page = {"ok": True, "token": "U", "t1": time.perf_counter()}, Pg()
+    me.premint_used(clear_page=False)
+    ok2 = me.premint is None and me.premint_page is None and len(spawned) == 1 and ev.is_set()
+    me.premint = {"ok": True, "token": "V", "t1": time.perf_counter() - 150}
+    ev.clear()
+    ok3 = botmod.Bot.take_premint(me) is None and ev.is_set()      # 太旧：不用，但照样叫醒补一个新的
+    return bool(ok1 and ok2 and ok3)
+
+
+def schedule_unit() -> bool:
+    """开售当天的安排：低频段 / 高频开始 / 备用令牌 / 保活暂停 / 窗口结束；lead 太短、窗口太短、没写 end 都提醒。"""
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    T = datetime(2026, 12, 20, 20, 0, tzinfo=timezone(timedelta(hours=9)))
+    base = dict(window_start=T, window_end=T + timedelta(minutes=40), poll_interval=0.12, max_rps=8.0,
+                idle_poll_interval=3.0, lead_seconds=600, tab_keepalive_seconds=5.0, token_premint=True)
+    now = T.timestamp() - 3600
+    a = botmod.schedule_lines(SimpleNamespace(**base), now, 4)
+    b = botmod.schedule_lines(SimpleNamespace(**{**base, "lead_seconds": 60, "window_end": T + timedelta(minutes=5),
+                                                 "token_premint": False}), now, 4)
+    c = botmod.schedule_lines(SimpleNamespace(**{**base, "window_end": None}), now, 4)
+    d = botmod.schedule_lines(SimpleNamespace(**{**base, "window_start": None}), now, 4)
+    j = "\n".join(a)
+    return ("低频监控" in j and "各每 0.50s" in j and "备用令牌" in j and "保活暂停" in j and "窗口结束" in j
+            and not any(x.startswith("⚠") for x in a)
+            and sum(x.startswith("⚠") for x in b) == 2 and not any("备用令牌" in x for x in b)
+            and any("没写 window.end" in x for x in c) and len(d) == 1 and "一直高频" in d[0])
+
+
+def shipping_unit() -> bool:
+    """运费体检：参考商品运费一致 → 给出统一运费；不一致 → 提醒按商品设置、用最高的定上限。"""
+    import probe_shipping as PS
+    a = PS.shipping_verdict([{"shipping": 520}, {"shipping": 520}])
+    b = PS.shipping_verdict([{"shipping": 0}, {"shipping": 800}])
+    c = PS.shipping_verdict([{"shipping": None}])
+    return ("都是 520" in a[0] and "1040" in a[1] and "不一样" in b[0] and "1600" in b[1] and "没有测到" in c[0])
+
+
+def egress_summary_unit() -> bool:
+    """线路体检：多个出口 IP → 提示节点侧多出口；单个 → 固定；同一条连接里换 IP 单独计数。"""
+    import probe_egress as PE
+    m1, m2 = PE.mask_ip("203.0.1.2"), PE.mask_ip("203.0.9.9")
+    rows = [{"host": "booth.pm", "first_ms": 300, "reuse_ms": 110, "ip": m1, "ip2": m1, "colo": "NRT"},
+            {"host": "booth.pm", "first_ms": 350, "reuse_ms": 120, "ip": m2, "ip2": m2, "colo": "NRT"},
+            {"host": "booth.pm", "err": "ConnectTimeout"}]
+    a = "\n".join(PE.summarize("t", None, rows, []))
+    b = "\n".join(PE.summarize("t", None, rows[:1], []))
+    return ("出口 IP 2 个" in a and "多个出口" in a and "失败 1 次" in a and "出口 IP 固定" in b
+            and "203.0.1" not in a and m1 == botmod.mask_ip("203.0.1.2"))
+
+
 def timeline_resave_unit() -> bool:
     """支付结果出来后补记一步再保存：覆盖同一个时间线文件，不另开新文件。"""
     from booth.timeline import Timeline
@@ -939,6 +1007,10 @@ async def main() -> None:
     checks.append(("轮询网络错误聚成卡顿，两条连接同时出错单独计数", stall_unit()))
     checks.append(("时间线写实际结算路线（HTTP 结算时提前取确认页不参与）", route_unit()))
     checks.append(("备用令牌：只用一次、超过 100 秒不用、被拒后停用", premint_unit()))
+    checks.append(("滚动备用令牌：取走时清掉起跳页那份并马上补；浏览器路线用掉时不重复清；太旧的不用但照样补", premint_roll_unit()))
+    checks.append(("开售当天安排：各时段齐全；lead 太短 / 窗口太短 / 没写 end 会提醒", schedule_unit()))
+    checks.append(("运费体检：一致 → 统一运费；不一致 → 按最高运费定上限", shipping_unit()))
+    checks.append(("线路体检：多出口 IP / 固定 IP 判断，IP 打码", egress_summary_unit()))
     checks.append(("时间线补记支付结果后覆盖同一个文件", timeline_resave_unit()))
     checks.append(("放货报告：只认同一商品的 /variations 保存；最后完成的并行步骤；支付完成节点", release_item_unit()))
     checks.append(("L9 归属实验：按最后停留的页面给出结论（作废 / 可能超卖 / 不明确）", race_unit()))

@@ -540,7 +540,7 @@ async ({uuid, payment, csrf, siteKey, action, maxTries, tokenMode}) => {
   let stTries = 0, tokTries = 1, stErrs = [];   // 放在 try 外面：出错时也能报告原始错误和尝试次数
   try {
     const g = window.grecaptcha && window.grecaptcha.enterprise;
-    if (!g) return {ok: false, err: 'recaptcha 未加载'};
+    if (!g && tokenMode !== 'none') return {ok: false, err: 'recaptcha 未加载'};   // 只读确认页（none）不需要
     const tokOnce = () => Promise.race([
         new Promise((res, rej) => g.ready(() => g.execute(siteKey, {action}).then(res, rej))),
         new Promise((_, rej) => setTimeout(() => rej(new Error('reCAPTCHA 令牌超时 8s')), 8000))]);
@@ -550,11 +550,20 @@ async ({uuid, payment, csrf, siteKey, action, maxTries, tokenMode}) => {
     // 每次下单尝试的第一次调用必须用 new / share-new。
     const mk = () => tokOnce().catch(() => { tokTries++; return tokOnce(); })   // 失败/超时再生成一次
       .then(t => ({t, done: performance.now()}));
-    let tokRaw = null, tokShared = false;
+    let tokRaw = null, tokShared = false, tokPremint = false;
+    // 备用令牌（checkout.token_premint）：bot 事先生成好、放在 window.__bpPremint = {t, at}（at = Date.now()）。
+    // 只用一次（取走就清掉），超过 100 秒不用（reCAPTCHA 令牌 2 分钟过期）。
+    const pmRec = (tokenMode !== 'none' && window.__bpPremint) || null;
+    const pm = pmRec && pmRec.t && Date.now() - pmRec.at < 100000 ? pmRec.t : null;
     if (tokenMode === 'none') {          // 只读确认页（核对用），不生成令牌
       tokRaw = Promise.resolve({t: '', done: performance.now()});
     } else if (tokenMode === 'share' && window.__bpTok && performance.now() - window.__bpTok.at < 90000) {
       tokRaw = window.__bpTok.p; tokShared = true;
+    } else if (pm) {
+      window.__bpPremint = null;
+      tokPremint = true;
+      tokRaw = Promise.resolve({t: pm, done: performance.now()});
+      if (tokenMode === 'share' || tokenMode === 'share-new') window.__bpTok = {p: tokRaw, at: performance.now()};
     } else {
       tokRaw = mk();
       if (tokenMode === 'share' || tokenMode === 'share-new') {
@@ -661,7 +670,7 @@ async ({uuid, payment, csrf, siteKey, action, maxTries, tokenMode}) => {
       st3[k2] = typeof v === 'number' ? Math.round(v) : v;
     return {ok: true, pairs, action: pr.action,
             amount: amt ? Number(amt[1]) : null, step3Ms: Math.round(st.ms), tokenMs: Math.round(tok.ms),
-            stTries, tokTries, tokShared, st3, totalMs: Math.round(performance.now() - t0)};
+            stTries, tokTries, tokShared, tokPremint, st3, totalMs: Math.round(performance.now() - t0)};
   } catch (e) {
     return {ok: false, err: String(e), stTries, tokTries, stErrs, totalMs: Math.round(performance.now() - t0)};
   }
@@ -688,6 +697,23 @@ JS_CONFIRM_FIELDS = """
     [...f.querySelectorAll('input[type=submit][name]')].map(b => b.name));
 }
 """
+
+
+async def set_premint(page, token: str | None) -> bool:
+    """把备用令牌放进起跳页（window.__bpPremint），下一次取确认页时直接用；token=None 清掉。"""
+    try:
+        await asyncio.wait_for(page.evaluate(
+            "(t) => { window.__bpPremint = t ? {t, at: Date.now()} : null; return true; }", token), 3)
+        return True
+    except Exception:
+        return False
+
+
+async def has_premint(page) -> bool:
+    try:
+        return bool(await asyncio.wait_for(page.evaluate("() => !!(window.__bpPremint && window.__bpPremint.t)"), 3))
+    except Exception:
+        return False
 
 
 async def preload_recaptcha(page) -> dict:
@@ -1224,6 +1250,8 @@ async def _fast_path(page, shop_uuid, cfg, *, tag, T, t0, token, expected_total,
         log(f"快速路线准备失败：{prep.get('err')} {prep.get('stErrs') or ''}，退回普通路线", tag=tag)
         return None
     T["fast_step3_ms"], T["fast_token_ms"] = prep.get("step3Ms"), prep.get("tokenMs")
+    if prep.get("tokPremint"):
+        T["fast_tok_premint"] = True
     T["fast_st3"], T["fast_total_ms"] = prep.get("st3"), prep.get("totalMs")   # 确认页请求拆分时刻（相对页面内起点）
     T["fast_js0_perf"] = prep.get("t_call")      # 本机时钟：这次确认页请求在页面内的计时起点
     if pre_create:

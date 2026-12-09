@@ -164,7 +164,7 @@ def load_config(path: str | os.PathLike) -> Config:
         items=items,
         window_start=_dt(w.get("start")),
         window_end=_dt(w.get("end")),
-        lead_seconds=float(w.get("lead_seconds", 120)),
+        lead_seconds=float(w.get("lead_seconds", 600)),
         poll_interval=max(0.2, float(poll.get("interval", 0.5))),
         idle_poll_interval=max(10.0, float(poll.get("idle_interval", 60))),
         payment_type=co.get("payment_type", "pixivcoban"),
