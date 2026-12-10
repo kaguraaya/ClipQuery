@@ -981,6 +981,63 @@ async def page_buttons(page) -> dict:
         return {"err": repr(e)[:80]}
 
 
+# coban 付款页（coban.pixiv.net/usages/<id>，标题「利用内容の確認」）：读「お支払い額」「残高」和「支払う」按钮。
+# 第 4 轮录屏：BOOTH 提交后先到 /clearance（过渡页，按钮都没有文字），没登录时跳 accounts.pixiv.net 授权再回来，
+# 然后前端路由到 /usages/<id>：支付服务 BOOTH、应付 100 コバン、余额、底部「支払う」。
+JS_COBAN_USAGE = r"""
+() => {
+  const txt = (document.body && document.body.innerText) || '';
+  const num = (re) => { const m = txt.match(re); return m ? parseInt(m[1].replace(/[,，]/g, ''), 10) : null; };
+  let btn = null;
+  for (const el of document.querySelectorAll('button, [role=button], input[type=submit]')) {
+    const t = ((el.innerText || el.value || '') + '').replace(/\s+/g, '');
+    if (t === '支払う') { btn = el; break; }
+  }
+  const r = btn ? btn.getBoundingClientRect() : null;
+  return {
+    host: location.host, path: location.pathname.replace(/[0-9a-f-]{16,}/gi, '#'), title: document.title.slice(0, 40),
+    amount: num(/お支払い額[^0-9]{0,30}([0-9][0-9,，]*)/), balance: num(/残高[^0-9]{0,30}([0-9][0-9,，]*)/),
+    btn: btn ? {dis: !!btn.disabled || btn.getAttribute('aria-disabled') === 'true', vis: !!(r && r.width > 0 && r.height > 0),
+                cls: (btn.className || '').toString().slice(0, 40)} : null,
+    ctx: ((txt.match(/お支払い額[\s\S]{0,30}/) || [''])[0] + ' | ' + (txt.match(/残高[\s\S]{0,30}/) || [''])[0]).replace(/\s+/g, ' ')
+  };
+}
+"""
+
+
+async def coban_usage_info(page) -> dict:
+    try:
+        return await asyncio.wait_for(page.evaluate(JS_COBAN_USAGE), 3)
+    except Exception as e:
+        return {"err": repr(e)[:80]}
+
+
+def coban_verdict(info: dict, expected: int | None) -> tuple[str, str]:
+    """coban 付款页能不能点「支払う」：
+    ready = 按钮可点、金额 = 确认页金额、余额够；wait = 按钮还没出来 / 还不能点；
+    mismatch = 金额对不上（不点）；short = 余额不够（不点，赶紧充值）；unknown = 读不到金额（自动点击不点）。"""
+    b = info.get("btn")
+    if not b or b.get("dis") or not b.get("vis"):
+        return "wait", "「支払う」还不能点"
+    am, bal = info.get("amount"), info.get("balance")
+    if am is None:
+        return "unknown", f"没读到お支払い額（{info.get('ctx', '')[:40]}）"
+    if expected is not None and am != expected:
+        return "mismatch", f"⚠ coban 应付 {am} 和确认页金额 {expected} 円对不上"
+    if bal is not None and bal < am:
+        return "short", f"⚠ coban 余额 {bal} 不够付 {am}"
+    return "ready", f"お支払い額 {am}" + (f" / 残高 {bal}" if bal is not None else "")
+
+
+async def click_coban_pay(page) -> str:
+    """只点一次「支払う」（页面上的按钮，和手点一样）。"""
+    try:
+        await page.get_by_role("button", name="支払う", exact=True).first.click(timeout=3000)
+        return "clicked"
+    except Exception as e:
+        return f"点击失败 {e!r}"[:100]
+
+
 async def pay_page_info(page, expected) -> dict:
     try:
         return await asyncio.wait_for(page.evaluate(JS_PAY_PAGE_INFO, expected), 3)

@@ -20,8 +20,12 @@
 | 正式模式 | `run.bat bot --live`，或 `start_windows.bat` 里选 1（正式抢购） | 不带 --live 时按 `dry_run`（默认 true = 只走到确认页、不提交）。**正式那天一定要确认是正式模式**：启动日志第一行写着 `dry_run=False` |
 | 推送（可选但强烈建议） | `notify.serverchan_sendkey` | 发现有货 / 提交成功 / 需要你点 coban 时手机会收到 |
 
-coban 支付页的确认按钮目前**还要你自己点**（下一轮根据第 4 轮记录的页面结构加自动点击）。下单后程序会把 coban 页切到前台、
-响铃、推送，你看到就立刻点确认付款——**付款完成才算抢到**（库存在付款完成时才被占住）。
+**coban 必须提前登录**：在开售用的 Chrome 里打开 https://coban.pixiv.net/ 确认已登录。程序预检时会检查登录和余额，
+没登录 / 余额不够会大声提醒（第 4 轮第 1 次 coban 没登录：下单后跳 pixiv 登录 / 授权再回来，多花了 38 秒）。
+登录能保持多久还没测出来，开售前 30 分钟再看一眼。
+
+coban 付款页的「支払う」默认**你自己点**：下单后程序把 coban 页切到前台、响铃、推送，「支払う」能点的那一刻会写进日志。
+`checkout.coban_auto_pay: true` = 程序核对金额和余额后替你点一次（实验，先手动跑一次再开）。**付款完成才算抢到**。
 
 ## 2. 能让它更快的（提前测好、填进去）
 
@@ -30,7 +34,7 @@ coban 支付页的确认按钮目前**还要你自己点**（下一轮根据第 
 | 轮询频率上限 | `run.bat probe_ratelimit --item <ID>`（短时阶梯）+ `run.bat probe_ratelimit --item <ID> --hold 8 --hold-minutes 15`（持续 15 分钟） | `polling.max_rps`。开售当天高频会持续约 50 分钟（窗口前 10 分 + 窗口 40 分），**必须用 --hold 确认持续这么久不被限流** |
 | 结算路线 | 第 4 轮放货测试（`--route http` / `--route early` 交替） | `checkout.http_step3` |
 | 备用令牌 | 第 4 轮 L7 `--lock-variants normal premint` | `checkout.token_premint` |
-| 代理节点 | `run.bat probe_egress --label ...`（每个节点 / 模式一次） | V2RayN 里选定一个节点，开售当天不要换 |
+| 代理节点 | `run.bat probe_egress --label ...`（每个节点 / 模式一次） | V2RayN 里选定一个节点，开售当天不要换。**看「★ BOOTH 服务器」那一行**，不要只看 trace（第 4 轮选了 MESL-JP03） |
 | 运费 | `run.bat probe_shipping <同店有货的商品ID>` | `checkout.max_extra_yen` |
 | 时间 | 程序启动时用 NTP 校准，日志里有偏差 | 不用填；如果偏差 > 1 秒，先校准 Windows 时间 |
 
@@ -110,8 +114,10 @@ ABAC 的数据（每次 24 轮，空闲后第一个请求）：
 - 随机的「同时全断」四种都有 → 节点 / 隧道层面的问题，和模式无关。
 
 建议（按效果排序）：
-1. 用 `run.bat probe_egress --label 节点名` 把你能用的日本节点各测一次，选「复用连接 P50 最低 + 出口 IP 只有 1 个」的；
-   开售当天固定它，不要开「自动选择最快节点」之类的功能；
+1. 用 `run.bat probe_egress --label 节点名` 把你能用的节点各测一次，选「★ BOOTH 服务器 P50 最低 + 出口 IP 只有 1 个」的；
+   开售当天固定它，不要开「自动选择最快节点」之类的功能。注意：trace（复用连接）只量到离你最近的 Cloudflare 机房，
+   香港节点到香港机房只要 16~20ms，但 BOOTH 的服务器在日本，香港机房还要再转一程到东京；第 4 轮日本 03 节点 trace 60ms，
+   BOOTH 实际返回反而比香港节点快；
 2. V2RayN 里确认 **Mux（多路复用）关闭**（节点设置 / 参数设置里）。开着时所有连接挤在一条隧道里，一处卡顿全部一起卡；
    之后用 `probe_egress` 和短 L8 对比开 / 关各一次；
 3. TUN 或系统代理都行，选一个之后不要换。TUN 能保证 Python 和 Chrome 走同一条路；系统代理模式下程序的 HTTP 引擎会自动跟随
@@ -126,7 +132,7 @@ ABAC 的数据（每次 24 轮，空闲后第一个请求）：
 前一天：  probe_shipping（运费）→ 填 max_extra_yen；probe_egress 选节点；coban 充值；setup_wizard 填链接和时间
 开售前 30 分钟：
   1. V2RayN 选定节点，确认模式（TUN / 系统代理）和 Mux 关闭
-  2. start_chrome_windows.bat 启动 Chrome，确认 BOOTH、pixiv 都登录着
+  2. start_chrome_windows.bat 启动 Chrome，确认 BOOTH、pixiv、coban（coban.pixiv.net）都登录着
   3. run.bat probe_checkout（走到确认页，不提交）→ 看到金额就 OK
   4. config.yaml：window 写日本时间 +09:00；items 4 件；payment_type: pixivcoban
   5. start_windows.bat 选 1（或 run.bat bot --live），启动日志里确认 dry_run=False→ 看启动日志里打印的「开售当天的安排」，时间对得上就不用管了

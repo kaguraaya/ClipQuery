@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -25,9 +26,19 @@ LOG_DIR.mkdir(exist_ok=True)
 _t0 = time.perf_counter()
 
 
+_SECRET_Q = re.compile(r"((?:^|[?&#\s])(?:token|code|state|ticket|sid|session|auth|key|sig|signature)=)[^&#\s\"'<>]+",
+                       re.I)
+
+
+def redact(s: str) -> str:
+    """日志 / 时间线 / 推送里的支付链接：token、code、state 等参数的值只留前 4 个字符（coban 的 clearance?token=…
+    能直接打开这笔订单的支付页，不能原样写进要发出来的日志或推送服务）。"""
+    return _SECRET_Q.sub(lambda m: m.group(1) + m.group(0)[len(m.group(1)):][:4] + "***", s) if s else s
+
+
 def log(msg: str, *, tag: str = "") -> None:
     now = datetime.now().strftime("%H:%M:%S.%f")[:-3]
-    line = f"{now} [{tag or 'main'}] {msg}"
+    line = f"{now} [{tag or 'main'}] {redact(str(msg))}"
     print(line, flush=True)
     with open(LOG_DIR / f"run-{datetime.now():%Y%m%d}.log", "a", encoding="utf-8") as f:
         f.write(line + "\n")
@@ -88,6 +99,7 @@ class Config:
     pay_prewarm_paypal: bool = True    # 另开一个 paypal.com 的标签页保持到 PayPal 的连接（浏览器按顶级站点分连接池）
     pay_amount_check: str = "warn"     # 点 pixiv 支付确认前核对页面上的金额：warn（不一致只提醒）/ stop（不一致不点）/ off
     http_step3: bool = True            # 单件抢购时确认页走 HTTP（现状）；false = 走浏览器起跳页 + 提前取确认页（第 4 轮对比）
+    coban_auto_pay: bool = False       # 实验：coban 付款页金额 = 确认页金额、余额够时自动点一次「支払う」（默认你自己点）
     token_premint: bool = False        # 实验：计划开售前 10 秒先生成好一个 reCAPTCHA 令牌（有效 2 分钟），发现有货时直接用
     pay_no_click: bool = False         # 试验用（probe_lab L7 page 模式）：停在 pixiv 支付页，不点确认（不会触发 3D 验证）
     # 对照测试用（bench）：恢复旧行为
@@ -201,6 +213,7 @@ def load_config(path: str | os.PathLike) -> Config:
         pay_click=str(co.get("pay_click", "pw") or "pw").lower(),
         front_on_buy=bool(co.get("front_on_buy", False)),
         token_premint=bool(co.get("token_premint", False)),
+        coban_auto_pay=bool(co.get("coban_auto_pay", False)),
         http_step3=bool(co.get("http_step3", True)),
         legacy_dom_wait=bool(co.get("legacy_dom_wait", False)),
         legacy_cookie_sync=bool(co.get("legacy_cookie_sync", False)),
@@ -260,7 +273,8 @@ async def notify(cfg: Config | None, msg: str, event: str = "info", title: str =
         return
     if not (cfg.discord_webhook or (cfg.telegram_bot_token and cfg.telegram_chat_id) or cfg.serverchan_sendkey):
         return
-    t = asyncio.create_task(_send(cfg, msg, event, title or msg.split("\n")[0]))
+    msg = redact(msg)
+    t = asyncio.create_task(_send(cfg, msg, event, redact(title) or msg.split("\n")[0]))
     _NOTIFY_TASKS.add(t)
     t.add_done_callback(_NOTIFY_TASKS.discard)
 

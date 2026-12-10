@@ -9,7 +9,7 @@ import json
 import time
 from datetime import datetime
 
-from .common import LOG_DIR, log
+from .common import LOG_DIR, log, redact
 
 
 def wall(ts: float) -> str:
@@ -34,6 +34,7 @@ class Timeline:
              quiet: bool = False) -> float:
         """记录一步。at = 结束时刻（默认现在），start = 这一步开始的时刻（用于算本步耗时）。"""
         t = at if at is not None else time.perf_counter()
+        note = redact(note) if isinstance(note, str) else note
         self.marks.append({"label": label, "t": t, "start": start, "note": note})
         if not quiet:
             dur = f" 耗时 {(t - start) * 1000:.0f}ms" if start is not None else ""

@@ -193,6 +193,32 @@ run.bat release_report
 
 coban 链路以后只在「改了结算 / 支付相关的代码」或「测试流程有更新」时才再真实验证一次。
 
+## 3d. 第 5 轮：coban 完整一单 + 备用令牌 + 选节点复核
+
+第 4 轮已完成：线路体检（24 次）、持续高频 2 × 15 分钟、运费工具、放货 10 次（两条路线）、coban 真实购买 2 次。
+还没做的 / 这一轮要验证的：
+
+```
+# 1. coban 完整一单（只买 1 笔 100 円，coban_auto_pay 保持 false，你自己点）
+#    开始前：Chrome 里打开 coban.pixiv.net 确认已登录；启动日志里「预开 coban 页 + 登录 / 余额检查」应为 登录 ✔
+#    run.bat bot --live → coban 页切到前台 → 看到「支払う」就点一次 → 等 BOOTH 显示订单结果 → 再等 10 秒 Ctrl+C
+#    时间线里应该依次有：浏览器打开支付页（预开的 coban 页）→ coban 付款页打开 → coban「支払う」可点 →
+#    coban：付款请求发出（你点了「支払う」）→ coban：付款请求返回 → 支付页跳转 … → 支付完成
+#    之后：run.bat release_report --timeline logs/timeline-<这一单>.json → 「coban 分段」一行就是
+#    程序耗时 / 你的反应时间 / coban 处理时间；最后到 coban 使用记录核对扣了 100 コバン
+#    不需要另外抓包：对话记录会一直记到付款完成（netlog-buy_*.jsonl，不含 Cookie 和参数值）
+
+# 2. 备用令牌（不付款，第 4 轮没跑到）：
+run.bat probe_lab --target-item <A> --test-item <A> --only L7 --lock-reps 3 --lock-variants normal premint --premint-age 60
+
+# 3. 选节点复核（只读）：JP03 和最快的两个香港节点各一次，看「★ BOOTH 服务器」那一行
+run.bat probe_egress --label MESL-JP03
+run.bat probe_egress --label MESL-HK02
+run.bat probe_egress --label MESL-HK06
+```
+
+确认 1 里「支払う」可点到你点击之间的时间后，再决定开不开 `coban_auto_pay`（开了就用同样的方法再买一笔 100 円确认）。
+
 ## 4. 之后的路线
 
 1. ~~A、B 第 1 轮~~（2026-12-08 已完成）：提前取确认页 30+90 改为默认；S6~S8 拆清；找到连接冷热问题并修复；

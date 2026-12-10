@@ -22,6 +22,7 @@ import asyncio
 import hashlib
 import json
 import random
+import re
 import sys
 import time
 from collections import defaultdict
@@ -32,6 +33,7 @@ from urllib.parse import parse_qs, urlparse
 from booth.checkout import (ABORTED, CART_EMPTY, CHECKOUT, FAILED, LAUNCHPAD, LOCKED, NEED_3DS, NEED_COBAN, NEED_HUMAN,
                             NEED_LOGIN, PIXIV_CARD_CONFIRM, READY, RECAPTCHA_ACTION, RECAPTCHA_SITE_KEY,
                             RECAPTCHA_SRC, SUCCESS, CheckoutResult, _pre_lock, amount_stop, capture_profile, cart_verdict, classify,
+                            click_coban_pay, coban_usage_info, coban_verdict,
                             confirm_pixiv_payment, fast_prepare, page_buttons, set_premint, is_locked_url, open_launchpad_page, post_nav, recaptcha_token, run_checkout, start_early_probes, early_hit_ok,
                             step3_fields, verdict_stop, warm_recaptcha)
 from booth.common import (JS_CART_ADD, JS_CART_ADD_FORM, JS_CART_ENSURE, JS_CART_REMOVE, LOG_DIR,
@@ -118,6 +120,50 @@ STATUS_MSG = {
 }
 
 # 保活请求 + 这次有没有新建连接（同源请求的 Resource Timing：connectEnd > connectStart = 重新握手了）
+COBAN_HOME = "https://coban.pixiv.net/"
+# coban 的登录状态和余额：和 coban 页面自己发的请求一样（同源、带 Cookie），只读
+JS_COBAN_STATUS = """
+async () => {
+  const get = async (p) => {
+    try {
+      const r = await fetch(p, {credentials: 'include', cache: 'no-store'});
+      let j = null; try { j = await r.json(); } catch (e) {}
+      return {s: r.status, j};
+    } catch (e) { return {s: 0, err: String(e).slice(0, 60)}; }
+  };
+  const me = await get('/api/v1/users/me');
+  const bal = me.s === 200 ? await get('/api/v1/balance') : {s: 0, j: null};
+  return {me: me.s, bal: bal.s, balance: bal.j};
+}
+"""
+
+
+def coban_balance(j) -> tuple[int | None, str]:
+    """从 /api/v1/balance 的返回里找余额（还没见过它的格式：取键名像 total / balance 的数字，
+    都没有就把所有数字加起来当作参考），同时返回结构（只有键名和数字）方便下一轮确认。"""
+    found: list[tuple[str, int]] = []
+
+    def walk(x, path=""):
+        if isinstance(x, dict):
+            for k, v in x.items():
+                walk(v, f"{path}.{k}" if path else str(k))
+        elif isinstance(x, list):
+            for i, v in enumerate(x[:10]):
+                walk(v, f"{path}[{i}]")
+        elif isinstance(x, (int, float)) and not isinstance(x, bool):
+            found.append((path, int(x)))
+    walk(j)
+    shape = ", ".join(f"{k}={v}" for k, v in found[:12]) or str(j)[:80]
+    for want in ("total", "balance"):
+        for k, v in found:
+            if k.lower().split(".")[-1] in (want, f"{want}_amount", f"{want}amount"):
+                return v, shape
+    for k, v in found:
+        if "total" in k.lower() or "balance" in k.lower():
+            return v, shape
+    return (sum(v for _, v in found) if found else None), shape
+
+
 JS_TAB_PING = """
 () => {
   const url = location.origin + '/robots.txt?ka=' + Date.now();
@@ -146,6 +192,7 @@ class ItemState:
     last_status: str = ""
     attempts: int = 0
     done: bool = False
+    price: int = 0        # 目标购买项里最贵的价格（预检时读到；商品还没公开时是 0）
     # HTTP 监控用：按「请求发出时刻」排序的最新状态（并发请求可能乱序返回）
     latest_sent: float = 0.0
     latest_pick: dict | None = None
@@ -212,6 +259,10 @@ class Bot:
         self.cookie_syncs: list[float] = []   # 每次「浏览器 → HTTP」Cookie 同步的耗时（ms）
         self.pay_page = None              # 预热 pixiv 支付页资源用的标签页
         self.paypal_page = None           # 保持到 PayPal 连接用的标签页（www.paypal.com/robots.txt）
+        self.coban_page = None            # coban：预先打开的 coban.pixiv.net 标签页（保活 + 下单后直接在这里打开支付页）
+        self.coban_state: dict = {}       # coban：预检读到的登录状态 / 余额
+        self.pay_watch: dict = {}         # 每次下单的支付观察任务（对话记录一直记到它结束）
+        self.stopping = False             # Ctrl+C / 正常结束：支付观察马上收尾，让对话记录保存下来
         self.netlog: NetLog | None = None  # 浏览器 ↔ 服务器对话记录（log.network）
         self.netlog_pending: set = set()
         self.moments: list[dict] = []     # 每次下单的 5 个关键时间点
@@ -332,6 +383,8 @@ class Bot:
                 want = "→ 目标" if (not st.cfg.variation_ids or v["id"] in st.cfg.variation_ids) else ""
                 log(f"    购买项 {v['id']}  {v.get('name') or '-'}  {v.get('price')}円  {v.get('status')} {want}",
                     tag="preflight")
+                if want:
+                    st.price = max(st.price, int(v.get("price") or 0))
             self._check_vids(st, d)
             self.shops.setdefault(st.shop_sub, Shop(st.shop_sub, st.shop_uuid))
 
@@ -385,6 +438,8 @@ class Bot:
             tl.mark(f"浏览器：预先打开店铺页 {shop.sub}", start=t)
         if cfg.pay_prewarm and cfg.payment_type == "ucc" and cfg.auto_confirm_payment:
             await self.open_pay_prewarm(tl)
+        if cfg.payment_type == "pixivcoban":
+            await self.open_coban_prewarm(tl, check=True)
         if not self.caps["token"]:
             for shop in self.shops.values():
                 shop.launch_bad = True    # 起跳页本身打不开（如验证页），不再为每个店铺等一遍
@@ -579,6 +634,55 @@ class Bot:
                 tl.mark("浏览器：预热 PayPal 连接", str(r)[:80], start=t)
         except Exception as e:
             log(f"预热 PayPal 连接失败（不影响下单）: {e!r}", tag="preflight")
+
+    async def open_coban_prewarm(self, tl: Timeline | None = None, check: bool = False) -> None:
+        """coban：预先打开 coban.pixiv.net 的首页（缓存好它的脚本 / 字体、建好连接，之后保活），
+        预检时顺便看登录状态和余额。下单后 coban 支付页直接在这个标签页里打开（省掉新开标签页）。
+        第 4 轮第 1 次：coban 没登录，跳 pixiv 授权再回来多花了 38 秒——这一步必须在开售前做完。"""
+        t = time.perf_counter()
+        try:
+            p = self.coban_page if self.coban_page and not self.coban_page.is_closed() else await self.ctx.new_page()
+            self.coban_page = p
+            await p.goto(COBAN_HOME, wait_until="domcontentloaded", timeout=20000)
+            if not check:
+                return
+            r = await asyncio.wait_for(p.evaluate(JS_COBAN_STATUS), 10)
+            bal, shape = coban_balance(r.get("balance"))
+            need = sum(st.price for st in self.items.values())
+            self.coban_state = {"me": r.get("me"), "balance": bal, "need": need}
+            note = f"登录 {'✔' if r.get('me') == 200 else '✘ status=' + str(r.get('me'))}；余额 {bal if bal is not None else '读不到'}" \
+                   f"（{shape}）；要买的商品合计 {need} 円 + 运费"
+            if tl:
+                tl.mark("浏览器：预开 coban 页 + 登录 / 余额检查", note, start=t)
+            if r.get("me") != 200:
+                log("⚠⚠ coban 没有登录（或登录过期）：开售时会先跳到 pixiv 登录 / 授权，第 4 轮因此多花了 38 秒。"
+                    "现在就在这个 Chrome 里打开 https://coban.pixiv.net/ 登录，再重新启动程序", tag="preflight")
+                await notify(self.cfg, "⚠ coban 没有登录：请在 Chrome 里打开 coban.pixiv.net 登录后重启程序",
+                             event="need_human", title="⚠ coban 没有登录")
+            elif bal is not None and need and bal < need:
+                log(f"⚠⚠ coban 余额 {bal} 不够付商品合计 {need} 円（还没算运费）：请先充值", tag="preflight")
+                await notify(self.cfg, f"⚠ coban 余额 {bal} 不够（商品合计 {need} 円）", event="need_human",
+                             title="⚠ coban 余额不够")
+        except Exception as e:
+            log(f"预开 coban 页失败（不影响下单，支付页会现开）: {e!r}", tag="preflight")
+
+    async def open_coban_pay(self, url: str, tl: Timeline):
+        """coban 支付页：直接在预开的 coban 标签页里打开（不用新开标签页、不用先同步 Cookie——coban 用自己的登录）。
+        用掉之后后台再预开一个，给同一次运行里的下一件商品。"""
+        p, self.coban_page = self.coban_page, None
+        if p is None or p.is_closed():
+            return await self.open_in_browser(url, tl, "支付页")
+        t = time.perf_counter()
+        try:
+            await p.goto(url, wait_until="commit", timeout=30000)
+            tl.mark("浏览器打开支付页（预开的 coban 页）", p.url[:70], start=t)
+            self.spawn(p.bring_to_front())
+            if not self.all_done():
+                self.spawn(self.open_coban_prewarm())
+            return p
+        except Exception as e:
+            tl.mark("预开的 coban 页打开失败 → 新开", repr(e)[:80], start=t)
+            return await self.open_in_browser(url, tl, "支付页")
 
     async def pay_warm_tick(self) -> None:
         """保活：支付预热页（pixiv）和 PayPal 页各发一轮极小请求。"""
@@ -873,6 +977,8 @@ class Bot:
                          if p is not None and not p.is_closed()]
             if self.pay_page and not self.pay_page.is_closed():
                 pings.append(self._tab_ping(self.pay_page))
+            if self.coban_page and not self.coban_page.is_closed():
+                pings.append(self._tab_ping(self.coban_page))
             rs = await asyncio.gather(*jobs, *pings)
             ncs = [x for x in rs[len(jobs):] if x is not None]
             reset = self.note_reconnects(ncs)
@@ -941,8 +1047,13 @@ class Bot:
             log(f"保存对话记录失败（不影响下单）：{e!r}", tag="net")
 
     async def _netlog_after(self, tag: str, w0: float) -> None:
-        """下单结束后再记录几秒（pixiv / PayPal 页面的后续请求），然后保存这一段。"""
+        """下单结束后再记录几秒（pixiv / PayPal 页面的后续请求），然后保存这一段。
+        进入了 coban / 3D 支付页时一直记到支付观察结束（付款完成 / 明确取消 / 超时 / Ctrl+C），
+        这样「支払う 可点 → 点击 → coban 返回 → BOOTH 订单结果」都在同一份记录里。"""
         await asyncio.sleep(8)
+        w = self.pay_watch.get(tag)
+        if w is not None and not w.done():
+            await asyncio.wait({w}, timeout=self.watch_seconds + 5)
         if self.netlog:
             self.netlog.stop(tag)
             self.save_netlog(tag, self.netlog.between(w0 - 1, time.time()))
@@ -1086,7 +1197,8 @@ class Bot:
                 s.sold_hold = time.perf_counter() + SOLD_HOLD_S
             log(f"确认已被抢走/售罄 → 继续监控；商品接口显示售罄之前（最多 {SOLD_HOLD_S:.0f}s）不再重复加购", tag=tag)
         if res.status in (LOCKED, NEED_COBAN) and res.page is not None:
-            self.spawn(self.watch_payment(res.page, tag, names, tl=tl, coban=res.status == NEED_COBAN))
+            self.pay_watch[tag] = self.spawn(self.watch_payment(res.page, tag, names, tl=tl, coban=res.status == NEED_COBAN,
+                                                                amount=res.amount))
         if self.drill and res.status == READY and self.caps["cart"]:
             t = time.perf_counter()
             sts = await asyncio.gather(*[self.engine.cart_set(shop.sub, v["id"], 0, shop.csrf) for _, v in added])
@@ -1246,7 +1358,7 @@ class Bot:
             log("  " + x, tag="main")
 
     async def watch_payment(self, page, tag: str, names: str, tl: Timeline | None = None,
-                            coban: bool = False) -> None:
+                            coban: bool = False, amount: int | None = None) -> None:
         """进入 3D 后观察支付页（最多约 5.5 分钟）：你在 App 里确认后页面会跳回 pixiv/BOOTH。
         2026-12-08 实测：在 3D 页上取消（或验证失败）后，PayPal 会在同一笔订单上再发起一次 3D 验证
         （App 再收到一条、倒计时重新开始）——不是重复下单：6 次进入 3D 在 BOOTH 只有 6 次提交、6 次回调。
@@ -1269,7 +1381,7 @@ class Bot:
                 u = urlparse(fr.url)
                 st["navs"] += 1
                 if st["navs"] <= 12:      # 只记域名 + 路径（不记参数），看清 coban / 3D 之后经过了哪些页面
-                    mark(f"支付页跳转 {u.netloc}{u.path[:40]}")
+                    mark(f"支付页跳转 {u.netloc}{re.sub(r'[0-9a-f-]{16,}', '#', u.path)[:40]}")
                 if u.netloc.endswith("paypal.com") and "/heliosnext/threeDS" in u.path:
                     st["n3ds"] += 1
                     if st["n3ds"] >= 2:
@@ -1284,13 +1396,12 @@ class Bot:
             page.on("framenavigated", on_nav)
         except Exception:
             pass
-        if coban:      # 还没见过真实的 coban 支付页：记下按钮 / 表单（只有文字和去向），下一轮据此写自动点击
-            info = await page_buttons(page)
-            log(f"coban 支付页结构（请把这行发给开发者）：{json.dumps(info, ensure_ascii=False)[:900]}", tag=tag)
-            mark("coban 支付页（等你点确认）", json.dumps(info, ensure_ascii=False)[:300])
+        done = asyncio.Event()
+        if coban:
+            self.spawn(self.coban_track(page, tag, names, amount, mark, done, t_end))
         try:
-            while time.time() < t_end:
-                await asyncio.sleep(1.0)
+            while time.time() < t_end and not self.stopping:
+                await asyncio.sleep(0.25 if coban else 1.0)
                 try:
                     if page.is_closed():
                         return
@@ -1307,16 +1418,114 @@ class Bot:
                     if u.path.rstrip("/").endswith("/cart"):
                         why = f"（回调结果 payment_result={st['result']}）" if st["result"] else ""
                         mark("支付未完成（回到购物车）", why)
-                        await notify(self.cfg, f"✘ 3D 验证没有通过或被取消{why}：BOOTH 已作废这笔订单、回到购物车。"
-                                               f"商品 {names}（3D 验证共 {st['n3ds']} 次）", event="need_human",
+                        what = "coban 付款没有完成或被取消" if coban else "3D 验证没有通过或被取消"
+                        await notify(self.cfg, f"✘ {what}{why}：BOOTH 已作废这笔订单、回到购物车。"
+                                               f"商品 {names}" + ("" if coban else f"（3D 验证共 {st['n3ds']} 次）"),
+                                     event="need_human",
                                      title=f"✘ 支付未完成 {names}")
                         return
-            log(f"进入 3D 后 5 分钟内没有检测到支付完成，请查看浏览器/订单列表（商品 {names}）", tag=tag)
+            if self.stopping:
+                mark("支付观察结束（程序停止）")
+            else:
+                mark("支付观察结束（超时）")
+                log(f"进入{'coban 支付页' if coban else ' 3D'}后 5 分钟内没有检测到支付完成，请查看浏览器/订单列表（商品 {names}）",
+                    tag=tag)
         finally:
+            done.set()
             try:
                 page.remove_listener("framenavigated", on_nav)
             except Exception:
                 pass
+
+    async def coban_track(self, page, tag: str, names: str, expected: int | None, mark, done: asyncio.Event,
+                          t_end: float) -> None:
+        """coban 支付页分段记录（第 4 轮：结构采得太早——采到的是 /clearance 过渡页上两个没文字的按钮，
+        真正的付款页 /usages/… 晚 248ms 才出来）：
+        /clearance → （没登录：accounts.pixiv.net 登录 / 授权 → coban /auth/callback）→ /usages/<id>「利用内容の確認」
+        → 读「お支払い額」「残高」→「支払う」可点（单独打点）→ 你（或 coban_auto_pay）点一次 → coban 的付款请求和返回
+        → 页面跳转（BOOTH 订单结果由 watch_payment 记）。这样程序耗时、人反应时间、支付处理时间能分开算。"""
+        seen: set = set()
+        idpat = re.compile(r"[0-9a-f-]{16,}", re.I)
+
+        def once(k: str, label: str, note: str = "") -> bool:
+            if k in seen:
+                return False
+            seen.add(k)
+            mark(label, note)
+            return True
+
+        def on_req(req) -> None:
+            try:
+                u = urlparse(req.url)
+                if u.netloc == "coban.pixiv.net" and req.method in ("POST", "PUT", "PATCH") and "/api/" in u.path:
+                    path = idpat.sub("#", u.path)
+                    who = "程序" if "auto" in seen else "你"
+                    lab = f"coban：付款请求发出（{who}点了「支払う」）" if "ready" in seen else "coban：写请求发出"
+                    once(f"req {req.method} {path}", lab, f"{req.method} {path}")
+            except Exception:
+                pass
+
+        def on_resp(resp) -> None:
+            try:
+                req = resp.request
+                u = urlparse(req.url)
+                if u.netloc == "coban.pixiv.net" and req.method in ("POST", "PUT", "PATCH") and "/api/" in u.path:
+                    path = idpat.sub("#", u.path)
+                    once(f"resp {req.method} {path}", "coban：付款请求返回" if "ready" in seen else "coban：写请求返回",
+                         f"{resp.status} {req.method} {path}")
+            except Exception:
+                pass
+        for ev, fn in (("request", on_req), ("response", on_resp)):
+            try:
+                page.on(ev, fn)
+            except Exception:
+                pass
+        usage_path = None
+        try:
+            while time.time() < t_end and not done.is_set() and not self.stopping:
+                try:
+                    if page.is_closed():
+                        return
+                    u = urlparse(page.url)
+                except Exception:
+                    return
+                if u.netloc.endswith("accounts.pixiv.net") and "login" in u.path:
+                    if once("login", "coban：需要登录（跳到 pixiv 登录 / 授权）"):
+                        log("⚠ coban 要求登录：请马上在打开的页面里登录 / 授权（下次开售前先在 Chrome 里登录 coban）", tag=tag)
+                        await notify(self.cfg, f"⚠ coban 要求登录，请马上在 Chrome 里完成（商品 {names}）",
+                                     event="need_human", title="⚠ coban 要求登录")
+                elif u.netloc == "coban.pixiv.net" and u.path.startswith("/usages/") and "ready" not in seen:
+                    usage_path = u.path
+                    once("usage", "coban 付款页打开（/usages，利用内容の確認）")
+                    info = await coban_usage_info(page)
+                    v, msg = coban_verdict(info, expected)
+                    if info.get("btn") and "struct" not in seen:
+                        seen.add("struct")
+                        els = (await page_buttons(page)).get("els")
+                        log("coban 付款页结构：" + json.dumps({k: info.get(k) for k in ("path", "title", "amount", "balance",
+                                                                                     "btn", "ctx")} | {"els": els},
+                                                              ensure_ascii=False)[:900], tag=tag)
+                    if v != "wait":
+                        once("ready", "coban「支払う」可点", msg)
+                        if v in ("mismatch", "short"):
+                            log(f"{msg}：不会自动点，请自己判断（商品 {names}）", tag=tag)
+                            await notify(self.cfg, f"{msg}（商品 {names}）", event="need_human", title="⚠ coban 付款页")
+                        elif self.cfg.coban_auto_pay and v == "ready":
+                            seen.add("auto")
+                            r = await click_coban_pay(page)
+                            mark("coban：程序点了「支払う」（只点一次）", r)
+                            log(f"coban：已自动点「支払う」（{msg}）→ {r}", tag=tag)
+                        else:
+                            log(f"coban 付款页就绪（{msg}）：请点「支払う」", tag=tag)
+                elif "ready" in seen and usage_path and u.path != usage_path and "left" not in seen:
+                    once("left", "coban 付款页之后的页面", f"{u.netloc}{idpat.sub('#', u.path)[:40]}")
+                await asyncio.sleep(0.1 if "ready" not in seen else 0.5)
+        finally:
+            for ev, fn in (("request", on_req), ("response", on_resp)):
+                try:
+                    page.remove_listener(ev, fn)
+                except Exception:
+                    pass
 
     async def cart_add(self, shop: Shop, vid: int, item_id: int, tl: Timeline) -> bool:
         if not self.caps["cart"]:
@@ -1465,9 +1674,11 @@ class Bot:
         pairs = [(k, v) for k, v in conf["pairs"] if k != "g-recaptcha-response"] + \
                 [("g-recaptcha-response", tok["token"])]
         log(f"提交订单（HTTP，金额 {amount} 円；只提交一次）", tag=tag)
-        t = time.perf_counter()
+        t = t_cr = time.perf_counter()
         cr = await self.engine.create(conf["action"], pairs)
         loc = cr.get("location") or ""
+        # 关键时间点（第 4 轮：HTTP 提交收到 302，汇总里「提交发出 / 提交响应」却是 None）：相对 t_cr 的毫秒数
+        ht = {"create_call": 0.0, "create_sent": 0.0, "create_commit": round((time.perf_counter() - t_cr) * 1000, 1)}
         tl.mark("提交订单 create（HTTP）", f"{cr['status']} → {loc[:70]}{' cf=' + str(cr['cf']) if cr.get('cf') else ''}"
                 f"{' ' + cr['error'][:60] if cr.get('error') else ''}", start=t)
 
@@ -1480,21 +1691,24 @@ class Bot:
             k = classify(loc)
             host, path = urlparse(loc).netloc, urlparse(loc).path
             if k in (NEED_COBAN, NEED_3DS):
-                p = await self.open_in_browser(loc, tl, "支付页")
+                p = await (self.open_coban_pay(loc, tl) if k == NEED_COBAN else self.open_in_browser(loc, tl, "支付页"))
                 msg = "订单已提交（HTTP），请在浏览器中完成支付确认"
                 if p and k == NEED_3DS and PIXIV_CARD_CONFIRM in p.url and cfg.auto_confirm_payment:
                     t = time.perf_counter()
                     pay_names = {"pay_ready": "pixiv 支付确认按钮可点", "pay_click": "pixiv 支付确认：点击已发出",
                                  "pay_locked": "进入 3D 验证页（等待 App 确认，库存还没占住）"}
+                    def pmark(k):
+                        tl.mark(pay_names.get(k, k), quiet=True)
+                        ht[k] = round((time.perf_counter() - t_cr) * 1000, 1)
                     state, m = await confirm_pixiv_payment(
-                        p, mark=lambda k: tl.mark(pay_names.get(k, k), quiet=True),
+                        p, mark=pmark,
                         click_mode=cfg.pay_click, expected_amount=amount, amount_check=cfg.pay_amount_check)
                     tl.mark("点击 pixiv 支付确认", m, start=t)
                     if state == "locked":
                         return CheckoutResult(LOCKED, p.url, f"已进入 3D，等待确认：{m}。请立刻到手机发卡行 App 确认付款（约 5 分钟时限；付款完成前库存没被占住）",
-                                              amount=amount, page=p)
+                                              amount=amount, page=p, timings=ht, t0=t_cr, submitted=True)
                     msg = f"BOOTH 订单已提交，但还没进入 3D 验证：{m}"
-                return CheckoutResult(k, loc, msg, amount=amount, page=p)
+                return CheckoutResult(k, loc, msg, amount=amount, page=p, timings=ht, t0=t_cr, submitted=True)
             if host == "checkout.booth.pm" and path.startswith("/checkout/step"):
                 return await self.checkout_browser(shop, ensure_task, expected, expected_total, tl,
                                                    "提交后被退回结算步骤（服务器拒绝，未成交）")
@@ -2153,6 +2367,7 @@ class Bot:
             log("所有商品已处理完毕", tag="main")
             await notify(cfg, "BOOTH bot：所有商品已处理完毕")
         finally:
+            self.stopping = True          # 支付观察马上收尾（对话记录接着保存，不会因为 Ctrl+C 丢掉）
             self.log_stability()
             pend = [t for t in self.netlog_pending if not t.done()]
             if pend:                      # 等最后一段对话记录写完（最多 10 秒）

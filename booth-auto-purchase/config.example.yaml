@@ -129,6 +129,12 @@ checkout:
   # 最多晚 825ms）。HTTP 结算和浏览器结算（单店铺时放进起跳页）都能用。只在 window.start 填了时生效。
   # BOOTH 拒绝时本次运行自动停用、现场生成。先用 probe_lab L7 --lock-variants normal premint 验证（不付款）。
   token_premint: false
+  # coban（实验，默认 false = 你自己点）：coban 付款页（coban.pixiv.net/usages/…「利用内容の確認」）出来后，
+  # 「お支払い額」等于确认页金额、余额够、「支払う」按钮可以点时，程序替你点一次（页面上的按钮，和手点一样）。
+  # 金额对不上 / 余额不够 / 读不到金额时不点，会提醒你。先手动跑一次看日志里的「coban「支払う」可点」时刻，再决定开不开。
+  # 选 coban 时预检会先打开 coban 首页：检查登录和余额（没登录会大声提醒，第 4 轮第 1 次因为登录多花 38 秒），
+  # 下单后支付页直接在这个预开的标签页里打开。
+  coban_auto_pay: false
   # 单件抢购时确认页怎么取：true（默认，现状）= HTTP 引擎在加购完成后取；false = 浏览器起跳页里提前取（early_confirm_ms）。
   # 第 3 轮 4 次真实放货走的都是 HTTP：加购发出 → 可以提交 P50 约 1.1s；L5 里浏览器提前取 P50 567ms（不同时间、不是逐轮对比）。
   # 第 4 轮放货测试时交替用 run.bat bot --route http / --route early，release_report 会按路线分开汇总，再决定默认值。

@@ -36,7 +36,13 @@ class MockBooth:
                  two_vars=False, lp_challenge=False, create_reject=0, create_500=False,
                  http_write_cf=False, card=False, pay_error_loads=0, create_500_n=0, step3_500_n=0,
                  cart_abort_n=0, mon_503=False, unpublished_polls=0, cart_read_fail_n=0, cart_swap=False,
-                 cart_double=False, check_amount=False, cart_302=False, add_resp_delay=0.0, add_commit_delay=0.0):
+                 cart_double=False, check_amount=False, cart_302=False, add_resp_delay=0.0, add_commit_delay=0.0,
+                 coban_login=True, coban_balance=5000, coban_amount_delta=0):
+        self.coban_login = coban_login              # coban 已登录（/api/v1/users/me 200）；False = 401，过渡页跳 pixiv 登录
+        self.coban_balance = coban_balance
+        self.coban_amount_delta = coban_amount_delta  # coban 付款页显示的金额比订单金额多这么多（测金额核对）
+        self.coban_pays = 0
+        self.order_amount = None
         self.cart_302 = cart_302                    # 加购成功后像真实网站一样 302 跳到购物车页
         self.add_resp_delay = add_resp_delay        # 加购：立刻写进购物车，但响应晚这么多秒才回来
         self.add_commit_delay = add_commit_delay    # 加购：这么多秒之后才写进购物车（并返回响应）
@@ -236,10 +242,11 @@ class MockBooth:
                 assert form.get("authenticity_token") == "CSRF" and form.get("amount_of_customer_payment"), form
                 self.create_forms = getattr(self, "create_forms", []) + [form]
                 self.created += 1
+                self.order_amount = int(form.get("amount_of_customer_payment") or 0)
                 self.cart.clear()
                 if self.card:
                     return await redirect("https://payment.pixiv.net/paypal/advancedCheckout/v2/confirm?token=T")
-                return await redirect("https://coban.pixiv.net/clearance?token=T")
+                return await redirect("https://coban.pixiv.net/clearance?token=TKSECRET99")
         if host in ("payment.pixiv.net", "www.paypal.com") and path == "/robots.txt":
             return await route.fulfill(status=200, content_type="text/plain", body="User-agent: *")
         if host == "payment.pixiv.net" and path == "/paypal/advancedCheckout/cancel":
@@ -270,8 +277,40 @@ class MockBooth:
                 "execute(k,o){return new Promise(r=>setTimeout(()=>r(k==='%s'&&o.action==='booth/checkout_order'"
                 "?'TOKEN':'BAD'),150))}}};" % RC_KEY))
         if host == "coban.pixiv.net":
-            return await html("coban confirm")
+            return await self.coban(route, path, m, html)
+        if host == "accounts.pixiv.net":
+            return await html("pixiv ログイン")
+        if host == "accounts.booth.pm" and path.startswith("/orders"):
+            return await html("ご注文ありがとうございます")
         return await route.fulfill(status=404, body="")
+
+
+    async def coban(self, route, path, m, html):
+        """coban：/clearance 过渡页（两个没文字的按钮）→ 前端路由到 /usages/<id>（「お支払い額」「残高」、
+        「支払う」200ms 后才能点）→ 点了发 POST /api/v1/usages/<id>/payment → 跳到 BOOTH 订单页。"""
+        J = lambda st, d: route.fulfill(status=st, content_type="application/json", body=json.dumps(d))   # noqa: E731
+        uid = "59ae4b82-a8ef-4b88-af96-55f181db3f01"
+        if path == "/api/v1/users/me":
+            return await J(200 if self.coban_login else 401, {"id": 1} if self.coban_login else {"error": "unauthorized"})
+        if path == "/api/v1/balance":
+            return await J(200, {"total": self.coban_balance, "paid": self.coban_balance, "free": 0})
+        if path.startswith("/api/v1/usages/") and m == "POST":
+            self.coban_pays += 1
+            self.log.append("COBAN-PAY")
+            return await J(200, {"ok": True})
+        if path == "/clearance":
+            nxt = f"/usages/{uid}" if self.coban_login else "https://accounts.pixiv.net/login?return_to=x"
+            return await html("<button class='AccountWidget_badgeAnchor__x'></button><button></button>"
+                              f"<script>setTimeout(()=>location.replace('{nxt}'),150)</script>")
+        if path.startswith("/usages/"):
+            amt = (self.order_amount or 0) + self.coban_amount_delta
+            return await html(
+                f"<h1>利用内容の確認</h1><div>支払いサービス BOOTH</div><div>お支払い額</div><div>{amt:,} コバン</div>"
+                f"<div>残高</div><div>{self.coban_balance:,} コバン</div><button id=pay disabled>支払う</button>"
+                "<script>setTimeout(()=>{document.getElementById('pay').disabled=false},200);"
+                f"document.getElementById('pay').onclick=()=>fetch('/api/v1/usages/{uid}/payment',{{method:'POST'}})"
+                ".then(()=>location.replace('https://accounts.booth.pm/orders/123'))</script>")
+        return await html("coban top")
 
 
 class _Req:
@@ -325,7 +364,8 @@ def make_cfg(**over) -> common.Config:
     return cfg
 
 
-async def run_case(name: str, mock: MockBooth, drill: float = 0.0, settle: float | None = None, **over) -> str:
+async def run_case(name: str, mock: MockBooth, drill: float = 0.0, settle: float | None = None, watch: float = 1.5,
+                   **over) -> str:
     """settle：拿到第一个结算结果后再观察这么多秒就停止（用于售罄后机器人会继续监控的场景）。"""
     from playwright.async_api import async_playwright
     pw = await async_playwright().start()
@@ -352,7 +392,7 @@ async def run_case(name: str, mock: MockBooth, drill: float = 0.0, settle: float
     botmod.run_checkout = spy
     botmod.HTTP_TRANSPORT = transport_for(mock)
     bot = botmod.Bot(make_cfg(**over), drill=drill)
-    bot.watch_seconds = 1.5
+    bot.watch_seconds = watch
     t0 = time.perf_counter()
     if settle is None:
         await asyncio.wait_for(bot.run(assume_yes=True), timeout=60)
@@ -725,13 +765,39 @@ def egress_summary_unit() -> bool:
     """线路体检：多个出口 IP → 提示节点侧多出口；单个 → 固定；同一条连接里换 IP 单独计数。"""
     import probe_egress as PE
     m1, m2 = PE.mask_ip("203.0.1.2"), PE.mask_ip("203.0.9.9")
-    rows = [{"host": "booth.pm", "first_ms": 300, "reuse_ms": 110, "ip": m1, "ip2": m1, "colo": "NRT"},
+    rows = [{"host": "booth.pm", "first_ms": 300, "reuse_ms": 110, "ip": m1, "ip2": m1, "colo": "NRT", "origin_ms": 120,
+             "origin_net_ms": 90},
             {"host": "booth.pm", "first_ms": 350, "reuse_ms": 120, "ip": m2, "ip2": m2, "colo": "NRT"},
             {"host": "booth.pm", "err": "ConnectTimeout"}]
     a = "\n".join(PE.summarize("t", None, rows, []))
     b = "\n".join(PE.summarize("t", None, rows[:1], []))
     return ("出口 IP 2 个" in a and "多个出口" in a and "失败 1 次" in a and "出口 IP 固定" in b
+            and "BOOTH 服务器（商品 JSON，复用连接）P50 120" in a and "网络部分 P50 90" in a
             and "203.0.1" not in a and m1 == botmod.mask_ip("203.0.1.2"))
+
+
+def coban_units() -> bool:
+    """coban：付款页判断、余额解析、日志里的 token 打码、release_report 的 coban 分段。"""
+    from booth.checkout import coban_verdict
+    from booth.common import redact
+    import release_report as RR
+    btn = {"dis": False, "vis": True}
+    v = [coban_verdict({"btn": None}, 100)[0], coban_verdict({"btn": {"dis": True, "vis": True}}, 100)[0],
+         coban_verdict({"btn": btn, "amount": 100, "balance": 600}, 100)[0],
+         coban_verdict({"btn": btn, "amount": 150, "balance": 600}, 100)[0],
+         coban_verdict({"btn": btn, "amount": 100, "balance": 50}, 100)[0],
+         coban_verdict({"btn": btn, "amount": None}, 100)[0]]
+    b1 = botmod.coban_balance({"total": 600, "paid": 500, "free": 100})[0]
+    b2 = botmod.coban_balance({"data": {"balance": 700}})[0]
+    b3 = botmod.coban_balance({"paid_coban": 300, "free_coban": 20})[0]
+    r = redact("302 → https://coban.pixiv.net/clearance?token=AbCdEfGhIjKlMn&x=1 code=abcdef")
+    mk = lambda step, ms: {"step": step, "epoch": 1000 + ms / 1000, "note": ""}   # noqa: E731
+    sp = RR.pay_split([mk("发现有货（起点）", 0), mk("coban「支払う」可点", 2600), mk("coban：付款请求发出（你点了「支払う」）", 4100),
+                       mk("coban：付款请求返回", 4400), mk("支付完成（BOOTH 订单确认）", 5200)])
+    return (v == ["wait", "wait", "ready", "mismatch", "short", "unknown"] and b1 == 600 and b2 == 700 and b3 == 320
+            and "token=AbCd***" in r and "EfGh" not in r and "code=abcd***" in r and "&x=1" in r
+            and "2600ms" in sp and "人反应（可点 → 点击）1500ms" in sp and "300ms" in sp and "800ms" in sp
+            and RR.pay_split([mk("发现有货", 0)]) == "")
 
 
 def timeline_resave_unit() -> bool:
@@ -889,6 +955,57 @@ async def main() -> None:
                    and any(x.startswith("GET coban.pixiv.net") for x in m.log)
                    and not any("checkout/step1" in x for x in m.log)))
 
+    # ---- coban 付款页（第 4 轮录屏）：过渡页 → /usages → 「支払う」可点 → 点击 → 付款请求 → BOOTH 订单页
+    def tl_steps(t_start):
+        fs = sorted(common.LOG_DIR.glob("timeline-*buy_*.json"), key=lambda f: f.stat().st_mtime)
+        fs = [f for f in fs if f.stat().st_mtime >= t_start]
+        if not fs:
+            return []
+        d = json.loads(fs[-1].read_text(encoding="utf-8"))
+        for f in fs:
+            f.unlink(missing_ok=True)
+        return [(x["step"], x["note"]) for x in d["marks"]]
+
+    def has(steps, key, note=""):
+        return any(key in a and note in b for a, b in steps)
+
+    t_s = time.time() - 1
+    m = MockBooth()
+    st = await run_case("[http] coban：自动点「支払う」", m, dry_run=False, coban_auto_pay=True, watch=6, **H)
+    S = tl_steps(t_s)
+    print("coban auto steps:", [a for a, _ in S if "coban" in a or "支付" in a])
+    checks.append(("[http] coban：在预开的 coban 页打开 → /usages 读到金额 → 「支払う」可点 → 程序只点一次 → 付款请求返回 → 订单页；"
+                   "HTTP 提交的「提交发出 / 提交响应」有值、链接里的 token 已打码",
+                   st == NEED_COBAN and m.coban_pays == 1 and has(S, "预开的 coban 页") and has(S, "coban 付款页打开")
+                   and has(S, "coban「支払う」可点", f"お支払い額 {PRICE + SHIPPING}") and has(S, "程序点了「支払う」")
+                   and has(S, "付款请求发出（程序") and has(S, "付款请求返回", "200") and has(S, "支付完成")
+                   and m.bot.coban_state.get("me") == 200 and m.bot.coban_state.get("balance") == 5000
+                   and m.bot.moments[-1]["create_sent"] is not None and m.bot.moments[-1]["create_commit"] is not None
+                   and any("token=TKSE***" in b for _, b in S) and not any("SECRET" in b for _, b in S)))
+
+    t_s = time.time() - 1
+    m = MockBooth()
+    st = await run_case("[http] coban：默认不自动点", m, dry_run=False, watch=2.5, **H)
+    S = tl_steps(t_s)
+    checks.append(("[http] coban：默认不点「支払う」，只记下可点的时刻（等你点），超时收尾",
+                   st == NEED_COBAN and m.coban_pays == 0 and has(S, "coban「支払う」可点") and has(S, "支付观察结束")))
+
+    t_s = time.time() - 1
+    m = MockBooth(coban_amount_delta=50)
+    st = await run_case("[http] coban：金额对不上", m, dry_run=False, coban_auto_pay=True, watch=2.5, **H)
+    S = tl_steps(t_s)
+    checks.append(("[http] coban：付款页金额和确认页对不上 → 不自动点",
+                   st == NEED_COBAN and m.coban_pays == 0 and has(S, "coban「支払う」可点", "对不上")))
+
+    t_s = time.time() - 1
+    m = MockBooth(coban_login=False)
+    st = await run_case("[http] coban：没登录", m, dry_run=False, coban_auto_pay=True, watch=2.5, **H)
+    S = tl_steps(t_s)
+    checks.append(("[http] coban 没登录：预检就报出来；下单后跳 pixiv 登录时单独打点、不会点任何东西",
+                   st == NEED_COBAN and m.bot.coban_state.get("me") == 401 and m.coban_pays == 0
+                   and has(S, "coban：需要登录")))
+
+
     m = MockBooth(cf_once=True)
     st = await run_case("[http] 加购被 Cloudflare 拦截 → 浏览器兜底", m, dry_run=False, **H)
     checks.append(("[http] 加购被 Cloudflare 拦截 → 浏览器兜底", st == NEED_COBAN and m.created == 1
@@ -1011,6 +1128,7 @@ async def main() -> None:
     checks.append(("开售当天安排：各时段齐全；lead 太短 / 窗口太短 / 没写 end 会提醒", schedule_unit()))
     checks.append(("运费体检：一致 → 统一运费；不一致 → 按最高运费定上限", shipping_unit()))
     checks.append(("线路体检：多出口 IP / 固定 IP 判断，IP 打码", egress_summary_unit()))
+    checks.append(("coban：付款页判断（等待/可点/金额不符/余额不够/读不到）、余额解析、token 打码、程序/人/支付分段", coban_units()))
     checks.append(("时间线补记支付结果后覆盖同一个文件", timeline_resave_unit()))
     checks.append(("放货报告：只认同一商品的 /variations 保存；最后完成的并行步骤；支付完成节点", release_item_unit()))
     checks.append(("L9 归属实验：按最后停留的页面给出结论（作废 / 可能超卖 / 不明确）", race_unit()))

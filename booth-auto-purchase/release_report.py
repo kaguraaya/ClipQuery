@@ -27,7 +27,11 @@ MILESTONES = [
     ("pixiv 支付页按钮可点", ("pixiv 支付确认按钮可点",)),
     ("点击 pixiv 确认", ("pixiv 支付确认：点击已发出", "点击 pixiv 支付确认")),
     ("3D 验证页", ("进入 3D 验证页",)),
-    ("coban 支付页", ("coban 支付页",)),
+    ("coban 支付页（过渡页）", ("打开支付页（预开的 coban 页）", "coban 支付页")),
+    ("coban 付款页（/usages）", ("coban 付款页打开",)),
+    ("coban「支払う」可点", ("coban「支払う」可点",)),
+    ("点「支払う」（付款请求发出）", ("coban：付款请求发出",)),
+    ("coban 付款返回", ("coban：付款请求返回",)),
     ("支付完成（订单确认）", ("支付完成",)),
 ]
 # 提交前并行进行的几步：最后完成的那一步决定「可以提交」的时刻
@@ -121,13 +125,38 @@ def analyze(writes: list[dict], tl: dict) -> dict:
     return out
 
 
+def pay_split(marks: list[dict]) -> str:
+    """coban：把「发现有货 → 付款完成」拆成程序耗时 / 人反应时间 / 支付处理时间（不需要放货记录）。"""
+    def at(*keys):
+        m = next((m for m in marks if any(k in m["step"] for k in keys)), None)
+        return m["epoch"] if m else None
+    det, ready = at("发现有货"), at("coban「支払う」可点")
+    click, back, done = at("coban：付款请求发出"), at("coban：付款请求返回"), at("支付完成")
+    if det is None or ready is None:
+        return ""
+    ms = lambda a, b: f"{round((b - a) * 1000)}ms" if a is not None and b is not None else "-"   # noqa: E731
+    who = "程序点" if any("程序点了" in m["step"] for m in marks) else "人反应"
+    return (f"  coban 分段：程序（发现有货 → 「支払う」可点）{ms(det, ready)} ｜ {who}（可点 → 点击）{ms(ready, click)} ｜ "
+            f"coban 处理（点击 → 返回）{ms(click, back)} ｜ 之后到 BOOTH 订单页 {ms(back or click, done)}")
+
+
 def report(results: list[dict]) -> list[str]:
     L = []
     for r in results:
         L.append(f"===== {r['name']} =====")
+        split = pay_split(r.get("marks") or [])
+        if split:
+            L.append(split)
         rel = r.get("release")
         if not rel:
-            L.append("  没找到发现有货之前的卖家写请求（probe_release 有没有在运行？时间线和 release 文件是不是同一次？）")
+            ms = r.get("marks") or []
+            det = next((m for m in ms if "发现有货" in m["step"]), None)
+            if not det:
+                L.append("  没找到发现有货之前的卖家写请求（probe_release 有没有在运行？时间线和 release 文件是不是同一次？）")
+                continue
+            L.append("  没有放货记录 → 时间线相对「发现有货」：")
+            for m in ms:
+                L.append(f"    {round((m['epoch'] - det['epoch']) * 1000):>+7}ms  {m['step']}  {m.get('note') or ''}"[:160])
             continue
         L.append(f"  放货：{rel['method']} {rel['host']}{rel['path']}  发出 {wall(rel['sent'])}"
                  f"  服务器响应 {wall(r['t_release'])}（HTTP {rel.get('status')}） = 起点 0ms")
@@ -185,12 +214,15 @@ def main() -> None:
     ap.add_argument("--timeline", nargs="*", default=[], help="timeline-*.json（默认 release 文件之后 30 分钟内的全部）")
     a = ap.parse_args()
     rp = Path(a.release) if a.release else max(LOG_DIR.glob("release-*.jsonl"), default=None, key=lambda p: p.stat().st_mtime)
-    if not rp or not rp.exists():
-        raise SystemExit("找不到 logs/release-*.jsonl：先运行 probe_release.py，再在卖家后台放货")
-    writes = load_release(rp)
-    if not writes:
+    if a.timeline and not a.release:
+        rp = None          # 只给了时间线（比如在别人店里买的 coban 测试，没有放货记录）：只出 coban 分段和时间线
+    elif not rp or not rp.exists():
+        raise SystemExit("找不到 logs/release-*.jsonl：先运行 probe_release.py，再在卖家后台放货"
+                         "（只想看某次下单的分段：release_report --timeline logs/timeline-xxx.json）")
+    writes = load_release(rp) if rp else []
+    if rp and not writes:
         raise SystemExit(f"{rp.name} 里没有卖家写请求")
-    t0, t1 = writes[0]["sent"] - 5, writes[-1]["sent"] + 1800
+    t0, t1 = (writes[0]["sent"] - 5, writes[-1]["sent"] + 1800) if writes else (0, 9e18)
     paths = [Path(p) for p in a.timeline] or sorted(LOG_DIR.glob("timeline-*.json"))
     tls = []
     for p in paths:
