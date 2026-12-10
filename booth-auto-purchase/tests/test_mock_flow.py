@@ -37,11 +37,13 @@ class MockBooth:
                  http_write_cf=False, card=False, pay_error_loads=0, create_500_n=0, step3_500_n=0,
                  cart_abort_n=0, mon_503=False, unpublished_polls=0, cart_read_fail_n=0, cart_swap=False,
                  cart_double=False, check_amount=False, cart_302=False, add_resp_delay=0.0, add_commit_delay=0.0,
-                 coban_login=True, coban_balance=5000, coban_amount_delta=0):
+                 coban_login=True, coban_balance=5000, coban_amount_delta=0, coban_blank_n=0):
         self.coban_login = coban_login              # coban 已登录（/api/v1/users/me 200）；False = 401，过渡页跳 pixiv 登录
         self.coban_balance = coban_balance
         self.coban_amount_delta = coban_amount_delta  # coban 付款页显示的金额比订单金额多这么多（测金额核对）
         self.coban_pays = 0
+        self.coban_blank_n = coban_blank_n          # coban 付款页前 N 次打开是白屏（没有按钮），测看门狗刷新
+        self.coban_usage_loads = 0
         self.order_amount = None
         self.cart_302 = cart_302                    # 加购成功后像真实网站一样 302 跳到购物车页
         self.add_resp_delay = add_resp_delay        # 加购：立刻写进购物车，但响应晚这么多秒才回来
@@ -303,6 +305,10 @@ class MockBooth:
             return await html("<button class='AccountWidget_badgeAnchor__x'></button><button></button>"
                               f"<script>setTimeout(()=>location.replace('{nxt}'),150)</script>")
         if path.startswith("/usages/"):
+            self.coban_usage_loads += 1
+            if self.coban_usage_loads <= self.coban_blank_n:
+                self.log.append("COBAN-BLANK")
+                return await html("")
             amt = (self.order_amount or 0) + self.coban_amount_delta
             return await html(
                 f"<h1>利用内容の確認</h1><div>支払いサービス BOOTH</div><div>お支払い額</div><div>{amt:,} コバン</div>"
@@ -800,6 +806,41 @@ def coban_units() -> bool:
             and RR.pay_split([mk("发现有货", 0)]) == "")
 
 
+def coban_watchdog_unit() -> bool:
+    """coban 看门狗：只在 /clearance、/usages 卡住超时刷新；每步一次；点过 / 可点之后不刷新。"""
+    W, st = botmod.coban_watchdog, botmod.coban_stage
+    return (st("coban.pixiv.net", "/clearance") == "clearance" and st("coban.pixiv.net", "/usages/ab") == "usages"
+            and st("coban.pixiv.net", "/") is None and st("accounts.pixiv.net", "/login") is None
+            and W("usages", 0, 6.1, set(), False, False) and not W("usages", 0, 5.0, set(), False, False)
+            and W("clearance", 0, 8.1, set(), False, False) and not W("clearance", 0, 7.0, set(), False, False)
+            and not W("usages", 0, 60, {"usages"}, False, False) and not W("usages", 0, 60, set(), True, False)
+            and not W("usages", 0, 60, set(), False, True) and not W(None, 0, 60, set(), False, False))
+
+
+def node_units() -> bool:
+    """节点测速：评分（尖刺 / 失败 / 早断 / 多 IP / 起跳页失败都加分）、汇总、排行（每个节点取最近一次）。"""
+    import node_test as NT
+    base = {"name": "A", "time": "t", "proxy": None, "origin": {"n": 60, "p50": 100, "p95": 150, "p99": 200, "max": 300,
+                                                               "sd": 10, "spikes": 0, "errors": 0}, "ips": ["1.2.x.x#aa"]}
+    s0 = NT.score(base)
+    worse = [dict(base, origin=dict(base["origin"], spikes=6)), dict(base, origin=dict(base["origin"], errors=3)),
+             dict(base, idle={"first_dead": 5}), dict(base, ips=["1.2.x.x#aa", "1.2.x.x#bb"]),
+             dict(base, browser={"launchpad_ok": False}), dict(base, origin=dict(base["origin"], p50=200, p95=250))]
+    ok = s0 == 700 and all(NT.score(w) > s0 for w in worse) and NT.score({"origin": {}}) == 99999
+    r = dict(base, score=s0, idle={"rows": {"店铺": [{"gap": 5, "alive": True}, {"gap": 10, "alive": False}]},
+                                   "first_dead": 10}, browser={"skipped": "x"})
+    txt = "\n".join(NT.summary(r))
+    ok = ok and "P50 100" in txt and "5s✔ 10s✘" in txt and "最早 10 秒" in txt and "700 ms" in txt
+    p = common.LOG_DIR / "unit-node-results.jsonl"
+    p.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in
+                           [dict(base, name="B", score=900), dict(base, name="A", score=1200), dict(base, name="A", score=500)]),
+                 encoding="utf-8")
+    rk = NT.ranking(p)
+    p.unlink(missing_ok=True)
+    ia, ib = next(i for i, x in enumerate(rk) if x.strip().startswith("A")), next(i for i, x in enumerate(rk) if x.strip().startswith("B"))
+    return ok and ia < ib and "推荐：A" in rk[-1] and sum(1 for x in rk if x.strip().startswith("A ")) == 1
+
+
 def timeline_resave_unit() -> bool:
     """支付结果出来后补记一步再保存：覆盖同一个时间线文件，不另开新文件。"""
     from booth.timeline import Timeline
@@ -1005,6 +1046,20 @@ async def main() -> None:
                    st == NEED_COBAN and m.bot.coban_state.get("me") == 401 and m.coban_pays == 0
                    and has(S, "coban：需要登录")))
 
+    t_s = time.time() - 1
+    m = MockBooth(coban_blank_n=1)
+    old_stuck = dict(botmod.COBAN_STUCK_S)
+    botmod.COBAN_STUCK_S["usages"] = 1.0          # 真实是 6 秒；测试里缩短
+    try:
+        st = await run_case("[http] coban：付款页白屏 → 刷新一次", m, dry_run=False, coban_auto_pay=True, watch=5, **H)
+    finally:
+        botmod.COBAN_STUCK_S.clear()
+        botmod.COBAN_STUCK_S.update(old_stuck)
+    S = tl_steps(t_s)
+    checks.append(("[http] coban 付款页白屏（没有按钮）→ 停够时间刷新一次 → 按钮出来 → 只付一次；订单只提交一次",
+                   st == NEED_COBAN and m.log.count("COBAN-BLANK") == 1 and m.coban_usage_loads == 2
+                   and has(S, "coban：页面卡住，刷新一次", "usages") and m.coban_pays == 1 and m.created == 1))
+
 
     m = MockBooth(cf_once=True)
     st = await run_case("[http] 加购被 Cloudflare 拦截 → 浏览器兜底", m, dry_run=False, **H)
@@ -1129,6 +1184,8 @@ async def main() -> None:
     checks.append(("运费体检：一致 → 统一运费；不一致 → 按最高运费定上限", shipping_unit()))
     checks.append(("线路体检：多出口 IP / 固定 IP 判断，IP 打码", egress_summary_unit()))
     checks.append(("coban：付款页判断（等待/可点/金额不符/余额不够/读不到）、余额解析、token 打码、程序/人/支付分段", coban_units()))
+    checks.append(("coban 看门狗：/clearance 8 秒、/usages 6 秒没动静刷新一次；每步一次；点过 / 可点后不刷新", coban_watchdog_unit()))
+    checks.append(("节点测速：评分、汇总、排行（每个节点取最近一次、推荐第一名）", node_units()))
     checks.append(("时间线补记支付结果后覆盖同一个文件", timeline_resave_unit()))
     checks.append(("放货报告：只认同一商品的 /variations 保存；最后完成的并行步骤；支付完成节点", release_item_unit()))
     checks.append(("L9 归属实验：按最后停留的页面给出结论（作废 / 可能超卖 / 不明确）", race_unit()))

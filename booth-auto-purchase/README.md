@@ -329,6 +329,12 @@ run.bat probe_ratelimit --item <商品ID> --hold 8 --hold-minutes 15
 #    V2RayN 每个节点 / 模式各跑一次，结果累积到 logs/egress-summary.txt
 run.bat probe_egress --label tun-节点1 --browser
 
+# 9b) 节点一键测速（推荐用这个选节点）：双击 node_test_windows.bat → 输入节点名 → 回车 → 确认页再回车，约 2 分钟。
+#     测：抢购会用到的 9~10 个域名的新建连接、到 BOOTH 服务器 60 次的延时和波动（P50/P95/P99/尖刺）、
+#     空闲 5~60 秒后连接会不会被断、出口 IP 数、浏览器起跳页 + reCAPTCHA 令牌（Chrome 用调试端口开着时）；
+#     确认页输 L 再回车 = 加测 10 分钟长时间稳定性。测完打印所有节点的排行（logs/node-results.jsonl）
+run.bat node_test
+
 # 10) 运费体检（需要 Chrome 已登录）：同一家店现在有货的商品，加购到确认页读金额（不提交），算出运费后自动移出购物车。
 #     购物车里有这家店的东西时不会动它。报告：logs/shipping-*.json，并给出 max_extra_yen 建议
 run.bat probe_shipping <商品ID1> <商品ID2>

@@ -25,6 +25,14 @@ CHECKOUT = "https://checkout.booth.pm"
 
 # ---------------------------------------------------------------------------- cookies
 
+def _server_ms(r) -> float | None:
+    """BOOTH（Rails）自己算的处理时间（响应头 x-runtime，秒）。总耗时减去它 ≈ 网络往返：用来分清慢在服务器还是慢在节点。"""
+    try:
+        return round(float(r.headers.get("x-runtime", "")) * 1000)
+    except (TypeError, ValueError):
+        return None
+
+
 @dataclass
 class _Ck:
     name: str
@@ -288,7 +296,8 @@ class HttpEngine:
         return {"status": r.status_code, "ms": ms, "resp": r, "cf": _cf(r),
                 "location": r.headers.get("location"), "http": r.http_version,
                 "cache": r.headers.get("cf-cache-status"), "age": r.headers.get("age"),
-                "date": r.headers.get("date"), "retry_after": r.headers.get("retry-after")}
+                "date": r.headers.get("date"), "retry_after": r.headers.get("retry-after"),
+                "server_ms": _server_ms(r)}
 
     # ---------------- 监控
     async def item(self, item_id: int, sub: str | None = None, timeout: float | None = None,

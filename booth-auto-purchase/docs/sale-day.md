@@ -34,7 +34,7 @@ coban 付款页的「支払う」默认**你自己点**：下单后程序把 cob
 | 轮询频率上限 | `run.bat probe_ratelimit --item <ID>`（短时阶梯）+ `run.bat probe_ratelimit --item <ID> --hold 8 --hold-minutes 15`（持续 15 分钟） | `polling.max_rps`。开售当天高频会持续约 50 分钟（窗口前 10 分 + 窗口 40 分），**必须用 --hold 确认持续这么久不被限流** |
 | 结算路线 | 第 4 轮放货测试（`--route http` / `--route early` 交替） | `checkout.http_step3` |
 | 备用令牌 | 第 4 轮 L7 `--lock-variants normal premint` | `checkout.token_premint` |
-| 代理节点 | `run.bat probe_egress --label ...`（每个节点 / 模式一次） | V2RayN 里选定一个节点，开售当天不要换。**看「★ BOOTH 服务器」那一行**，不要只看 trace（第 4 轮选了 MESL-JP03） |
+| 代理节点 | 双击 `node_test_windows.bat` → 输入节点名 → 回车 → 回车（每个节点约 2 分钟；在 V2RayN 换节点后输下一个名字） | V2RayN 里选定排行第一的节点，开售当天不要换。看「★ BOOTH 服务器」那一行和「综合」，不要只看 trace（第 4 轮选了 MESL-JP03） |
 | 运费 | `run.bat probe_shipping <同店有货的商品ID>` | `checkout.max_extra_yen` |
 | 时间 | 程序启动时用 NTP 校准，日志里有偏差 | 不用填；如果偏差 > 1 秒，先校准 Windows 时间 |
 

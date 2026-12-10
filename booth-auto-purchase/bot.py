@@ -183,6 +183,38 @@ JS_KEEPALIVE_PAGE = """
 """
 
 
+def srv_note(r: dict) -> str:
+    """「服务器 X ms / 网络 Y ms」：BOOTH 自己的处理时间（x-runtime）和剩下的网络往返。"""
+    sm = r.get("server_ms")
+    if sm is None or not r.get("ms"):
+        return ""
+    return f" 服务器{sm}ms/网络{max(0, round(r['ms'] - sm))}ms"
+
+
+
+# coban 白屏 / 卡住看门狗：页面停在某一步超过这么多秒就刷新一次（每一步最多一次）。
+# 刷新只是重新 GET 这一页；付款只在点「支払う」时发生，订单也不会重新提交，所以刷新不会多扣钱、不会重复下单。
+COBAN_STUCK_S = {"clearance": 8.0, "usages": 6.0}
+
+
+def coban_stage(netloc: str, path: str) -> str | None:
+    if netloc != "coban.pixiv.net":
+        return None
+    if path.startswith("/clearance"):
+        return "clearance"
+    if path.startswith("/usages/"):
+        return "usages"
+    return None
+
+
+def coban_watchdog(stage: str | None, since: float | None, now: float, reloaded: set, write_sent: bool,
+                   ready: bool) -> bool:
+    """要不要刷新这一页：只在 /clearance（过渡页）或 /usages（付款页、按钮还没可点）卡住太久时刷新，每一步只刷一次；
+    已经点过「支払う」（发出过写请求）或按钮已可点之后绝不刷新。"""
+    if stage is None or since is None or stage in reloaded or write_sent or ready:
+        return False
+    return now - since >= COBAN_STUCK_S.get(stage, 1e9)
+
 @dataclass
 class ItemState:
     cfg: ItemCfg
@@ -1459,6 +1491,8 @@ class Bot:
                 u = urlparse(req.url)
                 if u.netloc == "coban.pixiv.net" and req.method in ("POST", "PUT", "PATCH") and "/api/" in u.path:
                     path = idpat.sub("#", u.path)
+                    if "usage" in seen:
+                        seen.add("paywrite")     # 付款页打开之后的写请求 = 可能已经点了「支払う」：此后看门狗不再刷新
                     who = "程序" if "auto" in seen else "你"
                     lab = f"coban：付款请求发出（{who}点了「支払う」）" if "ready" in seen else "coban：写请求发出"
                     once(f"req {req.method} {path}", lab, f"{req.method} {path}")
@@ -1481,6 +1515,7 @@ class Bot:
             except Exception:
                 pass
         usage_path = None
+        stage, since, reloaded = None, None, set()
         try:
             while time.time() < t_end and not done.is_set() and not self.stopping:
                 try:
@@ -1489,6 +1524,21 @@ class Bot:
                     u = urlparse(page.url)
                 except Exception:
                     return
+                st = coban_stage(u.netloc, u.path)
+                if st != stage:
+                    stage, since = st, time.monotonic()
+                if coban_watchdog(stage, since, time.monotonic(), reloaded,
+                                  "paywrite" in seen, "ready" in seen):
+                    reloaded.add(stage)
+                    waited = time.monotonic() - since
+                    mark("coban：页面卡住，刷新一次", f"{stage} 停了 {waited:.1f}s")
+                    log(f"coban 页面在 {stage} 停了 {waited:.1f}s（白屏 / 按钮没出来），刷新一次（不会重复下单或扣款）", tag=tag)
+                    try:
+                        await page.reload(wait_until="commit", timeout=8000)
+                    except Exception as e:
+                        log(f"coban 刷新失败：{e!r}"[:120], tag=tag)
+                    since = time.monotonic()
+                    continue
                 if u.netloc.endswith("accounts.pixiv.net") and "login" in u.path:
                     if once("login", "coban：需要登录（跳到 pixiv 登录 / 授权）"):
                         log("⚠ coban 要求登录：请马上在打开的页面里登录 / 授权（下次开售前先在 Chrome 里登录 coban）", tag=tag)
@@ -1608,7 +1658,7 @@ class Bot:
             s = await self.engine.step3(shop.uuid, cfg.payment_type, shop.csrf or "")
             c = s["confirm"]
             tl.mark(label, f"{s['status']} {s.get('http', '')} 金额={c.get('amount')} 字段={len(c.get('pairs') or [])}"
-                    f"{' cf=' + str(s['cf']) if s.get('cf') else ''}", start=t)
+                    f"{srv_note(s)}{' cf=' + str(s['cf']) if s.get('cf') else ''}", start=t)
             if s.get("cf"):
                 self.caps["checkout"] = False
                 return s, None, "确认页请求被 Cloudflare 拦截"
@@ -1679,7 +1729,7 @@ class Bot:
         loc = cr.get("location") or ""
         # 关键时间点（第 4 轮：HTTP 提交收到 302，汇总里「提交发出 / 提交响应」却是 None）：相对 t_cr 的毫秒数
         ht = {"create_call": 0.0, "create_sent": 0.0, "create_commit": round((time.perf_counter() - t_cr) * 1000, 1)}
-        tl.mark("提交订单 create（HTTP）", f"{cr['status']} → {loc[:70]}{' cf=' + str(cr['cf']) if cr.get('cf') else ''}"
+        tl.mark("提交订单 create（HTTP）", f"{cr['status']} → {loc[:70]}{srv_note(cr)}{' cf=' + str(cr['cf']) if cr.get('cf') else ''}"
                 f"{' ' + cr['error'][:60] if cr.get('error') else ''}", start=t)
 
         # ---- 解读结果（只有确定「没有成交」时才允许改用浏览器再试）
