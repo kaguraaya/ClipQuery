@@ -100,6 +100,9 @@ class Config:
     pay_amount_check: str = "warn"     # 点 pixiv 支付确认前核对页面上的金额：warn（不一致只提醒）/ stop（不一致不点）/ off
     http_step3: bool = True            # 单件抢购时确认页走 HTTP（现状）；false = 走浏览器起跳页 + 提前取确认页（第 4 轮对比）
     coban_auto_pay: bool = False       # 实验：coban 付款页金额 = 确认页金额、余额够时自动点一次「支払う」（默认你自己点）
+    hedge_ms: int = 1500               # 确认页请求这么久没回来 → 再发一个一样的（谁先回来用谁）；加购则改为读购物车看是否已加入；0 = 关
+    coban_stuck_seconds: float = 3.0   # coban 过渡页 / 付款页卡住（白屏、按钮没出来）这么久 → 刷新一次
+    login_check_minutes: float = 10.0  # 等待开售期间每隔多久检查一次 BOOTH 结算登录（pixiv 授权会过期）；0 = 只在预检时查
     token_premint: bool = False        # 实验：计划开售前 10 秒先生成好一个 reCAPTCHA 令牌（有效 2 分钟），发现有货时直接用
     pay_no_click: bool = False         # 试验用（probe_lab L7 page 模式）：停在 pixiv 支付页，不点确认（不会触发 3D 验证）
     # 对照测试用（bench）：恢复旧行为
@@ -214,6 +217,9 @@ def load_config(path: str | os.PathLike) -> Config:
         front_on_buy=bool(co.get("front_on_buy", False)),
         token_premint=bool(co.get("token_premint", False)),
         coban_auto_pay=bool(co.get("coban_auto_pay", False)),
+        hedge_ms=max(0, int(co.get("hedge_ms", 1500) or 0)),
+        coban_stuck_seconds=max(1.0, float(co.get("coban_stuck_seconds", 3.0) or 3.0)),
+        login_check_minutes=max(0.0, float(co.get("login_check_minutes", 10) or 0)),
         http_step3=bool(co.get("http_step3", True)),
         legacy_dom_wait=bool(co.get("legacy_dom_wait", False)),
         legacy_cookie_sync=bool(co.get("legacy_cookie_sync", False)),
@@ -390,7 +396,7 @@ async (url) => {
 # manual=true：不跟随加购后的 302 跳转（跳转后的购物车页面要服务器再渲染一次、多一个往返）。
 # 加购在服务器处理 POST 时就完成了；购物车内容由之后的购物车核对确认。
 JS_CART_ADD = """
-async ({vid, manual, noRetry}) => {
+async ({vid, manual, noRetry, hedgeMs}) => {
   const form = document.querySelector('form[action*="/cart"] input[name="authenticity_token"]');
   const meta = document.querySelector('meta[name="csrf-token"]');
   const token = (form && form.value) || (meta && meta.content);
@@ -409,16 +415,39 @@ async ({vid, manual, noRetry}) => {
         method: 'POST', body, credentials: 'include', redirect: manual ? 'manual' : 'follow', signal: ac.signal});
     } finally { clearTimeout(tm); }
   };
+  // 卡住（第 13 轮）：hedgeMs 毫秒还没回来 → 不重发加购（加购不是幂等的：卡住的那个之后照样会生效，
+  // 实测会变成 2 件，金额核对的余量还拦不住），而是每 0.5 秒读一次购物车：已经在里面了（服务器处理了、
+  // 只是响应慢）就直接继续，原来的请求留在后台。
+  let peeked = false;
+  const raced = () => !hedgeMs ? once() : new Promise((res, rej) => {
+    let done = false;
+    once().then(r => { if (!done) { done = true; res(r); } }, e => { if (!done) { done = true; rej(e); } });
+    const peek = async () => {
+      if (done) return;
+      try {
+        const c = await (await fetch('/cart.json', {credentials: 'include', cache: 'no-store'})).json();
+        const has = (c.carts || (c.data || {}).carts || []).some(cc => (cc.cart_items || []).some(
+          ci => ci.variation && Number(ci.variation.id) === Number(vid)));
+        if (has && !done) {
+          done = true; peeked = true;
+          res({type: 'basic', status: 200, redirected: false, url: '', headers: {get: () => null}});
+          return;
+        }
+      } catch (e) {}
+      if (!done) setTimeout(peek, 500);
+    };
+    setTimeout(peek, hedgeMs);
+  });
   let retried = false;
   for (;;) {
     try {
-      const r = await once();
+      const r = await raced();
       if (r.type === 'opaqueredirect')      // 不跟随跳转时：302 = 服务器已接受加购
-        return {status: 302, ms: performance.now() - t0, retried, cf: null, url: r.url, manual: true};
-      return {status: r.status, ms: performance.now() - t0, retried, redirected: r.redirected,
+        return {status: 302, ms: performance.now() - t0, retried, peeked, cf: null, url: r.url, manual: true};
+      return {status: r.status, ms: performance.now() - t0, retried, peeked, redirected: r.redirected,
               cf: r.headers.get('cf-mitigated'), url: r.url};
     } catch (e) {
-      if (retried || noRetry) return {status: 0, ms: performance.now() - t0, error: String(e), retried};
+      if (retried || noRetry) return {status: 0, ms: performance.now() - t0, error: String(e), retried, peeked};
       retried = true;
     }
   }

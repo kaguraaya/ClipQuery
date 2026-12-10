@@ -15,7 +15,7 @@
 | 开售窗口 | `window.start / end` | **写日本时间并带 `+09:00`**，如 `2026-12-20T20:00:00+09:00`。`end` 至少比 `start` 晚 30 分钟（建议 40 分钟），因为卖家可能晚很多 |
 | `window.lead_seconds` | 窗口前多少秒开始高频 | 建议 **600**（10 分钟）。卖家也可能提前几分钟上架；窗口前只按 `idle_interval` 低频看 |
 | 支付方式 | `checkout.payment_type: pixivcoban` | coban **余额 ≥ 所有商品价格 + 运费**（每件一单就要每单都够）。余额不足时 coban 页面会卡住，这时候再去充值就来不及了 |
-| 登录状态 | 你自己的 Chrome（调试端口） | BOOTH 和 pixiv 都要登录着；收货地址在 BOOTH 里设好默认地址（实物商品）。开售前用 `run.bat probe_checkout` 走一遍到确认页 |
+| 登录状态 | 你自己的 Chrome（调试端口） | BOOTH 和 pixiv 都要登录着；收货地址在 BOOTH 里设好默认地址（实物商品）。**BOOTH 的 pixiv 授权隔一段时间会过期**（第 5 轮就是这样失败的）：程序启动时会检查，过期会响铃并打开登录页，你点「Sign in by pixiv」选账号即可，等待期间每 10 分钟再查一次。开售当天早点启动，让它提前发现 |
 | `checkout.max_extra_yen` | 金额上限 | 「确认页总额 − 商品价格」最多能多出多少。见第 4 节 |
 | 正式模式 | `run.bat bot --live`，或 `start_windows.bat` 里选 1（正式抢购） | 不带 --live 时按 `dry_run`（默认 true = 只走到确认页、不提交）。**正式那天一定要确认是正式模式**：启动日志第一行写着 `dry_run=False` |
 | 推送（可选但强烈建议） | `notify.serverchan_sendkey` | 发现有货 / 提交成功 / 需要你点 coban 时手机会收到 |
@@ -129,10 +129,11 @@ ABAC 的数据（每次 24 轮，空闲后第一个请求）：
 ## 6. 开售当天流程
 
 ```
-前一天：  probe_shipping（运费）→ 填 max_extra_yen；probe_egress 选节点；coban 充值；setup_wizard 填链接和时间
+前一天：  probe_shipping（运费）→ 填 max_extra_yen；node_test 选节点（前几名各测 2~3 次，其中一次在晚上 7 点左右）；coban 充值；setup_wizard 填链接和时间
 开售前 30 分钟：
   1. V2RayN 选定节点，确认模式（TUN / 系统代理）和 Mux 关闭
   2. start_chrome_windows.bat 启动 Chrome，确认 BOOTH、pixiv、coban（coban.pixiv.net）都登录着
+     （BOOTH 结算页如果出现「Sign in by pixiv」就点一下、选账号；程序启动时也会查）
   3. run.bat probe_checkout（走到确认页，不提交）→ 看到金额就 OK
   4. config.yaml：window 写日本时间 +09:00；items 4 件；payment_type: pixivcoban
   5. start_windows.bat 选 1（或 run.bat bot --live），启动日志里确认 dry_run=False→ 看启动日志里打印的「开售当天的安排」，时间对得上就不用管了

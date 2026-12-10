@@ -192,6 +192,21 @@ def srv_note(r: dict) -> str:
 
 
 
+# BOOTH 登录状态（第 13 轮）：pixiv 授权隔一段时间就会过期，过期后结算页会跳到「Sign in by pixiv」，
+# 开售时才发现就要多花十几秒（还要选账号）。在预开的店铺页里重新取一次当前页面，读 js_const_user_signed_in。
+# 只是普通的 GET，不碰购物车和结算。
+JS_SIGNED_IN = """
+async () => {
+  try {
+    const r = await fetch(location.pathname, {credentials: 'include', cache: 'no-store'});
+    const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
+    const v = doc.querySelector('meta[name="js_const_user_signed_in"]');
+    return {status: r.status, signed: v ? v.content === 'true' : null};
+  } catch (e) { return {status: 0, signed: null, err: String(e).slice(0, 80)}; }
+}
+"""
+
+
 # coban 白屏 / 卡住看门狗：页面停在某一步超过这么多秒就刷新一次（每一步最多一次）。
 # 刷新只是重新 GET 这一页；付款只在点「支払う」时发生，订单也不会重新提交，所以刷新不会多扣钱、不会重复下单。
 COBAN_STUCK_S = {"clearance": 8.0, "usages": 6.0}
@@ -208,12 +223,12 @@ def coban_stage(netloc: str, path: str) -> str | None:
 
 
 def coban_watchdog(stage: str | None, since: float | None, now: float, reloaded: set, write_sent: bool,
-                   ready: bool) -> bool:
+                   ready: bool, limit: float | None = None) -> bool:
     """要不要刷新这一页：只在 /clearance（过渡页）或 /usages（付款页、按钮还没可点）卡住太久时刷新，每一步只刷一次；
     已经点过「支払う」（发出过写请求）或按钮已可点之后绝不刷新。"""
     if stage is None or since is None or stage in reloaded or write_sent or ready:
         return False
-    return now - since >= COBAN_STUCK_S.get(stage, 1e9)
+    return now - since >= (limit or COBAN_STUCK_S.get(stage, 1e9))
 
 @dataclass
 class ItemState:
@@ -260,6 +275,8 @@ class Shop:
 
 
 class Bot:
+    LOGIN_WAIT_S = 600.0                  # 预检发现没登录时最多等你登录多久
+
     def __init__(self, cfg: Config, *, drill: float = 0.0):
         self.cfg = cfg
         self.items: dict[int, ItemState] = {i: ItemState(it) for i, it in enumerate(cfg.items)}
@@ -294,7 +311,10 @@ class Bot:
         self.coban_page = None            # coban：预先打开的 coban.pixiv.net 标签页（保活 + 下单后直接在这里打开支付页）
         self.coban_state: dict = {}       # coban：预检读到的登录状态 / 余额
         self.pay_watch: dict = {}         # 每次下单的支付观察任务（对话记录一直记到它结束）
-        self.stopping = False             # Ctrl+C / 正常结束：支付观察马上收尾，让对话记录保存下来
+        self.stopping = False
+        self.login_tab = None             # 登录失效时打开的「BOOTH 登录」标签页
+        self.login_alerting = False
+        self.login_checks: list = []      # 定时登录检查的记录（时间, 结果）             # Ctrl+C / 正常结束：支付观察马上收尾，让对话记录保存下来
         self.netlog: NetLog | None = None  # 浏览器 ↔ 服务器对话记录（log.network）
         self.netlog_pending: set = set()
         self.moments: list[dict] = []     # 每次下单的 5 个关键时间点
@@ -431,7 +451,8 @@ class Bot:
                 return True
             shop.csrf = m.get("csrf")
             if not m.get("signed_in"):
-                log(f"店铺 {shop.sub}：HTTP 请求显示未登录（Cookie 没有生效？）→ 加入购物车改用浏览器", tag="preflight")
+                log(f"店铺 {shop.sub}：HTTP 请求显示未登录（BOOTH 登录可能已失效，后面用浏览器再确认）→ 加入购物车改用浏览器",
+                    tag="preflight")
                 self.caps["cart"] = False
                 return False
             if self.cfg.cart_via == "browser":
@@ -448,6 +469,7 @@ class Bot:
                 log(f"店铺 {shop.sub}：购物车里已有 {[(i['vid'], i['name']) for i in items]}，下单时会自动移除",
                     tag="preflight")
             return True
+        ok_pre = ok
         ok &= all(await asyncio.gather(*[shop_check(s) for s in self.shops.values()]))
 
         # 结算域名
@@ -481,6 +503,22 @@ class Bot:
                 t = time.perf_counter()
                 await self.open_launchpad(shop)
                 tl.mark(f"浏览器：预先打开结算起跳页 {shop.sub}", "✔" if shop.launch else "✘（下单时现开）", start=t)
+        # BOOTH 登录（第 13 轮：pixiv 授权过期，结算页跳到 Sign in by pixiv，开售时才发现）
+        t = time.perf_counter()
+        lok, ldet = await self.login_state()
+        tl.mark("浏览器：BOOTH 登录检查", ldet, start=t)
+        if lok is False:
+            await self.login_alert("启动预检")
+            if not await self.wait_login(self.LOGIN_WAIT_S):
+                log("等了 10 分钟仍未登录 → 预检不通过", tag="preflight")
+                ok = False
+            else:      # 登录恢复：重新同步 Cookie，店铺检查（登录状态 / CSRF）重做一遍
+                try:
+                    await self.engine.refresh_cookies(self.ctx)
+                    self.cookies_stale = False
+                except Exception as e:
+                    log(f"同步浏览器 Cookie 失败: {e!r}", tag="cookie")
+                ok = ok_pre and all(await asyncio.gather(*[shop_check(s) for s in self.shops.values()]))
         tl.print_table()
         log(f"引擎=http（自动混合）  监控=HTTP  加购={'HTTP' if self.caps['cart'] else '浏览器'}  "
             f"结算={'HTTP' if self.caps['checkout'] and self.caps['token'] else '浏览器'}  "
@@ -556,6 +594,75 @@ class Bot:
         """店铺子域名上的一个正常页面（同源请求用）：优先用已公开的目标商品页，否则用店铺首页。"""
         first = next((s for s in self.items.values() if s.shop_sub == shop.sub and s.shop_uuid), None)
         return f"https://{shop.sub}.booth.pm/items/{first.cfg.id}" if first else f"https://{shop.sub}.booth.pm/"
+
+    async def login_state(self) -> tuple[bool | None, str]:
+        """BOOTH 是否登录：True / False / None（读不到，比如网络断了）。每家店的预开店铺页各查一次。"""
+        res = []
+        for shop in self.shops.values():
+            try:
+                await self.ensure_shop_page(shop)
+                r = await asyncio.wait_for(shop.page.evaluate(JS_SIGNED_IN), 10)
+            except Exception as e:
+                r = {"signed": None, "err": repr(e)[:60]}
+            res.append((shop.sub, r))
+        if any(r.get("signed") is False for _, r in res):
+            return False, "未登录（" + ", ".join(sub for sub, r in res if r.get("signed") is False) + "）"
+        if res and all(r.get("signed") for _, r in res):
+            return True, "已登录 ✔"
+        return None, "读不到登录状态 " + "; ".join(f"{sub}: {r.get('status')} {r.get('err') or ''}" for sub, r in res)
+
+    async def login_alert(self, where: str) -> None:
+        shop = next(iter(self.shops.values()), None)
+        log(f"🔑🔑 BOOTH 登录已失效（{where}）：开售时结算页会跳到「Sign in by pixiv」。"
+            "请在 Chrome 里刚打开的「BOOTH 登录」标签页点「Sign in by pixiv」，再选你的 pixiv 账号；"
+            "登录完成后程序会自动检测到并继续，不用重启。", tag="login")
+        await notify(self.cfg, f"🔑 BOOTH 登录已失效（{where}），请马上在 Chrome 里点 Sign in by pixiv 重新登录",
+                     event="need_human", title="🔑 BOOTH 需要重新登录")
+        beep()
+        try:
+            if self.login_tab is None or self.login_tab.is_closed():
+                self.login_tab = await self.ctx.new_page()
+            url = "https://accounts.booth.pm/settings" if shop is None else \
+                f"https://checkout.booth.pm/checkout/step1?uuid={shop.uuid}"
+            await self.login_tab.goto(url, wait_until="domcontentloaded", timeout=15000)
+            await self.login_tab.bring_to_front()
+        except Exception as e:
+            log(f"打开登录页失败（请自己打开 booth.pm 登录）：{e!r}"[:160], tag="login")
+
+    async def wait_login(self, max_s: float) -> bool:
+        """等你重新登录：每 3 秒查一次，最多 max_s 秒。恢复后 Cookie 标记为过期（HTTP 引擎下次用前重新同步）。"""
+        t_end = time.monotonic() + max_s
+        while time.monotonic() < t_end and not self.stopping:
+            await asyncio.sleep(3)
+            ok, det = await self.login_state()
+            if ok:
+                self.cookies_stale = True
+                log("✔ BOOTH 登录已恢复，继续", tag="login")
+                await notify(self.cfg, "✔ BOOTH 登录已恢复", event="info", title="✔ BOOTH 已登录")
+                try:
+                    if self.login_tab and not self.login_tab.is_closed():
+                        await self.login_tab.close()
+                except Exception:
+                    pass
+                self.login_tab = None
+                return True
+        return False
+
+    async def login_watch(self) -> None:
+        """等待开售期间定时检查登录（login_check_minutes）；开售前后 2 分钟内不查（避免和抢购抢连接）。"""
+        iv = self.cfg.login_check_minutes * 60
+        if iv <= 0:
+            return
+        while not self.stopping:
+            await asyncio.sleep(iv)
+            if self.cfg.window_start and abs(self.cfg.window_start.timestamp() - self.clock.now()) < 120:
+                continue
+            ok, det = await self.login_state()
+            self.login_checks.append((time.time(), ok))
+            if ok is False:
+                await self.login_alert("等待开售期间的定时检查")
+                while not await self.wait_login(600) and not self.stopping:
+                    await self.login_alert("仍未登录")
 
     async def ensure_shop_page(self, shop: Shop) -> None:
         """店铺标签页（浏览器加购用）。网络错误 / 错误页时重试。"""
@@ -1102,6 +1209,12 @@ class Bot:
 
     async def _purchase_http(self, shop: Shop, picks: list[tuple[ItemState, dict]], det: Detection) -> None:
         cfg, tag = self.cfg, f"buy:{shop.sub}"
+        if self.login_alerting:
+            # 登录失效、正在等你重新登录：先不加购（否则每次发现有货都会加购一次、到结算页再失败）
+            log("BOOTH 登录失效中：等你登录后再下单（登录恢复后马上继续）", tag=tag)
+            t_w = time.monotonic()
+            while self.login_alerting and not self.stopping and time.monotonic() - t_w < 600:
+                await asyncio.sleep(0.3)
         tl = Timeline(tag, t0_perf=det.recv)
         if self.drill_until:
             tl.mark("（演练）模拟开售时刻", at=self.drill_until, quiet=True)
@@ -1228,6 +1341,20 @@ class Bot:
                     s.attempts -= 1
                 s.sold_hold = time.perf_counter() + SOLD_HOLD_S
             log(f"确认已被抢走/售罄 → 继续监控；商品接口显示售罄之前（最多 {SOLD_HOLD_S:.0f}s）不再重复加购", tag=tag)
+        if res.status == NEED_LOGIN and not res.submitted:
+            # 下单时才发现登录失效：不算失败次数（登录后下一次发现有货照常下单），马上提醒并打开登录页
+            for s, _ in added:
+                s.attempts -= 1
+            if not self.login_alerting:
+                self.login_alerting = True
+
+                async def relogin():
+                    try:
+                        await self.login_alert("下单时")
+                        await self.wait_login(600)
+                    finally:
+                        self.login_alerting = False
+                self.spawn(relogin())
         if res.status in (LOCKED, NEED_COBAN) and res.page is not None:
             self.pay_watch[tag] = self.spawn(self.watch_payment(res.page, tag, names, tl=tl, coban=res.status == NEED_COBAN,
                                                                 amount=res.amount))
@@ -1528,7 +1655,7 @@ class Bot:
                 if st != stage:
                     stage, since = st, time.monotonic()
                 if coban_watchdog(stage, since, time.monotonic(), reloaded,
-                                  "paywrite" in seen, "ready" in seen):
+                                  "paywrite" in seen, "ready" in seen, self.cfg.coban_stuck_seconds):
                     reloaded.add(stage)
                     waited = time.monotonic() - since
                     mark("coban：页面卡住，刷新一次", f"{stage} 停了 {waited:.1f}s")
@@ -1946,6 +2073,7 @@ class Bot:
         ka = asyncio.create_task(self.keepalive_http())
         ka_tabs = asyncio.create_task(self.keepalive_tabs())
         self.spawn(self.premint_loop())
+        login_w = asyncio.create_task(self.login_watch())
         announced = False
         try:
             while not self.all_done():
@@ -1970,6 +2098,7 @@ class Bot:
         finally:
             ka.cancel()
             ka_tabs.cancel()
+            login_w.cancel()
             await self.hmon.stop()
         if self.tasks:
             await asyncio.gather(*self.tasks, return_exceptions=True)
@@ -2129,7 +2258,8 @@ class Bot:
             except Exception:
                 pass
             try:
-                r = await page.evaluate(JS_CART_ADD, {"vid": vid, "manual": manual, "noRetry": True})
+                r = await page.evaluate(JS_CART_ADD, {"vid": vid, "manual": manual, "noRetry": True,
+                                                      "hedgeMs": self.cfg.hedge_ms})
             except Exception as e:
                 r = {"status": 0, "error": f"页面异常 {e!r}"[:120]}
                 if page.is_closed() or "closed" in repr(e).lower() or "crash" in repr(e).lower():
@@ -2146,7 +2276,9 @@ class Bot:
             self.last_add = r
             st = r.get("status") or 0
             tries.append(st)
-            log(f"加入购物车 vid={vid} → {st}{' 跟随了跳转' if r.get('redirected') else ''} cf={r.get('cf')} "
+            log(f"加入购物车 vid={vid} → {st}{' 跟随了跳转' if r.get('redirected') else ''}"
+                f"{f'（{self.cfg.hedge_ms}ms 没回来，读购物车发现已经加进去了 → 不等响应直接继续）' if r.get('peeked') else ''}"
+                f" cf={r.get('cf')} "
                 f"{fmt_ms(r.get('ms'))}{' ' + r['error'] if r.get('error') else ''}", tag=tag)
             if r.get("cf") or st == 403 or 200 <= st < 400:
                 break

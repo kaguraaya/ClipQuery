@@ -226,8 +226,9 @@ def classify(url: str) -> str | None:
         return NEED_COBAN
     if host.startswith("payment.pixiv.net") or "paypal.com" in host:
         return NEED_3DS
-    if host == "accounts.pixiv.net" or path.startswith("/customers/sign_in"):
-        return NEED_LOGIN
+    if host in ("accounts.pixiv.net", "oauth.secure.pixiv.net") or path.startswith(("/customers/sign_in", "/users/sign_in",
+                                                                                     "/users/auth/")):
+        return NEED_LOGIN       # 第 12 轮：BOOTH 结算的登录页是 checkout.booth.pm/users/sign_in（之前只认 /customers/sign_in）
     if host.endswith("booth.pm") and path.rstrip("/").endswith("/cart"):
         return CART_EMPTY
     return None
@@ -473,7 +474,9 @@ async def _goto_step3_once(page, uuid, cfg, route, profile, mark, token) -> tupl
     if c:
         return CheckoutResult(c, page.url, f"{route} 被重定向", {}), ""
     # 4xx/5xx 的页面不会自己变成确认页：看一眼就判定，不要等满 6 秒（503 页面不一定有可识别的标题）
-    ok, why = await _confirm_ready(page, wait_s=0.0 if (status or 0) >= 400 else 6.0)
+    # 页面已经加载完（domcontentloaded）还看不到订单表单 / 按钮：hedge_ms（默认 1.5 秒）后就重新进入确认页（第 13 轮，原来等 6 秒）
+    ok, why = await _confirm_ready(page, wait_s=0.0 if (status or 0) >= 400 else
+                                   (max(1.5, cfg.hedge_ms / 1000) if getattr(cfg, "hedge_ms", 0) else 6.0))
     if ok:
         return None, ""
     if status and status >= 500:
@@ -534,10 +537,13 @@ async ({src}) => {
 """
 
 JS_FAST_PREPARE = """
-async ({uuid, payment, csrf, siteKey, action, maxTries, tokenMode}) => {
+async ({uuid, payment, csrf, siteKey, action, maxTries, tokenMode, hedgeMs}) => {
   const t0 = performance.now();
+  // 卡住重发（第 13 轮）：确认页请求 hedgeMs 毫秒还没回来 → 再发一个一样的（第一个不取消），谁先回来用谁。
+  // 只是读取确认页，不会下单；最坏情况多 1 个请求。只试一次的「提前取确认页」不用（它本来就发好几个）。
+  const HEDGE = (maxTries || 3) > 1 ? (hedgeMs === undefined ? 1500 : hedgeMs) : 0;
   const MAX = maxTries || 3;      // 取确认页最多尝试几次（提前取确认页的实验只试 1 次：没取到就等加购完成再取）
-  let stTries = 0, tokTries = 1, stErrs = [];   // 放在 try 外面：出错时也能报告原始错误和尝试次数
+  let stTries = 0, tokTries = 1, stErrs = [], hedges = 0;   // 放在 try 外面：出错时也能报告原始错误和尝试次数
   try {
     const g = window.grecaptcha && window.grecaptcha.enterprise;
     if (!g && tokenMode !== 'none') return {ok: false, err: 'recaptcha 未加载'};   // 只读确认页（none）不需要
@@ -614,12 +620,22 @@ async ({uuid, payment, csrf, siteKey, action, maxTries, tokenMode}) => {
         })
         .finally(() => clearTimeout(tm));
     };
+    const hedged = () => new Promise((res, rej) => {
+      let done = false, fails = 0, n = 1;
+      const fin = (ok, v) => {
+        if (done) return;
+        if (ok) { done = true; res(v); } else if (++fails >= n) { done = true; rej(v); }
+      };
+      const go = () => post().then(v => fin(true, v), e => fin(false, e));
+      go();
+      if (HEDGE > 0) setTimeout(() => { if (!done) { n++; hedges++; go(); } }, HEDGE);
+    });
     const stP = (async () => {
       let last = null;
       for (let i = 0; i < MAX; i++) {
         stTries = i + 1;
         try {
-          const r = await post();
+          const r = await hedged();
           if (r.redirected) return r;
           const bad = r.status >= 500 || r.status === 429 ||
                       (r.status === 200 && !r.html.includes('recaptcha-form') && !(r.url.includes('/cart') || r.url.includes('sign_in')));
@@ -658,7 +674,8 @@ async ({uuid, payment, csrf, siteKey, action, maxTries, tokenMode}) => {
     const st = pr.st;
     if (pr.err) return {ok: false, err: pr.err};
     if (!pr.pairs) return {ok: false, err: `确认页没有订单表单（status ${st.status}，试了 ${stTries} 次）`, url: st.url,
-                           status: st.status, step3Ms: Math.round(st.ms), stTries, stErrs,
+                           login: ['/users/sign_in', '/users/auth/pixiv', 'accounts.pixiv.net'].some(k => ((st.url || '') + ' ' + (st.html || '').slice(0, 200000)).includes(k)),
+                           status: st.status, step3Ms: Math.round(st.ms), stTries, stErrs, hedges,
                            toCart: st.url.includes('/cart') || !!st.redirected, totalMs: Math.round(performance.now() - t0)};
     const tok = await tokP;
     const pairs = pr.pairs;
@@ -670,7 +687,7 @@ async ({uuid, payment, csrf, siteKey, action, maxTries, tokenMode}) => {
       st3[k2] = typeof v === 'number' ? Math.round(v) : v;
     return {ok: true, pairs, action: pr.action,
             amount: amt ? Number(amt[1]) : null, step3Ms: Math.round(st.ms), tokenMs: Math.round(tok.ms),
-            stTries, tokTries, tokShared, tokPremint, st3, totalMs: Math.round(performance.now() - t0)};
+            stTries, tokTries, tokShared, tokPremint, hedges, st3, totalMs: Math.round(performance.now() - t0)};
   } catch (e) {
     return {ok: false, err: String(e), stTries, tokTries, stErrs, totalMs: Math.round(performance.now() - t0)};
   }
@@ -743,12 +760,12 @@ async def recaptcha_token(page) -> dict:
 
 
 async def fast_prepare(page, uuid: str, payment_type: str, csrf: str | None, max_tries: int = 3,
-                       token_mode: str = "new") -> dict:
+                       token_mode: str = "new", hedge_ms: int = 1500) -> dict:
     t_call = time.perf_counter()
     try:
         r = await page.evaluate(JS_FAST_PREPARE, {"uuid": uuid, "payment": payment_type, "csrf": csrf,
                                                   "siteKey": RECAPTCHA_SITE_KEY, "action": RECAPTCHA_ACTION,
-                                                  "maxTries": max_tries, "tokenMode": token_mode})
+                                                  "maxTries": max_tries, "tokenMode": token_mode, "hedgeMs": hedge_ms})
     except Exception as e:      # 页面崩溃/被跳走：退回普通路线
         r = {"ok": False, "err": f"页面异常 {e!r}"[:200]}
     if isinstance(r, dict):
@@ -1282,8 +1299,8 @@ async def _fast_path(page, shop_uuid, cfg, *, tag, T, t0, token, expected_total,
                 return p
             T["early"] = f"未命中（试了 {(p or {}).get('early_tries', 0)} 次）" + _probe_note(p)
             return await fast_prepare(page, shop_uuid, cfg.payment_type, token,
-                                      token_mode="share" if (p or {}).get("early_tries") else "new")
-        return await fast_prepare(page, shop_uuid, cfg.payment_type, token)
+                                      token_mode="share" if (p or {}).get("early_tries") else "new", hedge_ms=cfg.hedge_ms)
+        return await fast_prepare(page, shop_uuid, cfg.payment_type, token, hedge_ms=cfg.hedge_ms)
 
     prep_t = asyncio.ensure_future(prepare())
     if pre_create:
@@ -1300,6 +1317,12 @@ async def _fast_path(page, shop_uuid, cfg, *, tag, T, t0, token, expected_total,
     prep = await prep_t
     mark("fast_prepare")
     T["fast_tries"] = f"{prep.get('stTries', 1)}/{prep.get('tokTries', 1)}"
+    if prep.get("hedges"):
+        T["fast_hedges"] = prep["hedges"]
+        log(f"确认页请求 {cfg.hedge_ms}ms 没回来，又发了 {prep['hedges']} 个（谁先回来用谁）", tag=tag)
+    if not prep.get("ok") and prep.get("login"):      # 结算登录失效：退回普通路线也一样，马上让人处理
+        return CheckoutResult(NEED_LOGIN, prep.get("url") or page.url,
+                              "BOOTH 结算要求重新登录（Sign in by pixiv）：在 Chrome 里点登录、选账号后程序会继续", T)
     if not prep.get("ok") and prep.get("toCart"):     # 确认页跳回购物车：多半是刚售罄，退回普通路线也没用
         return CheckoutResult(FAILED, page.url, f"确认页被跳转走（回购物车，可能刚售罄）{prep.get('stErrs') or ''}", T,
                               retryable=True)
@@ -1318,7 +1341,7 @@ async def _fast_path(page, shop_uuid, cfg, *, tag, T, t0, token, expected_total,
         if stop_r:
             return stop_r
         if verdict == "refresh":
-            prep = await fast_prepare(page, shop_uuid, cfg.payment_type, token)
+            prep = await fast_prepare(page, shop_uuid, cfg.payment_type, token, hedge_ms=cfg.hedge_ms)
             mark("fast_prepare")
             if not prep.get("ok"):
                 return None

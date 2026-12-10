@@ -9,10 +9,11 @@
 
 测的内容（都是抢购时真实会用到的域名）：
   A 新建连接：BOOTH 商品 / 店铺 / 结算 / 账号、coban、pixiv、pixiv 支付、reCAPTCHA（google / recaptcha.net）各 3 次
-  B 到 BOOTH 服务器的延时和波动：同一条连接连续 60 次取商品 JSON（P50 / P95 / P99 / 最大 / 尖刺次数 / 失败）
+  B 到 BOOTH 服务器的延时和波动：同一条连接连续 100 次取商品 JSON（P50 / P95 / P99 / 最大 / 尖刺次数 / 失败）
     —— 选节点主要看这一项；/cdn-cgi/trace 只到离你最近的 Cloudflare 机房，香港节点在那里会显得很快，但 BOOTH 的服务器在日本
   C 连接空闲多久会被断开：店铺域名和结算域名，空闲 5 / 10 / 20 / 30 / 45 / 60 秒后再发请求，看连接还在不在
   D 出口 IP：整个测试过程中出现过几个（多个 = 节点那边轮换出口）
+  F 普通 HTTP 请求（不是浏览器）访问结算域名 / 店铺页会不会被 Cloudflare 拦（被拦 = 这个 IP 分数不高）
   E 浏览器（Chrome 用调试端口开着时）：起跳页能不能直接打开（Cloudflare 有没有要求验证）、reCAPTCHA 令牌生成 7 次的耗时
   L （可选）10 分钟长时间：每秒 1 次，看会不会中途卡顿 / 断开 / 换 IP
 
@@ -54,7 +55,9 @@ def hosts_for(shop: str | None) -> list[tuple[str, str]]:
 
 
 def client(proxy: str | None, timeout: float = 8.0) -> httpx.AsyncClient:
+    # keepalive_expiry：httpx 默认空闲 5 秒就自己关连接（第 12 轮「10 秒就被断」其实是这个）；这里放长，测的才是节点 / 服务器
     return httpx.AsyncClient(http2=True, proxy=proxy, timeout=timeout, trust_env=False,
+                             limits=httpx.Limits(keepalive_expiry=180),
                              headers={"user-agent": UA, "cache-control": "no-store"})
 
 
@@ -112,7 +115,7 @@ async def test_new_conn(proxy, hosts) -> dict:
 
 
 # ------------------------------------------------------------------ B 到 BOOTH 服务器的延时和波动
-async def test_origin(proxy, url, n=60, rps=4.0) -> dict:
+async def test_origin(proxy, url, n=100, rps=4.0) -> dict:
     ms, net, errs = [], [], []
     async with client(proxy) as c:
         await timed_get(c, url, headers={"accept": "application/json"})          # 先建好连接
@@ -174,14 +177,38 @@ async def test_idle(proxy, shop_url) -> dict:
     return {"rows": out, "first_dead": min(dead) if dead else None}
 
 
+# ------------------------------------------------------------------ F 普通 HTTP 请求会不会被 Cloudflare 拦
+async def test_gate(proxy, shop_url: str) -> dict:
+    """用普通 HTTP 客户端（不是浏览器）访问结算域名和店铺页：403 + cf-mitigated=challenge = 这个出口 IP 在 Cloudflare
+    眼里分数不高，程序的 HTTP 结算会被拦、退回浏览器（第 12 轮就是这样）；浏览器那边开售时也更容易弹验证。"""
+    out = {}
+    async with client(proxy) as c:
+        for k, u in (("结算", "https://checkout.booth.pm/robots.txt"), ("店铺", shop_url)):
+            _, r, e = await timed_get(c, u)
+            out[k] = {"status": r.status_code if r is not None else 0, "cf": (r.headers.get("cf-mitigated") if r is not None else None),
+                      "err": e}
+    out["blocked"] = [k for k, v in out.items() if v["status"] in (403, 503) or v["cf"]]
+    return out
+
+
+async def cdp_alive(cdp: str) -> bool:
+    try:
+        async with httpx.AsyncClient(timeout=2, trust_env=False) as c:
+            return (await c.get(cdp.rstrip("/") + "/json/version")).status_code == 200
+    except Exception:
+        return False
+
+
 # ------------------------------------------------------------------ E 浏览器
 async def test_browser(cdp: str, n=6) -> dict:
     from booth.checkout import open_launchpad_page, recaptcha_token, warm_recaptcha
     from booth.common import connect
+    if not await cdp_alive(cdp):
+        return {"skipped": "Chrome 没有用调试端口打开（先双击 start_chrome_windows.bat，再测才有令牌数据）"}
     try:
         pw, browser, ctx = await connect(cdp)
     except (Exception, SystemExit) as e:
-        return {"skipped": f"Chrome 没有用调试端口打开（{str(e)[:40]}）"}
+        return {"skipped": f"连不上 Chrome：{str(e).strip()[:80]}"}
     page = await ctx.new_page()
     out: dict = {}
     try:
@@ -255,6 +282,8 @@ def score(r: dict) -> int:
         s += 300          # 5 秒保活之间也可能被断
     if len(set(r.get("ips") or [])) > 1:
         s += 100
+    if (r.get("gate") or {}).get("blocked"):
+        s += 200          # 这个 IP 的普通请求被 Cloudflare 拦：HTTP 结算用不了，浏览器也更容易弹验证
     tok = ((r.get("browser") or {}).get("token") or {}).get("p50")
     if tok:
         s += 0.5 * tok    # 令牌和确认页并行，只算一半
@@ -275,6 +304,11 @@ def summary(r: dict) -> list[str]:
          + (f"；去掉服务器处理后的纯网络 P50 {o.get('net_p50')} ms" if o.get("net_p50") is not None else ""),
          f"  Cloudflare 机房 {sorted(set(r.get('colos') or []))}：trace P50 {e.get('p50')} ms（只到机房，不代表 BOOTH）；"
          f"出口 IP {len(ips)} 个 {ips}"]
+    g = r.get("gate") or {}
+    if g:
+        L.append("  普通 HTTP 请求（非浏览器）：" + "，".join(f"{k} {v['status']}{' ' + v['cf'] if v.get('cf') else ''}"
+                                                   for k, v in g.items() if k != "blocked")
+                 + ("  ✘ 被 Cloudflare 拦（这个出口 IP 分数不高，HTTP 结算会退回浏览器）" if g.get("blocked") else "  ✔"))
     nc = r.get("new_conn") or {}
     if nc:
         slow = sorted(((v["first"].get("p50") or 0, k) for k, v in nc.items()), reverse=True)[:3]
@@ -305,26 +339,45 @@ def summary(r: dict) -> list[str]:
 
 
 def ranking(path: Path) -> list[str]:
-    latest: dict = {}
+    runs: dict = {}
     if path.exists():
         for line in path.read_text(encoding="utf-8").splitlines():
             try:
                 d = json.loads(line)
-                latest[d["name"]] = d
+                runs.setdefault(d["name"], []).append(d)
             except Exception:
                 continue
-    rows = sorted(latest.values(), key=lambda d: d.get("score", 99999))
-    L = ["===== 所有测过的节点（每个节点取最近一次，按综合排序）=====",
-         f"  {'节点':<24}{'综合':>7}{'BOOTH P50':>10}{'P95':>6}{'尖刺':>5}{'失败':>5}{'最早断开':>8}{'IP':>4}{'令牌':>6}  时间"]
+    # 同一个节点测过几次：综合取最近 3 次的中位数（一次 2 分钟的测试受当时网络影响大），其它列显示最近一次
+    rows = []
+    for name, ds in runs.items():
+        d = dict(ds[-1])
+        last3 = [x.get("score", 99999) for x in ds[-3:]]
+        d["rank_score"], d["n_runs"] = round(statistics.median(last3)), len(ds)
+        d["spread"] = (max(last3) - min(last3)) if len(last3) > 1 else None
+        rows.append(d)
+    rows.sort(key=lambda d: d["rank_score"])
+    L = ["===== 所有测过的节点（综合 = 最近 3 次的中位数，越小越好；其它列是最近一次）=====",
+         f"  {'节点':<24}{'综合':>7}{'次数':>5}{'BOOTH P50':>10}{'P95':>6}{'尖刺':>5}{'失败':>5}{'最早断开':>8}{'IP':>4}{'HTTP':>6}{'令牌':>6}  时间"]
     for d in rows:
         o = d.get("origin") or {}
         fd = (d.get("idle") or {}).get("first_dead")
         tok = ((d.get("browser") or {}).get("token") or {}).get("p50")
-        L.append(f"  {d['name'][:22]:<24}{d.get('score', '-'):>7}{o.get('p50', '-'):>10}{o.get('p95', '-'):>6}"
+        gate = (d.get("gate") or {})
+        http = "-" if not gate else ("拦" if gate.get("blocked") else "✔")
+        L.append(f"  {d['name'][:22]:<24}{d['rank_score']:>7}{d['n_runs']:>5}{o.get('p50', '-'):>10}{o.get('p95', '-'):>6}"
                  f"{o.get('spikes', '-'):>5}{o.get('errors', '-'):>5}{(str(fd) + 's') if fd else '无':>8}"
-                 f"{len(set(d.get('ips') or [])):>4}{tok if tok else '-':>6}  {d.get('time', '')}")
+                 f"{len(set(d.get('ips') or [])):>4}{http:>6}{tok if tok else '-':>6}  {d.get('time', '')}")
+    gated = [d for d in rows if d.get("gate")]
+    if len(gated) >= 2 and all(d["gate"].get("blocked") for d in gated):
+        L.append("  （所有节点的普通 HTTP 请求都被 Cloudflare 拦 → 是 BOOTH 那边收紧了，不是节点的问题；"
+                 "程序会自动改走浏览器结算，第 4 轮两条路线速度差不多）")
     if rows:
-        L.append(f"  → 推荐：{rows[0]['name']}（开售当天固定它，不要开自动选节点）")
+        top = rows[0]
+        L.append(f"  → 推荐：{top['name']}（开售当天固定它，不要开自动选节点）")
+        close = [d["name"] for d in rows[1:4] if d["rank_score"] - top["rank_score"] < 250]
+        if close or top["n_runs"] < 2:
+            L.append(f"  （{'和 ' + '、'.join(close) + ' 差不到 250，' if close else ''}"
+                     f"{'第一名只测过 1 次，' if top['n_runs'] < 2 else ''}建议前几名各再测 1~2 次、换个时间段，再看排名稳不稳）")
     return L
 
 
@@ -343,7 +396,10 @@ async def run_suite(name: str, proxy, item: int, shop: str | None, cdp: str | No
     r: dict = {"name": name, "time": f"{datetime.now():%Y-%m-%d %H:%M}", "proxy": proxy}
     log("A 新建连接（每个域名 3 次）…", tag="node")
     r["new_conn"] = await test_new_conn(proxy, hosts_for(shop))
-    log("B 延时 / 波动（60 次）+ C 空闲断连（最长 60 秒）+ 浏览器令牌，同时进行，约 70 秒 …", tag="node")
+    r["gate"] = await test_gate(proxy, origin_url.replace(".json", ""))
+    log(f"F 普通 HTTP 请求：结算 {r['gate']['结算']['status']} / 店铺 {r['gate']['店铺']['status']}"
+        + (f"  ✘ 被 Cloudflare 拦：{r['gate']['blocked']}" if r["gate"]["blocked"] else "  ✔ 没被拦"), tag="node")
+    log("B 延时 / 波动（100 次）+ C 空闲断连（最长 60 秒）+ 浏览器令牌，同时进行，约 70 秒 …", tag="node")
     jobs = [test_origin(proxy, origin_url), test_edge(proxy), test_idle(proxy, origin_url)]
     if cdp:
         jobs.append(test_browser(cdp))
@@ -407,8 +463,10 @@ async def main() -> None:
             print(f"\n================ 确认：测速节点「{name}」 ================")
             print(f"  HTTP 代理：{proxy or '直连（TUN 模式下由 TUN 接管）'}")
             print(f"  现在：{await quick_check(proxy)}")
-            print(f"  BOOTH 服务器测试用商品 {item}（店铺 {shop or '?'}）；浏览器：{cdp or '不测'}")
-            print("  内容：新建连接（9~10 个域名）/ BOOTH 延时波动 60 次 / 空闲断连 5~60 秒 / 出口 IP / 浏览器令牌"
+            chrome = "不测" if not cdp else ("Chrome ✔（会测起跳页和令牌）" if await cdp_alive(cdp)
+                                             else "Chrome 没开 → 只测网络（要测令牌先双击 start_chrome_windows.bat，再按 r）")
+            print(f"  BOOTH 服务器测试用商品 {item}（店铺 {shop or '?'}）；浏览器：{chrome}")
+            print("  内容：新建连接（9~10 个域名）/ 普通请求会不会被 Cloudflare 拦 / BOOTH 延时波动 100 次 / 空闲断连 5~60 秒 / 出口 IP / 浏览器令牌"
                   + (" / 10 分钟长时间" if long else ""))
             print(f"  大约 {'12 分钟' if long else '2 分钟'}。测试期间不要切换节点。")
             if a.name:

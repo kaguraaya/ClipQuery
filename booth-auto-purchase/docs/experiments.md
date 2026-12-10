@@ -226,6 +226,26 @@ run.bat probe_egress --label MESL-HK06
   时间线里记「coban：页面卡住，刷新一次」。
 - HTTP 结算的「确认页数据」「提交订单 create」两步现在写「服务器 X ms / 网络 Y ms」，可以直接看出慢在 BOOTH 还是慢在节点。
 
+## 3f. 第 6 轮（第 13 轮更新）
+
+```
+# 0. 每次测试前：start_chrome_windows.bat → Chrome 里打开 booth.pm，右上角是你的头像（不是「ログイン」）；
+#    程序启动时也会查，过期会响铃并打开登录页 → 点「Sign in by pixiv」→ 选账号
+
+# 1. 选节点复测（Chrome 开着才有令牌数据）：JP10、TW08、MC、JP03 各 2 次（换个时间段，其中一次在晚上 7 点左右）
+node_test_windows.bat
+#    排行第一的再测一次，确认页输入 L 回车 → 10 分钟长时间
+
+# 2. 预算字段 spec 提速多少（不下单）+ 能不能用（停在 pixiv 支付页，不付款）
+run.bat probe_lab --target-item <目标店铺里售罄的商品> --test-item <有货的便宜商品> --payment ucc --only L5
+run.bat probe_lab --target-item <目标店铺里售罄的商品> --test-item <有货的便宜商品> --payment ucc --only L7 --lock-reps 2 --lock-variants normal spec premint --premint-age 60
+#    L7 每一笔都会问「按回车开始，输入 s 跳过」：要测就直接按回车（第 5 轮 6 笔都被跳过了）
+
+# 3. coban 全自动一单（100 円免运费的商品；config.yaml 里 coban_auto_pay: true）
+run.bat bot --live
+#    完成后：run.bat release_report --timeline logs\timeline-<这一单>.json
+```
+
 ## 4. 之后的路线
 
 1. ~~A、B 第 1 轮~~（2026-12-08 已完成）：提前取确认页 30+90 改为默认；S6~S8 拆清；找到连接冷热问题并修复；

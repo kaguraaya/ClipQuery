@@ -19,7 +19,7 @@ import booth.common as common  # noqa: E402
 import bot as botmod  # noqa: E402
 import httpx  # noqa: E402
 
-from booth.checkout import ABORTED, FAILED, LOCKED, NEED_COBAN, NEED_HUMAN, READY  # noqa: E402
+from booth.checkout import ABORTED, FAILED, LOCKED, NEED_COBAN, NEED_HUMAN, NEED_LOGIN, READY  # noqa: E402
 
 SHOP, UUID = "testshop", "00000000-0000-0000-0000-000000000001"
 ITEM, VID, PRICE = 111, 999, 1000
@@ -37,11 +37,17 @@ class MockBooth:
                  http_write_cf=False, card=False, pay_error_loads=0, create_500_n=0, step3_500_n=0,
                  cart_abort_n=0, mon_503=False, unpublished_polls=0, cart_read_fail_n=0, cart_swap=False,
                  cart_double=False, check_amount=False, cart_302=False, add_resp_delay=0.0, add_commit_delay=0.0,
-                 coban_login=True, coban_balance=5000, coban_amount_delta=0, coban_blank_n=0):
+                 coban_login=True, coban_balance=5000, coban_amount_delta=0, coban_blank_n=0,
+                 signed_out_s=0.0, checkout_signin=False, add_stall_n=0, step3_stall_n=0):
         self.coban_login = coban_login              # coban 已登录（/api/v1/users/me 200）；False = 401，过渡页跳 pixiv 登录
         self.coban_balance = coban_balance
         self.coban_amount_delta = coban_amount_delta  # coban 付款页显示的金额比订单金额多这么多（测金额核对）
         self.coban_pays = 0
+        self.signed_out_until = time.monotonic() + signed_out_s   # 这段时间里 BOOTH 显示未登录（测登录检查 / 恢复）
+        self.checkout_signin = checkout_signin      # 结算页（step1 / step3）跳到 /users/sign_in（pixiv 授权过期）
+        self.add_stall_n = add_stall_n              # 前 N 次加购卡 2.5 秒才处理（测卡住重发）
+        self.step3_stall_n = step3_stall_n          # 前 N 次确认页请求卡 2.5 秒（测卡住重发）
+        self.adds = 0
         self.coban_blank_n = coban_blank_n          # coban 付款页前 N 次打开是白屏（没有按钮），测看门狗刷新
         self.coban_usage_loads = 0
         self.order_amount = None
@@ -99,7 +105,8 @@ class MockBooth:
         def html(body):
             return route.fulfill(status=200, content_type="text/html; charset=utf-8",
                                  body="<html><head><meta name='csrf-token' content='CSRF'>"
-                                      "<meta name='js_const_user_signed_in' content='true'></head>"
+                                      "<meta name='js_const_user_signed_in' "
+                                      f"content='{'false' if time.monotonic() < self.signed_out_until else 'true'}'></head>"
                                       f"<body>{body}</body></html>")
 
         def redirect(loc):
@@ -142,6 +149,11 @@ class MockBooth:
                 if form.get("authenticity_token") != "CSRF" and "cf_passed" not in form:
                     return await route.fulfill(status=422, body="bad token")
                 v = int(form["cart_item[variation_id]"])
+                self.adds += 1
+                if self.add_stall_n > 0:
+                    self.add_stall_n -= 1
+                    self.log.append("ADD-STALL")
+                    await asyncio.sleep(2.5)
                 if self.add_commit_delay:
                     await asyncio.sleep(self.add_commit_delay)
                 if self.cart_swap and v == VID:
@@ -184,6 +196,12 @@ class MockBooth:
                 return await route.fulfill(status=200, content_type="text/plain", body="User-agent: *")
             if path == "/checkout/step3" and form.get("authenticity_token") != "CSRF":
                 return await route.fulfill(status=422, content_type="text/html", body="<html><body>422</body></html>")
+            if path == "/users/sign_in":
+                self.log.append("SIGN-IN-PAGE")
+                return await html("<h1>Sign in</h1><form action='/users/auth/pixiv' method=post>"
+                                  "<button type=submit>Sign in by pixiv</button></form>")
+            if self.checkout_signin and path in ("/checkout/step1", "/checkout/step3"):
+                return await redirect(f"https://checkout.booth.pm/users/sign_in?uuid={UUID}")
             if not self.cart and path in ("/checkout/step1", "/checkout/step3"):
                 return await redirect(f"https://{SHOP}.booth.pm/cart")
             if path == "/checkout/step1":
@@ -211,6 +229,10 @@ class MockBooth:
                     return await route.fulfill(status=500, content_type="text/html; charset=utf-8",
                                                body="<html><head><title>エラー</title></head><body>"
                                                     "<img src='/paper.png'>エラーが発生しました</body></html>")
+            if path == "/checkout/step3" and self.step3_stall_n > 0:
+                self.step3_stall_n -= 1
+                self.log.append("STEP3-STALL")
+                await asyncio.sleep(2.5)
             if path == "/checkout/step3" and self.step3_500_n > 0:
                 self.step3_500_n -= 1
                 self.log.append("STEP3-500")
@@ -806,6 +828,15 @@ def coban_units() -> bool:
             and RR.pay_split([mk("发现有货", 0)]) == "")
 
 
+def signin_classify_unit() -> bool:
+    """第 12 轮：BOOTH 结算的登录页是 checkout.booth.pm/users/sign_in，之前 classify 只认 /customers/sign_in。"""
+    from booth.checkout import classify
+    return (classify("https://checkout.booth.pm/users/sign_in?uuid=x") == NEED_LOGIN
+            and classify("https://oauth.secure.pixiv.net/v2/auth/authorize?x=1") == NEED_LOGIN
+            and classify("https://accounts.pixiv.net/login?prompt=select_account") == NEED_LOGIN
+            and classify("https://checkout.booth.pm/checkout/step3") is None)
+
+
 def coban_watchdog_unit() -> bool:
     """coban 看门狗：只在 /clearance、/usages 卡住超时刷新；每步一次；点过 / 可点之后不刷新。"""
     W, st = botmod.coban_watchdog, botmod.coban_stage
@@ -825,7 +856,8 @@ def node_units() -> bool:
     s0 = NT.score(base)
     worse = [dict(base, origin=dict(base["origin"], spikes=6)), dict(base, origin=dict(base["origin"], errors=3)),
              dict(base, idle={"first_dead": 5}), dict(base, ips=["1.2.x.x#aa", "1.2.x.x#bb"]),
-             dict(base, browser={"launchpad_ok": False}), dict(base, origin=dict(base["origin"], p50=200, p95=250))]
+             dict(base, browser={"launchpad_ok": False}), dict(base, origin=dict(base["origin"], p50=200, p95=250)),
+             dict(base, gate={"结算": {"status": 403, "cf": "challenge"}, "blocked": ["结算"]})]
     ok = s0 == 700 and all(NT.score(w) > s0 for w in worse) and NT.score({"origin": {}}) == 99999
     r = dict(base, score=s0, idle={"rows": {"店铺": [{"gap": 5, "alive": True}, {"gap": 10, "alive": False}]},
                                    "first_dead": 10}, browser={"skipped": "x"})
@@ -838,7 +870,7 @@ def node_units() -> bool:
     rk = NT.ranking(p)
     p.unlink(missing_ok=True)
     ia, ib = next(i for i, x in enumerate(rk) if x.strip().startswith("A")), next(i for i, x in enumerate(rk) if x.strip().startswith("B"))
-    return ok and ia < ib and "推荐：A" in rk[-1] and sum(1 for x in rk if x.strip().startswith("A ")) == 1
+    return ok and ia < ib and any("推荐：A" in x for x in rk) and sum(1 for x in rk if x.strip().startswith("A ")) == 1
 
 
 def timeline_resave_unit() -> bool:
@@ -1046,15 +1078,46 @@ async def main() -> None:
                    st == NEED_COBAN and m.bot.coban_state.get("me") == 401 and m.coban_pays == 0
                    and has(S, "coban：需要登录")))
 
+    m = MockBooth(signed_out_s=4.0)
+    t0 = time.monotonic()
+    st = await run_case("[http] 启动时 BOOTH 没登录 → 提醒 + 打开登录页 → 登录后自动继续", m, dry_run=False, **H)
+    checks.append(("[http] 预检发现 BOOTH 没登录：打开登录页、提醒，等你登录（每 3 秒查一次）→ 恢复后照常下单",
+                   st == NEED_COBAN and m.created == 1 and time.monotonic() - t0 > 4.0))
+
+    m = MockBooth(checkout_signin=True)
+    t0 = time.monotonic()
+    st = await run_case("[http] 下单时结算跳到 Sign in → 马上识别", m, dry_run=False, settle=0.5, **H)
+    took = time.monotonic() - t0
+    print("signin took", round(took, 1))
+    checks.append(("[http] 下单时结算页跳到 /users/sign_in（pixiv 授权过期）→ 立刻判为「需要重新登录」、不提交、不等 6 秒重试",
+                   st == NEED_LOGIN and m.created == 0 and took < 12))
+
+    m = MockBooth(checkout_signin=True, http_write_cf=True)      # 结算域名 HTTP 被拦 → 浏览器快速路线
+    st = await run_case("[混合] 浏览器快速路线：确认页是 Sign in 页 → 马上识别", m, dry_run=False, fast_create=True,
+                        settle=0.5, **H)
+    checks.append(("[混合] 浏览器快速路线拿到的「确认页」其实是 Sign in 页 → 判为需要重新登录（不再退回普通路线白等）",
+                   st == NEED_LOGIN and m.created == 0))
+
+    m = MockBooth(http_write_cf=True, add_resp_delay=2.5, step3_stall_n=1)
+    st = await run_case("[混合] 加购响应慢 / 确认页卡住 → 1.5 秒处理", m, dry_run=False, fast_create=True, **H)
+    mo = m.bot.moments[-1] if m.bot.moments else {}
+    r = m.bot.results[-1] if m.bot.results else None
+    print("hedge moments", mo, "adds", m.adds, "step3", m.step3_requests, r and r.amount)
+    checks.append(("[混合] 加购已生效但响应卡住：1.5 秒后读购物车看到已加入 → 不等响应直接继续（不重发加购）；"
+                   "确认页卡住：1.5 秒后再发一个、先回来的用；金额正常（1 件）、只下单一次",
+                   st == NEED_COBAN and m.created == 1 and m.adds == 1 and m.log.count("STEP3-STALL") == 1
+                   and m.step3_requests >= 2 and (mo.get("cart_done") or 9999) < 2300 and r and r.amount == PRICE + SHIPPING))
+
+    m = MockBooth(http_write_cf=True, add_stall_n=1)
+    st = await run_case("[混合] 加购卡住（还没生效）→ 不重发", m, dry_run=False, fast_create=True, **H)
+    r = m.bot.results[-1] if m.bot.results else None
+    checks.append(("[混合] 加购卡住、服务器还没处理：读购物车看不到就继续等原来的请求，不重发加购 → 购物车 1 件、金额正常",
+                   st == NEED_COBAN and m.created == 1 and m.adds == 1 and r and r.amount == PRICE + SHIPPING))
+
     t_s = time.time() - 1
     m = MockBooth(coban_blank_n=1)
-    old_stuck = dict(botmod.COBAN_STUCK_S)
-    botmod.COBAN_STUCK_S["usages"] = 1.0          # 真实是 6 秒；测试里缩短
-    try:
-        st = await run_case("[http] coban：付款页白屏 → 刷新一次", m, dry_run=False, coban_auto_pay=True, watch=5, **H)
-    finally:
-        botmod.COBAN_STUCK_S.clear()
-        botmod.COBAN_STUCK_S.update(old_stuck)
+    st = await run_case("[http] coban：付款页白屏 → 刷新一次", m, dry_run=False, coban_auto_pay=True, watch=5,
+                        coban_stuck_seconds=1.0, **H)          # 默认 3 秒；测试里缩短
     S = tl_steps(t_s)
     checks.append(("[http] coban 付款页白屏（没有按钮）→ 停够时间刷新一次 → 按钮出来 → 只付一次；订单只提交一次",
                    st == NEED_COBAN and m.log.count("COBAN-BLANK") == 1 and m.coban_usage_loads == 2
@@ -1184,8 +1247,9 @@ async def main() -> None:
     checks.append(("运费体检：一致 → 统一运费；不一致 → 按最高运费定上限", shipping_unit()))
     checks.append(("线路体检：多出口 IP / 固定 IP 判断，IP 打码", egress_summary_unit()))
     checks.append(("coban：付款页判断（等待/可点/金额不符/余额不够/读不到）、余额解析、token 打码、程序/人/支付分段", coban_units()))
-    checks.append(("coban 看门狗：/clearance 8 秒、/usages 6 秒没动静刷新一次；每步一次；点过 / 可点后不刷新", coban_watchdog_unit()))
-    checks.append(("节点测速：评分、汇总、排行（每个节点取最近一次、推荐第一名）", node_units()))
+    checks.append(("结算登录页（/users/sign_in、pixiv 授权、账号选择）都识别为「需要重新登录」", signin_classify_unit()))
+    checks.append(("coban 看门狗：过渡页 / 付款页卡住超时刷新一次（默认 3 秒）；每步一次；点过 / 可点后不刷新", coban_watchdog_unit()))
+    checks.append(("节点测速：评分、汇总、排行（每个节点取最近 3 次的中位数、推荐第一名）", node_units()))
     checks.append(("时间线补记支付结果后覆盖同一个文件", timeline_resave_unit()))
     checks.append(("放货报告：只认同一商品的 /variations 保存；最后完成的并行步骤；支付完成节点", release_item_unit()))
     checks.append(("L9 归属实验：按最后停留的页面给出结论（作废 / 可能超卖 / 不明确）", race_unit()))
