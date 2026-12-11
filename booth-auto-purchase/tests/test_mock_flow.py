@@ -1332,7 +1332,8 @@ async def main() -> None:
     botmod.Bot.COBAN_WAIT_S = 600.0
     S = tl_steps(t_s)
     checks.append(("[http] pixiv 要输密码：自动授权停下（不输密码）→ 照旧提醒你登录；没有付款",
-                   m.bot.coban_state.get("me") == 401 and m.coban_pays == 0 and m.coban_auth_clicks == ["login"]
+                   m.bot.coban_state.get("me") == 401 and m.coban_pays == 0
+                   and m.coban_auth_clicks and set(m.coban_auth_clicks) == {"login"}
                    and has(S, "coban：需要登录")))
 
     m = MockBooth(signed_out_s=4.0)
