@@ -476,7 +476,7 @@ async def run_case(name: str, mock: MockBooth, drill: float = 0.0, settle: float
     botmod.run_checkout = spy
     botmod.HTTP_TRANSPORT = transport_for(mock)
     bot = botmod.Bot(make_cfg(**over), drill=drill)
-    bot.watch_seconds = watch
+    bot.watch_seconds = bot.coban_watch_seconds = watch
     t0 = time.perf_counter()
     if settle is None:
         await asyncio.wait_for(bot.run(assume_yes=True), timeout=60)
@@ -1005,34 +1005,54 @@ async def lab_stages_case() -> tuple[bool, str]:
 
 
 async def lab_l7_coban_case() -> tuple[bool, list]:
-    """probe_lab L7 page 模式 + coban：提交 → coban「支払う」可点为止（不点），normal 和 spec（预算字段）各一次；
-    金额核对通过、没有付款、标签页带回 coban 首页。"""
+    """probe_lab L7 page 模式 + coban（第 16 轮）：成绩 = 加购发出 → create 返回（coban 已锁单），不再等「支払う」；
+    normal / spec（加购 + 购物车核对后直接用模板提交，不等确认页）/ specfast（连购物车核对也不等）各一次，
+    模板金额错了的 spec 被退回购物车（记 bounced，没有订单）；余额不够（「支払う」不出现）也照样有成绩；没有付款。"""
     import probe_lab as PL
     from types import SimpleNamespace
-    m = MockBooth()
+    outs = []
+    m = MockBooth(amount_bounce=True, coban_balance=100)     # 余额不够：付款页上「支払う」一直不能点
     m.polls = 99
     pw, br = await _browser(m.handle)
-    outs = []
     try:
         ctx = await br.new_context()
         await ctx.route("**/*", m.handle)
-        args = SimpleNamespace(lock_mode="page", lock_variants=["normal", "spec"], lock_reps=1, premint_age=1)
+        args = SimpleNamespace(lock_mode="page", lock_variants=["normal", "spec", "specfast"], lock_reps=1, premint_age=1)
         lab = SimpleNamespace(ctx=ctx, cfg=make_cfg(payment_type="pixivcoban"), args=args,
                               test={"item": ITEM, "sub": SHOP, "uuid": UUID, "vid": VID, "price": PRICE})
         e = PL.L7Lock(lab)
         await e.setup()
-        for v in ("normal", "spec"):
+        for v in ("normal", "spec", "specfast"):
             outs.append(dict(await e.run(v, live=True), variant=v))
             m.cart.clear()
+        good = e.template
+        e.template = [[k, str(int(x) + 100) if k == "amount_of_customer_payment" else x] for k, x in good]
+        outs.append(dict(await e.run("spec", live=True), variant="spec-wrong"))
+        bad_cart = dict(m.cart)
+        e.template = good
+        # spechedge：猜对 → 和 spec 一样；猜错（--spec-delta 100）→ 被退回后马上用并行取到的确认页走普通提交 → 照样锁单
+        outs.append(dict(await e.run("spechedge", live=True), variant="hedge-right"))
+        m.cart.clear()
+        args.spec_delta = 100
+        outs.append(dict(await e.run("spechedge", live=True), variant="hedge-wrong"))
+        args.spec_delta = 0
+        m.cart.clear()
         await e.teardown()
     finally:
         await br.close()
         await pw.stop()
     for o in outs:
-        print("L7 coban", o.get("variant"), o.get("ok"), o.get("ms"), o.get("seg"), o.get("pay_verdict"), o.get("cancel"))
-    ok = (len(outs) == 2 and all(o.get("ok") and o.get("ms") and o.get("pay_verdict") == "ready"
-                                  and "coban 首页" in (o.get("cancel") or "") for o in outs)
-          and m.created == 2 and m.coban_pays == 0)
+        print("L7 coban", o.get("variant"), o.get("ok"), o.get("ms"), o.get("seg"), o.get("bounced"), o.get("guess"),
+              o.get("bounce_at"), o.get("verify_at"), o.get("recover_sent_at"), o.get("cancel"))
+    norm = outs[:3]
+    wrong = outs[3]
+    hr, hw = outs[4], outs[5]
+    ok = (all(o.get("ok") and o.get("ms") and "coban 首页" in (o.get("cancel") or "") for o in norm)
+          and outs[1]["ms"] < outs[0]["ms"]                       # 不等确认页 → 比普通路线快
+          and wrong.get("bounced") and not wrong.get("ok") and not bad_cart
+          and hr.get("ok") and hr.get("guess") == "对" and hw.get("ok") and hw.get("guess", "").startswith("错")
+          and hw.get("bounce_at") and hw.get("recover_sent_at") and hw["ms"] > hr["ms"]
+          and m.created == 5 and m.coban_pays == 0)
     return ok, outs
 
 
@@ -1314,6 +1334,25 @@ async def main() -> None:
                    st == NEED_COBAN and m.created == 1 and m.bot.coban_state.get("me") == 200
                    and m.coban_auth_clicks == ["login", "account"] and m.bot.coban_login_tab is None
                    and not has(S, "coban：需要登录") and m.coban_pays == 1))
+
+    seen_notes = []
+    orig_notify = botmod.notify
+
+    async def spy_notify(cfg, msg, **k):
+        seen_notes.append(msg)
+        return await orig_notify(cfg, msg, **k)
+    botmod.notify = spy_notify
+    old_remind = botmod.Bot.coban_remind_min
+    botmod.Bot.coban_remind_min = [0.02]      # 正式 5 / 10 / 13 分钟；这里 1.2 秒
+    m = MockBooth()
+    try:
+        st = await run_case("[http] coban 已锁单但没付款 → 按时提醒", m, dry_run=False, watch=2.5, **H)
+    finally:
+        botmod.notify = orig_notify
+        botmod.Bot.coban_remind_min = old_remind
+    checks.append(("[http] coban 已锁单：推送写「已锁单、15 分钟内付款」；没付款时按时再提醒（不自动点）",
+                   st == NEED_COBAN and m.coban_pays == 0 and any("已锁单" in x for x in seen_notes)
+                   and any("⏰" in x and "coban 还没付款" in x for x in seen_notes)))
 
     m = MockBooth(coban_drop_on_create=True)
     t_s = time.time() - 1

@@ -296,6 +296,30 @@ run.bat probe_lab --target-item <售罄商品> --test-item <测试商品ID> --pa
 # 5. （可选，会真实扣 100 円左右）coban 自动点「支払う」：开 coban_auto_pay: true，用测试商品正常跑一遍 bot
 ```
 
+## 3i. 第 9 轮（第 16 轮更新）：coban 在提交时锁单 → 测「不等确认页」的几种提交
+
+coban 的终点是 create 返回（已锁单），所以 L7 的成绩现在算到这里，不再等「支払う」（余额不够也能测）。
+**每跑一次 L7 就会锁住测试商品 1 个库存 15 分钟、留下一笔未付款订单**：测试商品库存先调到 10 左右，次数尽量少。
+
+```
+# 1. 猜运费：猜对 1 次 + 故意猜错 1 次（+100 円 → 被退回 → 马上用并行取到的确认页普通提交），各锁单 1 次
+run.bat probe_lab --target-item <目标店铺的商品> --test-item <测试商品ID> --payment pixivcoban --only L7 --lock-variants spechedge --lock-reps 1
+run.bat probe_lab --target-item <目标店铺的商品> --test-item <测试商品ID> --payment pixivcoban --only L7 --lock-variants spechedge --lock-reps 1 --spec-delta 100
+#    看报告里的「猜金额对 / 错」「被退回 → 改走普通提交」的时间，和锁单时间
+
+# 2. 不等购物车核对 + 对照（各 1 次）
+run.bat probe_lab --target-item <目标店铺的商品> --test-item <测试商品ID> --payment pixivcoban --only L7 --lock-variants specfast normal --lock-reps 1
+
+# 3. 不下单的速度对比（可以多跑几轮，不会产生订单）：L5 看「加购发出 → 可以提交」各做法差多少
+run.bat probe_lab --target-item <目标店铺的商品> --test-item <测试商品ID> --payment pixivcoban --only L5 --blocks 3 --reps 5
+
+# 4. 目标店铺的运费：如果目标店铺现在有任何有货的商品，用它读运费（只到确认页，不提交）
+run.bat probe_shipping <目标店铺里有货的商品ID>
+```
+
+通过标准（接进主链路之前）：spechedge 猜对时比 normal 快、猜错时比 normal 慢不超过约 0.2s；被退回后没有残留订单；
+L5 里 spec 的「可以提交」时刻比 normal 早（逐轮配对、3 段一致）。
+
 ## 4. 之后的路线
 
 1. ~~A、B 第 1 轮~~（2026-12-08 已完成）：提前取确认页 30+90 改为默认；S6~S8 拆清；找到连接冷热问题并修复；

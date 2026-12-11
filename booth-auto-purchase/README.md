@@ -94,7 +94,9 @@ cross_origin 852~937 < skip_step2 1.5~1.66s < standard ≈2.05s。程序用的�
 还能再快的地方：
 1. 跳过 step3：E7a 当时判为「金额少 1 円也被接受」，**2026-12-11 更正为误判**（看不到 302 的去向）。
    probe_amount 实测金额不对会被退回购物车、不会下单 → 运费准确时可以用「预算字段」省掉确认页（L5 约 0.4s），
-   还要用 probe_lab L7（coban，停在「支払う」可点）验证；在那之前程序仍然只提交当次确认页取到的字段。
+   第 8 轮（2026-12-11 晚）：coban 上模板字段和 61 秒前的备用令牌都被接受；**coban 在 create 返回时就锁单**（未付款也占库存），
+   所以猜运费的推荐做法是 L7 `spechedge`（猜一个金额先提交，同时照常取确认页，猜错被退回就马上普通提交，几乎没有代价）。
+   L7 测通过后再接进主链路；在那之前程序仍然只提交当次确认页取到的字段。见 docs/chain-breakdown.md §15。
 2. **加购不跟随跳转**（`checkout.cart_add_redirect: manual`，**已设为默认**）+ **浏览器标签页保活**（`polling.tab_keepalive`）。
    2026-12-07 实测（probe_drill，每组 5 次，随机交替）：
 
@@ -364,8 +366,11 @@ run.bat probe_lab --target-item <目标店铺售罄商品ID> --only L8
 # 加购（不下单）：现状（30+90，按返回先后核对）/ 旧顺序 / 只提前一次 / 不提前 / 预算字段
 run.bat probe_lab --target-item <同上> --test-item <测试商品ID> --payment ucc --only L5
 # 提交到 pixiv 支付页但不点确认（不触发 3D 验证，App 不会收到请求）：读页面金额、试着点取消；
-# spec 先核对模板和这次的确认页一致才提交（不一致就不下单）
+# 第 16 轮：spec 不再先等确认页（BOOTH 自己会拒绝错金额）；specfast = 连购物车核对也不等；
+# spechedge = 猜金额先提交 + 同时取确认页，猜错马上普通提交；--spec-delta 100 故意猜错。
+# coban：成绩算到 create 返回（已锁单），每次会锁住测试商品 1 个库存 15 分钟、留一笔未付款订单
 run.bat probe_lab --target-item <同上> --test-item <测试商品ID> --payment ucc --only L7 --lock-reps 3
+run.bat probe_lab --target-item <同上> --test-item <测试商品ID> --payment pixivcoban --only L7 --lock-variants spechedge --lock-reps 1
 # 真实走到 3D 验证页（可选，每次都要在手机 App 里取消；PayPal 可能在同一笔订单上再弹一次）
 run.bat probe_lab --target-item <同上> --test-item <测试商品ID> --payment ucc --only L7 --lock-mode 3ds --lock-reps 2
 # 第 1 轮的只读项目

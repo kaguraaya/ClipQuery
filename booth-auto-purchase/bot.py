@@ -110,7 +110,7 @@ HTTP_TRANSPORT = None                              # 测试时替换为模拟的
 STATUS_MSG = {
     SUCCESS: "✔ 下单完成",
     READY: "🧪 dry-run 已到最终确认（未下单）",
-    NEED_COBAN: "💰 订单已提交：请立刻在 Chrome 里完成 coban 支付确认（付款完成才占住库存）",
+    NEED_COBAN: "💰 已锁单（coban：订单已生成、库存已占住）：请在 15 分钟内在 Chrome 里点「支払う」，不付会自动取消",
     NEED_3DS: "💳 BOOTH 订单已提交、还没进入 3D 验证：请在 Chrome 里点 pixiv 支付确认",
     LOCKED: "💳 已进入 3D，等待确认：请立刻到手机发卡行 App 确认付款（付款完成前库存没被占住，谁先付完归谁）",
     NEED_HUMAN: "👀 需要人工查看",
@@ -333,6 +333,7 @@ class Bot:
         self.http_wrote = False          # HTTP 引擎做过写操作（之后要把 Cookie 写回浏览器）
         self.egress_same: bool | None = None
         self.watch_seconds = 330.0        # 进入 3D / coban 页后观察支付结果的时长（5 分钟时限 + 余量）
+        self.coban_watch_seconds = 930.0  # coban：付款单 15 分钟有效（已锁单），观察到 15.5 分钟
         self.cookies_stale = False        # 浏览器做过写操作（加购/结算），HTTP 引擎的 Cookie 可能旧了
         self.cookie_syncs: list[float] = []   # 每次「浏览器 → HTTP」Cookie 同步的耗时（ms）
         self.pay_page = None              # 预热 pixiv 支付页资源用的标签页
@@ -712,6 +713,7 @@ class Bot:
                     await self.login_alert("仍未登录")
 
     COBAN_WAIT_S = 600.0                  # 预检发现 coban 没登录时最多等你登录多久（等不到也继续运行）
+    coban_remind_min = (5, 10, 13)     # coban 锁单后第几分钟还没付款就再提醒一次（付款单 15 分钟有效）
 
     def paying(self) -> bool:
         return any(not t.done() for t in self.pay_watch.values())
@@ -1026,16 +1028,30 @@ class Bot:
         if p is None or p.is_closed():
             return await self.open_in_browser(url, tl, "支付页")
         t = time.perf_counter()
-        try:
-            await p.goto(url, wait_until="commit", timeout=30000)
-            tl.mark("浏览器打开支付页（预开的 coban 页）", p.url[:70], start=t)
-            self.spawn(p.bring_to_front())
-            if not self.all_done():
-                self.spawn(self.open_coban_prewarm())
-            return p
-        except Exception as e:
-            tl.mark("预开的 coban 页打开失败 → 新开", repr(e)[:80], start=t)
-            return await self.open_in_browser(url, tl, "支付页")
+        # 第 16 轮：create 返回时 coban 订单已经锁住，付款页打开不在比赛里 → 不等它，马上回去处理下一件
+        nav = asyncio.ensure_future(p.goto(url, wait_until="commit", timeout=30000))
+
+        async def opened() -> None:
+            try:
+                await nav
+                tl.mark("浏览器打开支付页（预开的 coban 页，后台）", p.url[:70], start=t, quiet=True)
+            except Exception as e:
+                tl.mark("预开的 coban 页打开失败 → 新开", repr(e)[:80], start=t)
+                try:
+                    q = await self.ctx.new_page()
+                    await q.goto(url, wait_until="commit", timeout=30000)
+                    log(f"coban 付款页改在新标签页打开：{q.url[:70]}（请在那里付款）", tag=tl.name)
+                except Exception as e2:
+                    log(f"coban 付款页打不开，请手动打开：{url}（{e2!r}）"[:200], tag=tl.name)
+                return
+            try:
+                await p.bring_to_front()
+            except Exception:
+                pass
+        self.spawn(opened())
+        if not self.all_done():
+            self.spawn(self.open_coban_prewarm())
+        return p
 
     async def pay_warm_tick(self) -> None:
         """保活：支付预热页（pixiv）和 PayPal 页各发一轮极小请求。"""
@@ -1406,7 +1422,7 @@ class Bot:
         await asyncio.sleep(8)
         w = self.pay_watch.get(tag)
         if w is not None and not w.done():
-            await asyncio.wait({w}, timeout=self.watch_seconds + 5)
+            await asyncio.wait({w}, timeout=max(self.watch_seconds, self.coban_watch_seconds) + 5)
         if self.netlog:
             self.netlog.stop(tag)
             self.save_netlog(tag, self.netlog.between(w0 - 1, time.time()))
@@ -1569,6 +1585,11 @@ class Bot:
                     finally:
                         self.login_alerting = False
                 self.spawn(relogin())
+        if res.status == NEED_COBAN and res.t0 and (res.timings or {}).get("create_commit") is not None:
+            # 第 16 轮实测（自己的店铺）：coban 的订单在 create 返回（跳 coban）时就生成了、库存变成 0（未付款也占住，
+            # 15 分钟不付自动取消）→ 比赛终点在这里，之后的付款不在比赛里
+            tl.mark("已锁单（coban：create 返回，订单已生成、库存已占住）", "15 分钟内付款即可",
+                    at=res.t0 + res.timings["create_commit"] / 1000, quiet=True)
         if res.status in (LOCKED, NEED_COBAN) and res.page is not None:
             self.pay_watch[tag] = self.spawn(self.watch_payment(res.page, tag, names, tl=tl, coban=res.status == NEED_COBAN,
                                                                 amount=res.amount))
@@ -1582,6 +1603,8 @@ class Bot:
         if res.status != SUCCESS and not self.drill:
             beep()
         extra = ""
+        if res.status == NEED_COBAN:
+            extra = f"\n付款期限约 {time.strftime('%H:%M:%S', time.localtime(time.time() + 15 * 60))}（coban 付款单 15 分钟有效）"
         if res.status == LOCKED:
             extra = f"\n付款期限约 {time.strftime('%H:%M:%S', time.localtime(time.time() + 300))}（进入 3D 后约 5 分钟；越早确认越好，付款完成才占住库存）"
         await notify(cfg, f"{STATUS_MSG.get(res.status, res.status)} [{shop.sub}] 商品 {names} 金额 {res.amount}{extra}\n"
@@ -1737,8 +1760,10 @@ class Bot:
         （App 再收到一条、倒计时重新开始）——不是重复下单：6 次进入 3D 在 BOOTH 只有 6 次提交、6 次回调。
         最终失败时 PayPal → pixiv → BOOTH 回调（checkout/callback?payment_result=…）→ 购物车页
         （页面显示 Sorry, something went wrong），这笔订单作废。"""
-        t_end = time.time() + self.watch_seconds
+        t_start = time.time()
+        t_end = t_start + (self.coban_watch_seconds if coban else self.watch_seconds)
         st = {"n3ds": 0 if coban else 1, "result": None, "navs": 0}   # 银行卡：调用时已经在第 1 次 3D 验证页上
+        remind = list(self.coban_remind_min) if coban else []     # coban：付款单 15 分钟有效，没付就按时再提醒
 
         def mark(label: str, note: str = "") -> None:
             """支付结果补记进这次下单的时间线（同一个文件），release_report 用它算「放货 → 付款完成」。"""
@@ -1775,6 +1800,13 @@ class Bot:
         try:
             while time.time() < t_end and not self.stopping:
                 await asyncio.sleep(0.25 if coban else 1.0)
+                if remind and time.time() - t_start >= remind[0] * 60:
+                    mins = remind.pop(0)
+                    log(f"⏰ coban 已锁单 {mins:g} 分钟还没付款：还剩约 {15 - mins:g} 分钟，请在 Chrome 的 coban 页点「支払う」"
+                        f"（商品 {names}）", tag=tag)
+                    await notify(self.cfg, f"⏰ 还剩约 {15 - mins:g} 分钟：coban 还没付款，过期订单会自动取消（商品 {names}）",
+                                 event="need_human", title=f"⏰ coban 未付款 {names}")
+                    beep()
                 try:
                     if page.is_closed():
                         return
@@ -1801,7 +1833,7 @@ class Bot:
                 mark("支付观察结束（程序停止）")
             else:
                 mark("支付观察结束（超时）")
-                log(f"进入{'coban 支付页' if coban else ' 3D'}后 5 分钟内没有检测到支付完成，请查看浏览器/订单列表（商品 {names}）",
+                log(f"进入{'coban 支付页后 15' if coban else ' 3D 后 5'} 分钟内没有检测到支付完成，请查看浏览器/订单列表（商品 {names}）",
                     tag=tag)
         finally:
             done.set()

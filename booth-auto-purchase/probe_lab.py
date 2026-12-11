@@ -499,7 +499,8 @@ class L7Lock(Exp):
 
     @property
     def unit(self):
-        end = ("coban「支払う」可点" if self.coban else "pixiv 支付页按钮可点") if self.page_mode else "3D 验证页"
+        end = ("锁单（create 返回、跳 coban；之后付款不计时）" if self.coban else "pixiv 支付页按钮可点") \
+            if self.page_mode else "3D 验证页"
         return f"ms（加购请求发出 → {end}，越小越好）"
 
     def default_variants(self):
@@ -597,11 +598,16 @@ class L7Lock(Exp):
         cfg.auto_confirm_payment = cfg.auto_click_create = True
         cfg.pay_no_click = self.page_mode
         spec = v.startswith("spec")
-        tok = None
+        hedge = v == "spechedge"
+        tok = tok2 = None
         if spec:
             tok = await recaptcha_token(lp)              # 正式流程里由起跳页事先滚动生成
             if not tok.get("ok"):
                 return {"ok": False, "err": f"令牌失败 {tok.get('err')}"}
+        if hedge:
+            tok2 = await recaptcha_token(lp)             # 猜错被退回时，普通路线提交用的第二个令牌（令牌只能用一次）
+            if not tok2.get("ok"):
+                return {"ok": False, "err": f"令牌失败 {tok2.get('err')}"}
         pm_age = None
         if v == "premint":
             # 备用令牌：先生成令牌，等 --premint-age 秒（正式流程里令牌最多是 90 秒前生成的），再放进起跳页，
@@ -616,7 +622,7 @@ class L7Lock(Exp):
         t_add0 = time.perf_counter()
         add_task = asyncio.ensure_future(self.shop.evaluate(JS_CART_ADD, {"vid": t["vid"], "manual": True}))
         early = ver = None
-        if spec:
+        if spec and (not live or hedge):
             async def verify():
                 await asyncio.wait({add_task}, timeout=0.03)   # 加购发出后 30ms，或加购一返回（先到者）
                 p = await fast_prepare(lp, t["uuid"], cfg.payment_type, self.csrf, max_tries=1, token_mode="none")
@@ -644,10 +650,40 @@ class L7Lock(Exp):
             return cart_verdict(ens, {str(t["vid"]): 1})
         out: dict = {"add_done": round((t_add - t_add0) * 1000)}
         try:
-            if spec:
-                # 先核对、再提交：模板字段和服务器这次给的确认页完全一致（含金额）才提交，否则不下单。
-                # 这样不会提交错误金额的订单；代价是这里测不出预算字段的提速（提速上限看 L5 的 gain_max），
-                # 这一项只验证「用模板字段换上新 CSRF / 令牌提交」能被 BOOTH 接受、pixiv 页金额正确。
+            if spec and live:
+                # 第 16 轮：BOOTH 会核对金额（第 7 轮实测：金额不对 → 退回购物车，不下单、不付款），所以不用再先取确认页核对：
+                # 加购完成（spec：再核对一次购物车）就直接用模板提交 —— 这才是预算字段路线真正的速度。
+                # specfast = 连购物车核对也跳过（数量 / 商品不对时金额也会对不上，被服务器退回；只有「同价的另一个购买项」防不住）。
+                if v != "specfast":
+                    cv = await pre_create()
+                    out["cart_verify_at"] = round((time.perf_counter() - t_add0) * 1000)
+                    if not (cv.startswith("ok") or cv.startswith("refresh")):
+                        await self.shop.evaluate(JS_CART_REMOVE, {"vid": t["vid"]})
+                        return {**out, "ok": False, "err": f"购物车核对不通过（{cv}），没有提交"}
+                sd = getattr(self.lab.args, "spec_delta", 0) or 0
+                res = await self.run_spec(lp, live, tok.get("token") or "", delta=sd)
+                t_spec_end = time.perf_counter()
+                u1 = urlparse(lp.url)
+                bounced1 = u1.netloc.endswith("booth.pm") and u1.path.rstrip("/").endswith("/cart")
+                if hedge:
+                    out["guess"] = "对" if not bounced1 else "错（被退回）"
+                    out["guess_delta"] = sd
+                    if bounced1:
+                        # 猜错：确认页早就在并行取了 → 用它的字段 + 第二个令牌马上走普通提交
+                        out["bounce_at"] = round((t_spec_end - t_add0) * 1000)
+                        p, t_ver = await ver
+                        out["verify_at"] = round((t_ver - t_add0) * 1000)
+                        if not (p.get("ok") and p.get("pairs") and p.get("action")):
+                            await self.shop.evaluate(JS_CART_REMOVE, {"vid": t["vid"]})
+                            return {**out, "ok": False, "err": f"猜错后确认页没取到 {p.get('err')}"}
+                        res = await self.submit_pairs(lp, p["action"], p["pairs"], tok2.get("token") or "")
+                        out["recover_sent_at"] = round((res.t0 - t_add0) * 1000)
+                    elif ver is not None:
+                        ver.cancel()
+                elif ver is not None:
+                    ver.cancel()
+            elif spec:
+                # 不真实提交时：核对模板字段和这次的确认页是否一致（含金额），只记录
                 p, t_ver = await ver
                 diff = pairs_diff(spec_pairs(self.template, self.csrf, ""), p.get("pairs"))
                 spec_amt = next((int(x) for k, x in self.template if k == "amount_of_customer_payment"), None)
@@ -669,7 +705,8 @@ class L7Lock(Exp):
         T = res.timings or {}
         coban_info = None
         if live and self.page_mode and res.status == NEED_COBAN:
-            # coban：等到「支払う」可点为止（不点），记成 pay_ready；读页面上的金额核对
+            # coban：第 16 轮实测 —— create 返回（跳 coban）时订单已经生成、库存已经是 0（未付款也占住，15 分钟后自动取消）
+            # → 比赛终点是 create_commit。之后只为核对金额等一下「支払う」（不点），不计入成绩
             from probe_amount import wait_ready
             from booth.checkout import coban_usage_info, coban_verdict
             if await wait_ready(lp, 20):
@@ -687,7 +724,7 @@ class L7Lock(Exp):
             return None if T.get(k) is None else round(T[k] + off)
         seg = {}
         pts = [("加购发出", 0), ("提交发出", at("create_sent")),
-               ("coban 页开始返回" if coban_info is not None else "pixiv 页开始返回", at("create_commit")),
+               ("锁单（create 返回、跳 coban）" if coban_info is not None else "pixiv 页开始返回", at("create_commit")),
                ("按钮可点", at("pay_ready")), ("点击发出", at("pay_click")), ("3D 验证页", at("pay_locked"))]
         prev = None
         for name, x in pts:
@@ -696,8 +733,17 @@ class L7Lock(Exp):
             if prev is not None:
                 seg[f"→{name}"] = x - prev[1]
             prev = (name, x)
-        end = at("pay_ready") if self.page_mode else at("pay_locked")
+        coban_lock = self.coban and res.status == NEED_COBAN
+        end = at("create_commit") if coban_lock else at("pay_ready") if self.page_mode else at("pay_locked")
         info = res.pay_info or {}
+        u_now = urlparse(lp.url) if not lp.is_closed() else None
+        if spec and live and u_now and u_now.netloc.endswith("booth.pm") and u_now.path.rstrip("/").endswith("/cart"):
+            out["bounced"] = True          # 模板金额不对：被退回购物车（没有订单）；这次白费的时间
+            out["bounce_cost"] = at("create_commit")
+            try:
+                await self.shop.evaluate(JS_CART_REMOVE, {"vid": t["vid"]})
+            except Exception:
+                pass
         out.update(seg=seg, status=res.status, detail=res.detail[:160], early=T.get("early"),
                    amount=res.amount, pay_amounts=info.get("amounts"), pay_verdict=info.get("verdict"),
                    pay_ctx=(info.get("ctx") or [])[:4], pay_cancel=info.get("cancel"))
@@ -721,6 +767,8 @@ class L7Lock(Exp):
             except Exception:
                 pass
             out["cancel"] = "coban 付款单没有付款（标签页已带回 coban 首页），15 分钟后自动失效"
+        elif live and self.page_mode and out.get("bounced"):
+            out["cancel"] = "金额不对被退回购物车：没有订单（测试商品已移出购物车）"
         elif live and self.page_mode:
             out["cancel"] = await self.cancel_order(lp, info)
             if self.observer:
@@ -729,14 +777,28 @@ class L7Lock(Exp):
             out["obs"] = obs
         return out
 
-    async def run_spec(self, lp, live: bool, token: str) -> CheckoutResult:
-        """用模板字段（换上新的 CSRF / 令牌）提交。调用前已经核对过模板和这次的确认页一致；只在 page 模式（不点确认）下真实提交。"""
+    async def submit_pairs(self, lp, action: str, pairs: list, token: str) -> CheckoutResult:
+        """用确认页取到的字段 + 令牌提交（spechedge 猜错之后的普通提交）。"""
+        from booth.checkout import _submit_create_flag, make_marker
+        T: dict = {}
+        t0 = time.perf_counter()
+        pp = [[k, x] for k, x in pairs if k != "g-recaptcha-response"] + [["g-recaptcha-response", token]]
+        amount = next((int(x) for k, x in pp if k == "amount_of_customer_payment"), None)
+        res = await _submit_create_flag(lp, self.lab.cfg, T, make_marker(T, t0), action, pp, amount, "hedge-create-timeout")
+        res.t0 = t0
+        return res
+
+    async def run_spec(self, lp, live: bool, token: str, delta: int = 0) -> CheckoutResult:
+        """用模板字段（换上新的 CSRF / 令牌）提交；只在 page 模式（不点确认）下真实提交。
+        delta：故意把模板金额改这么多（测「猜错运费」：BOOTH 会退回购物车，不下单）。"""
         from booth.checkout import _submit_create_flag, make_marker
         cfg = self.lab.cfg
         T: dict = {}
         t0 = time.perf_counter()
         mark = make_marker(T, t0)
         pairs = spec_pairs(self.template, self.csrf, token)
+        if delta:
+            pairs = [[k, str(int(x) + delta) if k == "amount_of_customer_payment" else x] for k, x in pairs]
         amount = next((int(x) for k, x in pairs if k == "amount_of_customer_payment"), None)
         if not live:
             return CheckoutResult("READY_TO_CONFIRM", lp.url, "dry-run（预算字段）", T, amount, t0=t0)
@@ -1401,14 +1463,20 @@ def analyze(trials: list[dict], exps: list[Exp]) -> tuple[list[str], dict]:
         if e.id == "L7":
             for t in ts:
                 if t.get("premint_age") is not None:
-                    acc = t.get("ok") and t.get("premint_used")
+                    acc = (t.get("ok") or t.get("status") == NEED_COBAN) and t.get("premint_used")
+                    where = "coban 付款页 = 已锁单" if t.get("status") == NEED_COBAN else "pixiv 支付页"
                     L.append(f"  [备用令牌] 段{t.get('block')} 轮{t.get('round')}：令牌生成约 {t['premint_age']} 秒后提交 → "
-                             + ("BOOTH 接受（到了 pixiv 支付页）✔" if acc else
+                             + (f"BOOTH 接受（到了{where}）✔" if acc else
                                 "没用上备用令牌（页面里没取到）" if not t.get("premint_used") else
                                 f"没到 pixiv 支付页：{t.get('status')} {str(t.get('detail') or t.get('err') or '')[:80]}"))
             for t in ts:
-                L.append(f"  {t['variant']} 段{t.get('block')} 轮{t.get('round')}：{t.get('status')} {t.get('seg')}")
-                L.append(f"      提交金额 {t.get('amount')}，pixiv 页金额 {t.get('pay_amounts')} → {t.get('pay_verdict')}"
+                L.append(f"  {t['variant']} 段{t.get('block')} 轮{t.get('round')}：{t.get('status')} {t.get('seg')}"
+                         + (f"  ⚠ 金额不对被退回购物车（没有订单），白费 {t.get('bounce_cost')}ms" if t.get("bounced") else "")
+                         + (f"  猜金额{t.get('guess')}（故意偏 {t.get('guess_delta')} 円）" if t.get("guess") else "")
+                         + (f"：加购后 {t.get('bounce_at')}ms 被退回，确认页 {t.get('verify_at')}ms 已到，"
+                            f"{t.get('recover_sent_at')}ms 改走普通提交" if t.get("bounce_at") else ""))
+                L.append(f"      提交金额 {t.get('amount')}，{'coban' if t.get('status') == NEED_COBAN else 'pixiv'} 页金额 "
+                         f"{t.get('pay_amounts')} → {t.get('pay_verdict')}"
                          f"  {t.get('pay_ctx') or ''}"
                          + (f"；预算字段核对 {'一致' if t.get('spec_match') else '不一致 ' + str(t.get('spec_diff'))}"
                             f"（核对结果在加购发出后 {t.get('verify_at')}ms 到）" if t.get("spec_match") is not None else "")
@@ -1572,6 +1640,8 @@ async def main() -> None:
     ap.add_argument("--lock-mode", choices=["page", "3ds"], default="page",
                     help="L7：page（默认）= 提交订单后停在 pixiv 支付页、不点确认（不触发 3D 验证，App 不会收到请求），"
                          "读页面金额并点页面上的取消；3ds = 点确认进入 3D 验证（每次要在 App 里取消）")
+    ap.add_argument("--spec-delta", type=int, default=0,
+                    help="L7 spec / spechedge：故意把模板金额改这么多円（测猜错运费；BOOTH 会退回购物车，不下单）")
     ap.add_argument("--lock-variants", nargs="+", default=None,
                     help="L7 做法。page 模式：normal（现状：提前取确认页 + 提交）/ spec（预算字段：先核对模板和这次的确认页一致再提交，只验证能用，不测提速）"
                          " / premint（用 --premint-age 秒前生成的备用令牌提交，看 BOOTH 接不接受）；"
@@ -1617,7 +1687,7 @@ async def main() -> None:
     if a.lock_variants is None:
         a.lock_variants = ["normal", "spec"] if a.lock_mode == "page" else ["pw-click", "mouse-click"]
     a.lock_variants = [x for y in a.lock_variants for x in y.split(",") if x]
-    allowed = ("normal", "spec", "premint") if a.lock_mode == "page" else ("pw-click", "mouse-click", "front-pw", "front-mouse")
+    allowed = ("normal", "spec", "specfast", "spechedge", "premint") if a.lock_mode == "page" else ("pw-click", "mouse-click", "front-pw", "front-mouse")
     bad = [v for v in a.lock_variants if v not in allowed]
     if bad:
         ap.error(f"L7 {a.lock_mode} 模式不认识的做法 {bad}（可选 {allowed}；spec 只在 page 模式里跑，不会点确认）")
