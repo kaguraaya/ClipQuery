@@ -137,6 +137,43 @@ async () => {
 }
 """
 
+# coban 登录 / 授权保活（第 14 轮）：只读 /api/v1/users/me（coban 页面每次打开自己都会发这个请求）。
+# 页面不在 coban 域名上时调用方先把它带回 coban 首页（跨域 fetch 会失败，看起来就像「读不到」）。
+JS_COBAN_ME = """
+async () => {
+  try {
+    const r = await fetch('/api/v1/users/me', {credentials: 'include', cache: 'no-store'});
+    return {s: r.status};
+  } catch (e) { return {s: 0, err: String(e).slice(0, 60)}; }
+}
+"""
+AUTH_LOG = LOG_DIR / "auth-checks.jsonl"     # 每次登录检查的结果（BOOTH / coban），用来估计授权能保持多久
+
+
+def coban_auth_verdict(status) -> tuple[bool | None, str]:
+    """users/me 的状态码 → 已登录 True / 已失效 False / 读不到 None。"""
+    if status == 200:
+        return True, "coban 已登录 ✔"
+    if status in (401, 403):
+        return False, f"coban 登录已失效（users/me {status}）"
+    return None, f"读不到 coban 登录状态（users/me {status}）"
+
+
+def auth_lifetimes(rows: list[dict], key: str) -> list[float]:
+    """从 auth-checks.jsonl 里算「登录保持了多久」：每段连续 True 的第一次到最后一次（小时），
+    只取后面紧跟一次 False 的段（真的过期了），用来估计授权的有效期。"""
+    out, start, last = [], None, None
+    for r in rows:
+        v = r.get(key)
+        if v is True:
+            start = r["ts"] if start is None else start
+            last = r["ts"]
+        elif v is False:
+            if start is not None and last is not None:
+                out.append(round((last - start) / 3600, 2))
+            start = last = None
+    return out
+
 
 def coban_balance(j) -> tuple[int | None, str]:
     """从 /api/v1/balance 的返回里找余额（还没见过它的格式：取键名像 total / balance 的数字，
@@ -314,6 +351,9 @@ class Bot:
         self.stopping = False
         self.login_tab = None             # 登录失效时打开的「BOOTH 登录」标签页
         self.login_alerting = False
+        self.coban_login_tab = None       # coban 授权失效时打开给你登录的标签页
+        self.coban_alerting = False
+        self.coban_checks: list = []
         self.login_checks: list = []      # 定时登录检查的记录（时间, 结果）             # Ctrl+C / 正常结束：支付观察马上收尾，让对话记录保存下来
         self.netlog: NetLog | None = None  # 浏览器 ↔ 服务器对话记录（log.network）
         self.netlog_pending: set = set()
@@ -519,6 +559,17 @@ class Bot:
                 except Exception as e:
                     log(f"同步浏览器 Cookie 失败: {e!r}", tag="cookie")
                 ok = ok_pre and all(await asyncio.gather(*[shop_check(s) for s in self.shops.values()]))
+        if cfg.payment_type == "pixivcoban":
+            me = self.coban_state.get("me")
+            self.auth_record("预检", lok, True if me == 200 else False if me in (401, 403) else None)
+            if me in (401, 403):
+                t = time.perf_counter()
+                await self.coban_auth_alert("启动预检")
+                good = await self.wait_coban_auth(self.COBAN_WAIT_S)
+                tl.mark("等你登录 coban", "✔ 已恢复" if good else "✘ 没等到（继续运行，付款时要先在页面上登录）", start=t)
+                if not good:
+                    log("⚠ coban 仍未登录：程序继续运行，但开售付款时会先跳到 pixiv 登录 / 本人確認，要你在页面上完成，"
+                        "会多花十几秒到几十秒。等待期间每隔 coban_ping_minutes 还会再查、再提醒", tag="preflight")
         tl.print_table()
         log(f"引擎=http（自动混合）  监控=HTTP  加购={'HTTP' if self.caps['cart'] else '浏览器'}  "
             f"结算={'HTTP' if self.caps['checkout'] and self.caps['token'] else '浏览器'}  "
@@ -659,10 +710,135 @@ class Bot:
                 continue
             ok, det = await self.login_state()
             self.login_checks.append((time.time(), ok))
+            self.auth_record("定时", ok)
             if ok is False:
                 await self.login_alert("等待开售期间的定时检查")
                 while not await self.wait_login(600) and not self.stopping:
                     await self.login_alert("仍未登录")
+
+    COBAN_WAIT_S = 600.0                  # 预检发现 coban 没登录时最多等你登录多久（等不到也继续运行）
+
+    def paying(self) -> bool:
+        return any(not t.done() for t in self.pay_watch.values())
+
+    def near_sale(self, s: float = 120) -> bool:
+        return bool(self.cfg.window_start) and abs(self.cfg.window_start.timestamp() - self.clock.now()) < s
+
+    def auth_record(self, where: str, booth: bool | None, coban: bool | None = None) -> None:
+        """登录检查记录（logs/auth-checks.jsonl）：只有时间和真 / 假，没有 Cookie。用来算授权一般能保持多久。"""
+        try:
+            AUTH_LOG.parent.mkdir(parents=True, exist_ok=True)
+            with AUTH_LOG.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"ts": round(time.time()), "where": where, "booth": booth, "coban": coban},
+                                   ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+
+    async def coban_auth_state(self) -> tuple[bool | None, str]:
+        """coban 是否登录：在预开的 coban 标签页里读 /api/v1/users/me（不在 coban 域名上就先回 coban 首页）。"""
+        try:
+            p = self.coban_page
+            if p is None or p.is_closed() or urlparse(p.url).netloc != "coban.pixiv.net":
+                await self.open_coban_prewarm()
+                p = self.coban_page
+            if p is None or p.is_closed():
+                return None, "coban 标签页打不开"
+            r = await asyncio.wait_for(p.evaluate(JS_COBAN_ME), 10)
+        except Exception as e:
+            return None, f"读不到 coban 登录状态 {e!r}"[:100]
+        ok, det = coban_auth_verdict(r.get("s"))
+        self.coban_checks.append((time.time(), ok))
+        return ok, det
+
+    async def coban_auth_alert(self, where: str) -> None:
+        """coban 授权失效：提醒 + 打开 coban 首页给你登录。程序不替你点登录 / 本人確認（只打开页面）。"""
+        self.coban_alerting = True
+        log(f"🔑🔑 coban 登录 / 授权已失效（{where}）：开售付款时会先跳到 pixiv 的登录 /「本人確認」页再回来，"
+            "第 4 轮因此多花了 38 秒。现在请在 Chrome 里刚打开的 coban 标签页点「ログイン」（如果出现「本人確認 / 続ける」"
+            "就点它），回到 coban 首页、看到余额就好了。程序每 3 秒查一次，恢复后自动继续，不用重启。", tag="login")
+        await notify(self.cfg, f"🔑 coban 授权已失效（{where}），请马上在 Chrome 里登录 coban",
+                     event="need_human", title="🔑 coban 需要重新登录")
+        beep()
+        try:
+            if self.coban_login_tab is None or self.coban_login_tab.is_closed():
+                self.coban_login_tab = await self.ctx.new_page()
+            await self.coban_login_tab.goto(COBAN_HOME, wait_until="domcontentloaded", timeout=20000)
+            await self.coban_login_tab.bring_to_front()
+        except Exception as e:
+            log(f"打开 coban 页失败（请自己打开 coban.pixiv.net 登录）：{e!r}"[:160], tag="login")
+
+    async def wait_coban_auth(self, max_s: float) -> bool:
+        """等你登录 coban：每 3 秒查一次（查的是预开的 coban 标签页，不碰你正在操作的那个）。恢复后关掉登录标签页、
+        把预开的 coban 页重新打开一次（让它带上新的登录状态）。"""
+        t_end = time.monotonic() + max_s
+        while time.monotonic() < t_end and not self.stopping:
+            await asyncio.sleep(3)
+            ok, det = await self.coban_auth_state()
+            if ok:
+                self.coban_alerting = False
+                self.coban_state["me"] = 200
+                self.auth_record("恢复", None, True)
+                log("✔ coban 登录已恢复，继续", tag="login")
+                await notify(self.cfg, "✔ coban 登录已恢复", event="info", title="✔ coban 已登录")
+                try:
+                    if self.coban_login_tab and not self.coban_login_tab.is_closed():
+                        await self.coban_login_tab.close()
+                except Exception:
+                    pass
+                self.coban_login_tab = None
+                await self.open_coban_prewarm()
+                return True
+        return False
+
+    async def coban_watch(self) -> None:
+        """coban 授权保活 + 检查（第 14 轮）：每 coban_ping_minutes 在预开的 coban 页里读一次 users/me——
+        和你自己开着 coban 页一样，让它的登录尽量不因为长时间不用而过期；失效时提醒并等你登录。
+        开售前后 2 分钟、正在付款时不查（不和抢购抢连接，不打扰付款页）。"""
+        iv = self.cfg.coban_ping_minutes * 60
+        if iv <= 0 or self.cfg.payment_type != "pixivcoban":
+            return
+        while not self.stopping:
+            await asyncio.sleep(iv)
+            if self.near_sale() or self.paying():
+                continue
+            ok, det = await self.coban_auth_state()
+            self.auth_record("保活", None, ok)
+            if ok is False:
+                await self.coban_auth_alert("等待开售期间的定时检查")
+                while not await self.wait_coban_auth(600) and not self.stopping:
+                    await self.coban_auth_alert("仍未登录")
+
+    async def final_auth_check(self, lead: float = 240) -> None:
+        """开售前约 4 分钟最后检查一次 BOOTH 和 coban 的登录（定时检查的间隔可能刚好错过过期的那一刻）。
+        还剩 2 分钟以上，够你重新点一次授权。"""
+        if not self.cfg.window_start or self.drill:
+            return
+        wait = self.cfg.window_start.timestamp() - lead - self.clock.now()
+        if wait < -(lead - 130):          # 离开售已经不到 130 秒：不查了（预检刚查过）
+            return
+        await asyncio.sleep(max(0.0, wait))
+        if self.stopping:
+            return
+        ok, det = await self.login_state()
+        cok = None
+        if self.cfg.payment_type == "pixivcoban" and not self.paying():
+            cok, cdet = await self.coban_auth_state()
+            det += "；" + cdet
+        self.auth_record("开售前", ok, cok)
+        log(f"开售前最后一次登录检查：BOOTH {det}", tag="login")
+        if ok is False and not self.login_alerting:
+            self.spawn(self._relogin_bg("开售前检查"))
+        if cok is False and not self.coban_alerting:
+            await self.coban_auth_alert("开售前检查")
+            self.spawn(self.wait_coban_auth(600))
+
+    async def _relogin_bg(self, where: str) -> None:
+        self.login_alerting = True
+        try:
+            await self.login_alert(where)
+            await self.wait_login(600)
+        finally:
+            self.login_alerting = False
 
     async def ensure_shop_page(self, shop: Shop) -> None:
         """店铺标签页（浏览器加购用）。网络错误 / 错误页时重试。"""
@@ -794,10 +970,7 @@ class Bot:
             if tl:
                 tl.mark("浏览器：预开 coban 页 + 登录 / 余额检查", note, start=t)
             if r.get("me") != 200:
-                log("⚠⚠ coban 没有登录（或登录过期）：开售时会先跳到 pixiv 登录 / 授权，第 4 轮因此多花了 38 秒。"
-                    "现在就在这个 Chrome 里打开 https://coban.pixiv.net/ 登录，再重新启动程序", tag="preflight")
-                await notify(self.cfg, "⚠ coban 没有登录：请在 Chrome 里打开 coban.pixiv.net 登录后重启程序",
-                             event="need_human", title="⚠ coban 没有登录")
+                pass        # 预检里接着提醒并等你登录（preflight_http → coban_auth_alert / wait_coban_auth）
             elif bal is not None and need and bal < need:
                 log(f"⚠⚠ coban 余额 {bal} 不够付商品合计 {need} 円（还没算运费）：请先充值", tag="preflight")
                 await notify(self.cfg, f"⚠ coban 余额 {bal} 不够（商品合计 {need} 円）", event="need_human",
@@ -2074,6 +2247,8 @@ class Bot:
         ka_tabs = asyncio.create_task(self.keepalive_tabs())
         self.spawn(self.premint_loop())
         login_w = asyncio.create_task(self.login_watch())
+        coban_w = asyncio.create_task(self.coban_watch())
+        final_w = asyncio.create_task(self.final_auth_check())
         announced = False
         try:
             while not self.all_done():
@@ -2099,6 +2274,8 @@ class Bot:
             ka.cancel()
             ka_tabs.cancel()
             login_w.cancel()
+            coban_w.cancel()
+            final_w.cancel()
             await self.hmon.stop()
         if self.tasks:
             await asyncio.gather(*self.tasks, return_exceptions=True)

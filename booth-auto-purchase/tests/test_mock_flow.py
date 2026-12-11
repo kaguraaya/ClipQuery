@@ -14,6 +14,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import booth.common as common  # noqa: E402
 import bot as botmod  # noqa: E402
@@ -38,11 +39,14 @@ class MockBooth:
                  cart_abort_n=0, mon_503=False, unpublished_polls=0, cart_read_fail_n=0, cart_swap=False,
                  cart_double=False, check_amount=False, cart_302=False, add_resp_delay=0.0, add_commit_delay=0.0,
                  coban_login=True, coban_balance=5000, coban_amount_delta=0, coban_blank_n=0,
-                 signed_out_s=0.0, checkout_signin=False, add_stall_n=0, step3_stall_n=0):
+                 signed_out_s=0.0, checkout_signin=False, add_stall_n=0, step3_stall_n=0,
+                 coban_out_s=0.0, recompute_amount=False):
+        self.recompute_amount = recompute_amount    # True = 服务器按购物车重新算金额（不照抄提交的 amount_of_customer_payment）
         self.coban_login = coban_login              # coban 已登录（/api/v1/users/me 200）；False = 401，过渡页跳 pixiv 登录
         self.coban_balance = coban_balance
         self.coban_amount_delta = coban_amount_delta  # coban 付款页显示的金额比订单金额多这么多（测金额核对）
         self.coban_pays = 0
+        self.coban_out_until = time.monotonic() + coban_out_s      # 这段时间里 coban users/me 返回 401（测授权恢复）
         self.signed_out_until = time.monotonic() + signed_out_s   # 这段时间里 BOOTH 显示未登录（测登录检查 / 恢复）
         self.checkout_signin = checkout_signin      # 结算页（step1 / step3）跳到 /users/sign_in（pixiv 授权过期）
         self.add_stall_n = add_stall_n              # 前 N 次加购卡 2.5 秒才处理（测卡住重发）
@@ -266,7 +270,8 @@ class MockBooth:
                 assert form.get("authenticity_token") == "CSRF" and form.get("amount_of_customer_payment"), form
                 self.create_forms = getattr(self, "create_forms", []) + [form]
                 self.created += 1
-                self.order_amount = int(form.get("amount_of_customer_payment") or 0)
+                self.order_amount = self.amount() if self.recompute_amount else \
+                    int(form.get("amount_of_customer_payment") or 0)
                 self.cart.clear()
                 if self.card:
                     return await redirect("https://payment.pixiv.net/paypal/advancedCheckout/v2/confirm?token=T")
@@ -314,16 +319,21 @@ class MockBooth:
         「支払う」200ms 后才能点）→ 点了发 POST /api/v1/usages/<id>/payment → 跳到 BOOTH 订单页。"""
         J = lambda st, d: route.fulfill(status=st, content_type="application/json", body=json.dumps(d))   # noqa: E731
         uid = "59ae4b82-a8ef-4b88-af96-55f181db3f01"
+        logged = self.coban_login and time.monotonic() >= self.coban_out_until
         if path == "/api/v1/users/me":
-            return await J(200 if self.coban_login else 401, {"id": 1} if self.coban_login else {"error": "unauthorized"})
+            self.log.append("COBAN-ME")
+            return await J(200 if logged else 401, {"id": 1} if logged else {"error": "unauthorized"})
         if path == "/api/v1/balance":
             return await J(200, {"total": self.coban_balance, "paid": self.coban_balance, "free": 0})
+        if path.startswith("/api/v1/usages/") and m == "GET":
+            return await J(200, {"amount": (self.order_amount or 0) + self.coban_amount_delta, "status": "created",
+                                 "service_name": "booth"})
         if path.startswith("/api/v1/usages/") and m == "POST":
             self.coban_pays += 1
             self.log.append("COBAN-PAY")
             return await J(200, {"ok": True})
         if path == "/clearance":
-            nxt = f"/usages/{uid}" if self.coban_login else "https://accounts.pixiv.net/login?return_to=x"
+            nxt = f"/usages/{uid}" if logged else "https://accounts.pixiv.net/login?return_to=x"
             return await html("<button class='AccountWidget_badgeAnchor__x'></button><button></button>"
                               f"<script>setTimeout(()=>location.replace('{nxt}'),150)</script>")
         if path.startswith("/usages/"):
@@ -397,11 +407,7 @@ async def run_case(name: str, mock: MockBooth, drill: float = 0.0, settle: float
     """settle：拿到第一个结算结果后再观察这么多秒就停止（用于售罄后机器人会继续监控的场景）。"""
     from playwright.async_api import async_playwright
     pw = await async_playwright().start()
-    kw = {}
-    cands = sorted(Path("/opt/pw-browsers").glob("chromium-*/chrome-linux*/chrome"))
-    if cands:
-        kw["executable_path"] = str(cands[-1])
-    browser = await pw.chromium.launch(**kw)
+    browser = await _launch(pw, mock.handle)
     ctx = await browser.new_context()
     await ctx.route("**/*", mock.handle)
 
@@ -454,11 +460,7 @@ async def pay_confirm_unit(error_loads: int = 0, click_mode: str = "pw", expecte
     from booth.checkout import confirm_pixiv_payment
     m = MockBooth(pay_error_loads=error_loads)
     pw = await async_playwright().start()
-    kw = {}
-    cands = sorted(Path("/opt/pw-browsers").glob("chromium-*/chrome-linux*/chrome"))
-    if cands:
-        kw["executable_path"] = str(cands[-1])
-    browser = await pw.chromium.launch(**kw)
+    browser = await _launch(pw, m.handle)
     ctx = await browser.new_context()
     await ctx.route("**/*", m.handle)
     p = await ctx.new_page()
@@ -477,14 +479,30 @@ async def pay_confirm_unit(error_loads: int = 0, click_mode: str = "pw", expecte
     return state == want and m.pay_clicks == 0
 
 
-async def _browser():
-    from playwright.async_api import async_playwright
-    pw = await async_playwright().start()
-    kw = {}
+PROXY = None
+
+
+async def _launch(pw, handler=None):
+    """启动测试浏览器：代理指向本机的 MockProxy（tests/mock_proxy.py）。route 拦不住的「302 之后的导航」
+    也由同一个 mock 处理，没有 handler 时回 404——测试浏览器的任何请求都不会连到真实网站。"""
+    global PROXY
+    from mock_proxy import MockProxy
+    loop = asyncio.get_running_loop()
+    if PROXY is None or PROXY.loop is not loop:
+        PROXY = await MockProxy().start()
+        PROXY.loop = loop
+    PROXY.handler = handler
+    kw = dict(PROXY.launch_kw)
     cands = sorted(Path("/opt/pw-browsers").glob("chromium-*/chrome-linux*/chrome"))
     if cands:
         kw["executable_path"] = str(cands[-1])
-    return pw, await pw.chromium.launch(**kw)
+    return await pw.chromium.launch(**kw)
+
+
+async def _browser(handler=None):
+    from playwright.async_api import async_playwright
+    pw = await async_playwright().start()
+    return pw, await _launch(pw, handler)
 
 
 async def slow_dom_unit() -> tuple[bool, str]:
@@ -857,20 +875,96 @@ def node_units() -> bool:
     worse = [dict(base, origin=dict(base["origin"], spikes=6)), dict(base, origin=dict(base["origin"], errors=3)),
              dict(base, idle={"first_dead": 5}), dict(base, ips=["1.2.x.x#aa", "1.2.x.x#bb"]),
              dict(base, browser={"launchpad_ok": False}), dict(base, origin=dict(base["origin"], p50=200, p95=250)),
-             dict(base, gate={"结算": {"status": 403, "cf": "challenge"}, "blocked": ["结算"]})]
-    ok = s0 == 700 and all(NT.score(w) > s0 for w in worse) and NT.score({"origin": {}}) == 99999
+             dict(base, gate={"店铺": {"status": 403, "cf": "challenge"}, "blocked": ["店铺"]})]
+    co = dict(base, gate={"结算": {"status": 403, "cf": "challenge"}, "店铺": {"status": 200, "cf": None}, "blocked": ["结算"]})
+    ok = s0 == 700 and all(NT.score(w) > s0 for w in worse) and NT.score({"origin": {}}) == 99999 \
+        and NT.score(co) == s0          # 第 14 轮：结算域名对所有非浏览器请求都 403，不扣分
     r = dict(base, score=s0, idle={"rows": {"店铺": [{"gap": 5, "alive": True}, {"gap": 10, "alive": False}]},
                                    "first_dead": 10}, browser={"skipped": "x"})
     txt = "\n".join(NT.summary(r))
     ok = ok and "P50 100" in txt and "5s✔ 10s✘" in txt and "最早 10 秒" in txt and "700 ms" in txt
     p = common.LOG_DIR / "unit-node-results.jsonl"
     p.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in
-                           [dict(base, name="B", score=900), dict(base, name="A", score=1200), dict(base, name="A", score=500)]),
+                           [dict(base, name="B", origin=dict(base["origin"], p50=130)),
+                            dict(base, name="A", origin=dict(base["origin"], p50=140)),
+                            dict(base, name="A", origin=dict(base["origin"], p50=110)),
+                            dict(base, name="A", origin=dict(base["origin"], p50=100))]),
                  encoding="utf-8")
     rk = NT.ranking(p)
     p.unlink(missing_ok=True)
     ia, ib = next(i for i, x in enumerate(rk) if x.strip().startswith("A")), next(i for i, x in enumerate(rk) if x.strip().startswith("B"))
     return ok and ia < ib and any("推荐：A" in x for x in rk) and sum(1 for x in rk if x.strip().startswith("A ")) == 1
+
+
+async def amount_probe_case(recompute: bool, delta: int = 100) -> dict:
+    """probe_amount：提交「确认页金额 + delta」，停在 coban 付款页读要付多少；绝不点「支払う」。"""
+    import probe_amount as PA
+    PA.PAY_WAIT_S = 1.5
+    m = MockBooth(recompute_amount=recompute)
+    m.polls = 99                                   # 测试商品现在就能买
+    pw, br = await _browser(m.handle)
+    try:
+        ctx = await br.new_context()
+        await ctx.route("**/*", m.handle)
+        cfg = make_cfg(payment_type="pixivcoban")
+        asks = []
+
+        async def ask(q):
+            asks.append(q)
+            return ""
+        out = await PA.probe(ctx, {"item": ITEM, "sub": SHOP, "uuid": UUID, "vid": VID, "price": PRICE}, cfg, delta,
+                             ask, page_reps=1, allow_pay=True, seed=1)
+    finally:
+        await br.close()
+        await pw.stop()
+    out["_pays"], out["_asks"], out["_created"] = m.coban_pays, len(asks), m.created
+    print("amount probe", recompute, {k: out.get(k) for k in ("A", "S", "shown", "verdict", "coban_reps", "cleanup")})
+    return out
+
+
+async def lab_stages_case() -> tuple[bool, str]:
+    """probe_lab L10（单段计时）：在模拟网站上跑 3 轮，每段都有耗时，报告里有关键路径估算；结束时购物车是空的、没下单。"""
+    import probe_lab as PL
+    from types import SimpleNamespace
+    m = MockBooth()
+    m.polls = 99
+    pw, br = await _browser(m.handle)
+    try:
+        ctx = await br.new_context()
+        await ctx.route("**/*", m.handle)
+        lab = SimpleNamespace(ctx=ctx, cfg=make_cfg(payment_type="pixivcoban"),
+                              test={"item": ITEM, "sub": SHOP, "uuid": UUID, "vid": VID, "price": PRICE})
+        e = PL.L10Stages(lab)
+        await e.setup()
+        await e.warmup()
+        ts = [dict(await e.trial("seq"), variant="seq") for _ in range(3)]
+        await e.teardown()
+    finally:
+        await br.close()
+        await pw.stop()
+    txt = "\n".join(PL.stage_lines(ts))
+    print(txt)
+    keys = {"加购", "读购物车", "确认页", "令牌", "coban接口", "移出购物车"}
+    ok = (all(t.get("ok") and keys <= set(t["stages"]) for t in ts) and "关键路径估算" in txt
+          and m.created == 0 and not m.cart and all(t.get("amount") == PRICE + SHIPPING for t in ts))
+    return ok, txt
+
+
+def amount_verdict_unit() -> bool:
+    import probe_amount as PA
+    V = PA.amount_verdict
+    return (V(1500, 1600, [1500])[0] == "recomputed" and V(1500, 1600, [1600, 1600])[0] == "trusted"
+            and V(1500, 1600, [1500, 1600])[0] == "unclear" and V(1500, 1500, [1500])[0] == "unclear"
+            and V(None, 1600, [1600])[0] == "unclear" and V(1500, 1600, [])[0] == "unclear")
+
+
+def coban_auth_unit() -> bool:
+    """coban 授权：users/me 状态码判定；auth-checks.jsonl 算授权保持时长（只算真的过期了的段）。"""
+    V = botmod.coban_auth_verdict
+    rows = [{"ts": 0, "coban": True}, {"ts": 3600, "coban": True}, {"ts": 7200, "coban": False},
+            {"ts": 8000, "coban": True}, {"ts": 9000, "coban": None}, {"ts": 30000, "coban": True}]
+    return (V(200)[0] is True and V(401)[0] is False and V(403)[0] is False and V(0)[0] is None and V(500)[0] is None
+            and botmod.auth_lifetimes(rows, "coban") == [1.0])
 
 
 def timeline_resave_unit() -> bool:
@@ -1072,11 +1166,23 @@ async def main() -> None:
 
     t_s = time.time() - 1
     m = MockBooth(coban_login=False)
+    botmod.Bot.COBAN_WAIT_S = 4.0            # 预检等你登录 coban 的时间（正式 600 秒）；等不到也继续运行
     st = await run_case("[http] coban：没登录", m, dry_run=False, coban_auto_pay=True, watch=2.5, **H)
     S = tl_steps(t_s)
     checks.append(("[http] coban 没登录：预检就报出来；下单后跳 pixiv 登录时单独打点、不会点任何东西",
                    st == NEED_COBAN and m.bot.coban_state.get("me") == 401 and m.coban_pays == 0
                    and has(S, "coban：需要登录")))
+
+    m = MockBooth(coban_out_s=4.0)
+    t0, t_s = time.monotonic(), time.time() - 1
+    st = await run_case("[http] 启动时 coban 授权失效 → 提醒 + 打开 coban 页 → 登录后自动继续", m, dry_run=False,
+                        coban_auto_pay=True, watch=2.5, **H)
+    S = tl_steps(t_s)
+    checks.append(("[http] 预检发现 coban 没登录：打开 coban 页、提醒、等你登录 → 恢复后照常下单，付款页不再跳登录",
+                   st == NEED_COBAN and m.created == 1 and m.bot.coban_state.get("me") == 200
+                   and time.monotonic() - t0 > 4.0 and not has(S, "coban：需要登录")
+                   and m.bot.coban_login_tab is None))
+    botmod.Bot.COBAN_WAIT_S = 600.0
 
     m = MockBooth(signed_out_s=4.0)
     t0 = time.monotonic()
@@ -1249,7 +1355,20 @@ async def main() -> None:
     checks.append(("coban：付款页判断（等待/可点/金额不符/余额不够/读不到）、余额解析、token 打码、程序/人/支付分段", coban_units()))
     checks.append(("结算登录页（/users/sign_in、pixiv 授权、账号选择）都识别为「需要重新登录」", signin_classify_unit()))
     checks.append(("coban 看门狗：过渡页 / 付款页卡住超时刷新一次（默认 3 秒）；每步一次；点过 / 可点后不刷新", coban_watchdog_unit()))
-    checks.append(("节点测速：评分、汇总、排行（每个节点取最近 3 次的中位数、推荐第一名）", node_units()))
+    checks.append(("节点测速：评分、汇总、排行（每个节点取最近 3 次的中位数、推荐第一名；结算域名 403 不扣分）", node_units()))
+    checks.append(("coban 授权：状态码判定 + 从检查记录估算授权保持时长", coban_auth_unit()))
+    checks.append(("运费估错实验：金额判定（付款页是正确金额 / 提交的金额 / 看不出来）", amount_verdict_unit()))
+    ok10, _ = await lab_stages_case()
+    checks.append(("probe_lab L10 单段计时：各段分开计时、报告关键路径估算；不下单、结束时购物车为空", ok10))
+    o1 = await amount_probe_case(recompute=False)
+    checks.append(("运费估错实验（服务器照抄提交金额）：判为 trusted，付款页金额不对 → 不问要不要付、不点支払う、带回 coban 首页",
+                   o1.get("verdict") == "trusted" and o1.get("S") == o1.get("A", 0) + 100 and o1["_pays"] == 0
+                   and o1["_asks"] == 1 and o1["_created"] == 1 and "coban 首页" in (o1.get("cleanup") or "")
+                   and (o1.get("coban_reps") or {}).get("p50", {}).get("goto") is not None))
+    o2 = await amount_probe_case(recompute=True)
+    checks.append(("运费估错实验（服务器重新算金额）：判为 recomputed；--allow-pay 时只问你、程序自己不点（模拟你输入回车但没点 → 没有付款）",
+                   o2.get("verdict") == "recomputed" and o2["_pays"] == 0 and o2["_asks"] == 2
+                   and o2.get("shown") and o2["shown"][0] == o2.get("A")))
     checks.append(("时间线补记支付结果后覆盖同一个文件", timeline_resave_unit()))
     checks.append(("放货报告：只认同一商品的 /variations 保存；最后完成的并行步骤；支付完成节点", release_item_unit()))
     checks.append(("L9 归属实验：按最后停留的页面给出结论（作废 / 可能超卖 / 不明确）", race_unit()))

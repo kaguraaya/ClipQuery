@@ -261,9 +261,15 @@ async def main() -> None:
     cands = sorted(Path("/opt/pw-browsers").glob("chromium-*/chrome-linux*/chrome"))
     if cands:
         kw["executable_path"] = str(cands[-1])
+    mock = Mock()
+    import sys as _s
+    _s.path.insert(0, str(Path(__file__).resolve().parent))
+    from mock_proxy import MockProxy          # 302 之后的导航也留在本机（见 tests/mock_proxy.py）
+    px = await MockProxy().start()
+    px.handler = mock.handle
+    kw.update(px.launch_kw)
     browser = await pw.chromium.launch(**kw)
     ctx = await browser.new_context()
-    mock = Mock()
     await ctx.route("**/*", mock.handle)
 
     print(f"模拟延迟（秒）：{LAT}；Cookie 同步 {a.cookie_ms:.0f}ms；每组 {a.n} 次（三组交替运行）")

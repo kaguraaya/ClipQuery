@@ -18,6 +18,8 @@
                            收到请求），读页面上的金额核对，再点页面上的取消；比较 normal（现状）和 spec（预算字段）
                          --lock-mode 3ds：点确认进入 3D 验证（**每次都要在手机 App 里取消**；PayPal 取消后可能在同一笔订单上
                            再弹一次），比较点击方式 / 前台标签页
+  L10 单段计时          测试商品：加购 / 读购物车 / 确认页 / 令牌 / coban 接口 / 移出，一段一段分开测（不重叠、不下单），
+                         报告每段 P50 / P90 和按并行估算的关键路径（第 14 轮：看哪一段最值得优化）
   L8 连接空闲多久会断    结算 / 店铺 / pixiv 支付 / PayPal 四个域名：空闲 3~40 秒后第一个请求是否要新建连接（只读），
                          用来定保活间隔
 
@@ -943,7 +945,99 @@ def restore_note(o: dict, ever_none: bool) -> str:
     return f"（之前没货，取消后 {ms}ms 恢复有货）"
 
 
-ALL_EXPS = [L1Monitor, L2Conn, L3Rtt, L4Token, L5Drill, L6Prep, L7Lock, L8Idle, L9LockPoint]
+class L10Stages(Exp):
+    """第 14 轮：每一段单独计时（一段做完、停 0.2 秒再做下一段，互不重叠），看清每一段本身要多久。
+    正式流程里「确认页 ∥ 令牌 ∥ 读购物车」是并行的，所以关键路径 ≈ 加购 + max(确认页, 令牌, 读购物车) + 提交；
+    这里分开测，是为了知道哪一段最值得优化（控制变量：同一个标签页、同一件商品、每轮同样的顺序和间隔）。"""
+    id, title, needs = "L10", "单段计时：加购 / 读购物车 / 确认页 / 令牌 / coban 接口 / 移出，各段分开测（测试商品，不下单）", "test"
+    unit = "ms（加购 + 确认页，两段相加；各段明细见下面）"
+    gap = 1.0
+    timeout = 60.0
+
+    def default_variants(self):
+        return ["seq"]
+
+    async def setup(self):
+        t = self.lab.test
+        self.shop = await self.open(f"https://{t['sub']}.booth.pm/items/{t['item']}")
+        self.csrf = await self.shop.evaluate("() => document.querySelector('meta[name=csrf-token]')?.content")
+        self.lp = await self.open(launchpad=True)
+        await warm_recaptcha(self.lp)
+        await self.shop.evaluate(JS_CART_REMOVE, {"vid": t["vid"]})
+        cj = (await fetch_json(self.shop, "/cart.json")).get("data") or {}
+        others = [ci.get("variation", {}).get("id") for cc in cj.get("carts", [])
+                  if (cc.get("shop") or {}).get("subdomain") == t["sub"] for ci in cc.get("cart_items", [])]
+        if others:
+            raise Skip(f"测试商品那家店的购物车里还有其它商品 {others}，请先清空")
+        self.coban = None
+        if self.lab.cfg.payment_type == "pixivcoban":
+            try:
+                self.coban = await self.open("https://coban.pixiv.net/")
+            except Exception as e:
+                log(f"L10：coban 页打不开，不测 coban 接口 {e!r}"[:100], tag="lab")
+
+    async def warmup(self):
+        await self.trial("seq")
+
+    async def trial(self, v):
+        t, cfg = self.lab.test, self.lab.cfg
+        st: dict = {}
+
+        async def timed(name, coro):
+            t0 = time.perf_counter()
+            try:
+                return await coro
+            finally:
+                st[name] = round((time.perf_counter() - t0) * 1000)
+                await asyncio.sleep(0.2)
+        added = False
+        try:
+            r = await timed("加购", self.shop.evaluate(JS_CART_ADD, {"vid": t["vid"], "manual": True}))
+            if not (200 <= (r.get("status") or 0) < 400):
+                return {"ok": False, "err": f"加购 {r.get('status')}", "stages": st}
+            added = True
+            ens = await timed("读购物车", self.shop.evaluate(JS_CART_ENSURE, {"expected": {str(t["vid"]): 1}}))
+            p = await timed("确认页", fast_prepare(self.lp, t["uuid"], cfg.payment_type, self.csrf, max_tries=1,
+                                                   token_mode="none"))
+            tok = await timed("令牌", recaptcha_token(self.lp))
+            if self.coban and not self.coban.is_closed():
+                await timed("coban接口", self.coban.evaluate(
+                    "() => fetch('/api/v1/users/me', {credentials: 'include', cache: 'no-store'})"
+                    ".then(r => r.status).catch(() => 0)"))
+            await timed("移出购物车", self.shop.evaluate(JS_CART_REMOVE, {"vid": t["vid"]}))
+            added = False
+        finally:
+            if added:
+                try:
+                    await self.shop.evaluate(JS_CART_REMOVE, {"vid": t["vid"]})
+                except Exception:
+                    pass
+        ok = bool(p.get("ok") and p.get("amount") is not None and tok.get("ok") and cart_verdict(ens, {str(t["vid"]): 1}) == "ok")
+        return {"ms": st.get("加购", 0) + st.get("确认页", 0), "ok": ok, "stages": st, "amount": p.get("amount"),
+                "err": None if ok else f"确认页 {p.get('err')} / 令牌 {tok.get('err')} / 购物车 {cart_verdict(ens, {str(t['vid']): 1})}"}
+
+
+def stage_lines(ts: list[dict]) -> list[str]:
+    """L10：每一段的 P50 / P90 / 最大，以及按正式流程（并行）估算的关键路径。"""
+    by: dict = {}
+    for t in ts:
+        if t.get("ok"):
+            for k, x in (t.get("stages") or {}).items():
+                by.setdefault(k, []).append(x)
+    if not by:
+        return ["  （没有成功的轮次）"]
+    out = ["  各段单独耗时（ms）：  段          P50    P90    最大   次数"]
+    for k, xs in by.items():
+        out.append(f"    {k:10} {round(statistics.median(xs)):>6} {round(PD.pct(xs, 0.9)):>6} {max(xs):>6} {len(xs):>6}")
+    m = {k: statistics.median(xs) for k, xs in by.items()}
+    par = max(m.get("确认页", 0), m.get("令牌", 0), m.get("读购物车", 0))
+    slow = max(("确认页", "令牌", "读购物车"), key=lambda k: m.get(k, 0))
+    out.append(f"  关键路径估算（正式流程三段并行）：加购 {round(m.get('加购', 0))} + 并行段里最慢的「{slow}」{round(par)}"
+               f" = {round(m.get('加购', 0) + par)} ms，之后是提交（服务器约 700ms）和 coban 付款页（约 1s）")
+    return out
+
+
+ALL_EXPS = [L1Monitor, L2Conn, L3Rtt, L4Token, L5Drill, L6Prep, L7Lock, L8Idle, L9LockPoint, L10Stages]
 
 
 # ============================================================================ 运行
@@ -1077,7 +1171,7 @@ class Lab:
             await pw.stop()
 
     def estimate(self, exps) -> float:
-        per = {"L1": 0.6, "L2": 0.8, "L3": 0.8, "L4": 8.0, "L5": 6.0, "L6": 4.0, "L7": 30.0, "L8": 20.0, "L9": 60.0}
+        per = {"L1": 0.6, "L2": 0.8, "L3": 0.8, "L4": 8.0, "L5": 6.0, "L6": 4.0, "L7": 30.0, "L8": 20.0, "L9": 60.0, "L10": 5.0}
         tot = 0.0
         for e in exps:
             blocks = len(e.only_blocks) if e.only_blocks else self.args.blocks
@@ -1283,6 +1377,8 @@ def analyze(trials: list[dict], exps: list[Exp]) -> tuple[list[str], dict]:
             L += spec_lines(ts)
         if e.id == "L8":
             L += idle_lines(ts)
+        if e.id == "L10":
+            L += stage_lines(ts)
         summ["exps"][e.id] = {"variants": es, "pairs": pairs_out}
     L += ["", "===== 速度合集（P50 / P95，ms）====="]
     for eid, v, p50, p95, ok, n in collection:

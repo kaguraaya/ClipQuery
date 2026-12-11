@@ -335,6 +335,11 @@ run.bat probe_egress --label tun-节点1 --browser
 #     确认页输 L 再回车 = 加测 10 分钟长时间稳定性。测完打印所有节点的排行（logs/node-results.jsonl）
 run.bat node_test
 
+#     结算域名的「普通 HTTP 403」只作参考：BOOTH 对所有非浏览器请求都这样，和节点无关（程序会改走浏览器结算）
+# 9c) 运费估错实验（第 14 轮）：提交时金额故意多写 delta 円，停在付款页读服务器实际要收多少，判断「预算字段」路线
+#     估运费是否安全。程序不会点付款；付款页金额不对时绝不付款。--page-reps N 顺便测 coban 付款页几种打开方式的速度
+run.bat probe_amount <测试商品ID> --delta 100 --page-reps 4 --payment pixivcoban
+
 # 10) 运费体检（需要 Chrome 已登录）：同一家店现在有货的商品，加购到确认页读金额（不提交），算出运费后自动移出购物车。
 #     购物车里有这家店的东西时不会动它。报告：logs/shipping-*.json，并给出 max_extra_yen 建议
 run.bat probe_shipping <商品ID1> <商品ID2>
@@ -358,6 +363,8 @@ run.bat probe_lab --target-item <同上> --test-item <测试商品ID> --payment 
 run.bat probe_lab --target-item <同上> --test-item <测试商品ID> --payment ucc --only L7 --lock-mode 3ds --lock-reps 2
 # 第 1 轮的只读项目
 run.bat probe_lab --target-item <同上> --only L1 L2 L3 L4 L6
+# 单段计时（第 14 轮，不下单）：加购 / 读购物车 / 确认页 / 令牌 / coban 接口 / 移出，每段分开测，报告关键路径估算
+run.bat probe_lab --target-item <同上> --test-item <测试商品ID> --payment pixivcoban --only L10 --blocks 2 --reps 8
 ```
 
 - 每个项目开始前都重新打开自己的页面、做同样的预热，不会吃到前一个项目的预热；

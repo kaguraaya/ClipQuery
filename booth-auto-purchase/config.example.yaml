@@ -144,6 +144,11 @@ checkout:
   # 等待开售期间每隔多少分钟检查一次 BOOTH 结算登录（pixiv 授权隔一段时间就要重新点一次「Sign in by pixiv」）。
   # 失效时大声提醒、打开登录页，你登录后自动恢复，不用重启。0 = 只在启动预检时检查。
   login_check_minutes: 10
+  # coban 授权（第 14 轮）：coban 的登录隔一段时间会失效，失效后付款时要先跳 pixiv「本人確認」再回来。
+  # 启动预检会查一次（失效就提醒、打开 coban 页等你登录，不用重启）；等待开售期间每隔这么多分钟在预开的 coban 页里
+  # 读一次 users/me（和你自己开着 coban 页一样，顺便保活）；开售前约 4 分钟再查最后一次。0 = 只在预检时查。
+  # 每次检查的结果记在 logs/auth-checks.jsonl（只有时间和真假），多跑几次就能看出授权一般能保持多久。
+  coban_ping_minutes: 5
   # 单件抢购时确认页怎么取：true（默认，现状）= HTTP 引擎在加购完成后取；false = 浏览器起跳页里提前取（early_confirm_ms）。
   # 第 3 轮 4 次真实放货走的都是 HTTP：加购发出 → 可以提交 P50 约 1.1s；L5 里浏览器提前取 P50 567ms（不同时间、不是逐轮对比）。
   # 第 4 轮放货测试时交替用 run.bat bot --route http / --route early，release_report 会按路线分开汇总，再决定默认值。

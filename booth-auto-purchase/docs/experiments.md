@@ -246,6 +246,28 @@ run.bat bot --live
 #    完成后：run.bat release_report --timeline logs\timeline-<这一单>.json
 ```
 
+## 3g. 第 7 轮（第 14 轮更新）：coban 授权、运费估错、单段计时
+
+```
+# 0. 每次测试前：Chrome 里 booth.pm 右上角是头像；coban.pixiv.net 打开能看到余额。
+#    程序启动时两个都会查：过期就响铃、推送、打开登录页，你点完程序自动继续（不用重启）。
+#    coban 点「ログイン」后如果出现「本人確認 / 続ける」就点一下。程序不会替你点登录。
+#    这次如果你抓 coban 授权的包：从打开 coban.pixiv.net 开始，到回到 coban 首页看到余额为止（抓完关掉 Reqable 的系统代理）
+
+# 1. 运费估错（只用便宜的测试商品，coban 余额要够）：提交时金额多写 100 円，停在 coban 付款页读要付多少，不付款
+run.bat probe_amount <测试商品ID> --delta 100 --page-reps 4 --payment pixivcoban
+#    结论是「服务器重新算了金额」时，再跑一次加 --allow-pay：付款页金额正确的前提下，由你自己点「支払う」，
+#    看订单能不能正常完成（会真实扣款；金额不对时程序根本不会问你）
+run.bat probe_amount <测试商品ID> --delta 100 --allow-pay --payment pixivcoban
+#    想同时看银行卡：--payment ucc（停在 pixiv 支付页，程序会点页面上的取消）
+
+# 2. 单段计时（不下单）：加购 / 读购物车 / 确认页 / 令牌 / coban 接口 / 移出，每段分开测，报告关键路径估算
+run.bat probe_lab --target-item <目标店铺里售罄的商品> --test-item <有货的便宜商品> --payment pixivcoban --only L10 --blocks 2 --reps 8
+
+# 3. 节点：只需要把前两三名各再测 1~2 次（结算 403 已经不扣分，旧记录排行时自动重算）
+node_test_windows.bat
+```
+
 ## 4. 之后的路线
 
 1. ~~A、B 第 1 轮~~（2026-12-08 已完成）：提前取确认页 30+90 改为默认；S6~S8 拆清；找到连接冷热问题并修复；

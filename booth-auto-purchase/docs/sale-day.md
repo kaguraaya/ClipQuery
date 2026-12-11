@@ -22,6 +22,8 @@
 
 **coban 必须提前登录**：在开售用的 Chrome 里打开 https://coban.pixiv.net/ 确认已登录。程序预检时会检查登录和余额，
 没登录 / 余额不够会大声提醒（第 4 轮第 1 次 coban 没登录：下单后跳 pixiv 登录 / 授权再回来，多花了 38 秒）。
+第 14 轮起：coban 授权失效时程序会打开 coban 页等你登录（点「ログイン」，出现「本人確認 / 続ける」就点），恢复后自动继续；
+等待开售期间每 5 分钟（`coban_ping_minutes`）在预开的 coban 页读一次登录状态（顺便保活），开售前约 4 分钟再查最后一次。
 登录能保持多久还没测出来，开售前 30 分钟再看一眼。
 
 coban 付款页的「支払う」默认**你自己点**：下单后程序把 coban 页切到前台、响铃、推送，「支払う」能点的那一刻会写进日志。
@@ -136,7 +138,8 @@ ABAC 的数据（每次 24 轮，空闲后第一个请求）：
      （BOOTH 结算页如果出现「Sign in by pixiv」就点一下、选账号；程序启动时也会查）
   3. run.bat probe_checkout（走到确认页，不提交）→ 看到金额就 OK
   4. config.yaml：window 写日本时间 +09:00；items 4 件；payment_type: pixivcoban
-  5. start_windows.bat 选 1（或 run.bat bot --live），启动日志里确认 dry_run=False→ 看启动日志里打印的「开售当天的安排」，时间对得上就不用管了
+  5. 不要开 Reqable（或其它抓包软件）的系统代理：它卡住时整台电脑会断网（第 6 轮上传日志时就是这样）
+  6. start_windows.bat 选 1（或 run.bat bot --live），启动日志里确认 dry_run=False、BOOTH 登录 ✔、coban 已登录 ✔ → 看启动日志里打印的「开售当天的安排」，时间对得上就不用管了
 开售：发现有货 → 自动加购 / 结算 / 提交 → coban 页切到前台 + 响铃 + 推送 → 你点确认付款
 结束后：把 logs/ 里的时间线和对话记录发给我
 ```

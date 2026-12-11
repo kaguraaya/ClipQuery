@@ -179,8 +179,10 @@ async def test_idle(proxy, shop_url) -> dict:
 
 # ------------------------------------------------------------------ F 普通 HTTP 请求会不会被 Cloudflare 拦
 async def test_gate(proxy, shop_url: str) -> dict:
-    """用普通 HTTP 客户端（不是浏览器）访问结算域名和店铺页：403 + cf-mitigated=challenge = 这个出口 IP 在 Cloudflare
-    眼里分数不高，程序的 HTTP 结算会被拦、退回浏览器（第 12 轮就是这样）；浏览器那边开售时也更容易弹验证。"""
+    """用普通 HTTP 客户端（不是浏览器）访问结算域名和店铺页。只作参考，不计入评分（第 14 轮）：
+    2026-12 起 BOOTH 对结算域名 checkout.booth.pm 的「非浏览器」请求一律返回 403 + cf-mitigated=challenge
+    （你的日本节点和我这边的美国机房结果一样，和节点无关；你手动用浏览器抓包时没有 403，因为浏览器能过 Cloudflare 的检查）。
+    程序在预检时发现这一点会自动改用浏览器结算。店铺页（xxx.booth.pm）的普通请求目前仍是 200。"""
     out = {}
     async with client(proxy) as c:
         for k, u in (("结算", "https://checkout.booth.pm/robots.txt"), ("店铺", shop_url)):
@@ -282,8 +284,9 @@ def score(r: dict) -> int:
         s += 300          # 5 秒保活之间也可能被断
     if len(set(r.get("ips") or [])) > 1:
         s += 100
-    if (r.get("gate") or {}).get("blocked"):
-        s += 200          # 这个 IP 的普通请求被 Cloudflare 拦：HTTP 结算用不了，浏览器也更容易弹验证
+    g = r.get("gate") or {}
+    if (g.get("店铺") or {}).get("status") in (403, 503) or (g.get("店铺") or {}).get("cf"):
+        s += 200          # 店铺页的普通请求也被拦（监控要靠它）才扣分；结算域名对所有非浏览器请求都 403，不扣分
     tok = ((r.get("browser") or {}).get("token") or {}).get("p50")
     if tok:
         s += 0.5 * tok    # 令牌和确认页并行，只算一半
@@ -308,7 +311,8 @@ def summary(r: dict) -> list[str]:
     if g:
         L.append("  普通 HTTP 请求（非浏览器）：" + "，".join(f"{k} {v['status']}{' ' + v['cf'] if v.get('cf') else ''}"
                                                    for k, v in g.items() if k != "blocked")
-                 + ("  ✘ 被 Cloudflare 拦（这个出口 IP 分数不高，HTTP 结算会退回浏览器）" if g.get("blocked") else "  ✔"))
+                 + ("  （结算 403 是 BOOTH 对所有非浏览器请求的规定，和节点无关，不扣分；程序会改走浏览器结算）"
+                    if g.get("blocked") == ["结算"] else "  ✘ 店铺页也被拦：监控会受影响" if g.get("blocked") else "  ✔"))
     nc = r.get("new_conn") or {}
     if nc:
         slow = sorted(((v["first"].get("p50") or 0, k) for k, v in nc.items()), reverse=True)[:3]
@@ -351,26 +355,26 @@ def ranking(path: Path) -> list[str]:
     rows = []
     for name, ds in runs.items():
         d = dict(ds[-1])
-        last3 = [x.get("score", 99999) for x in ds[-3:]]
+        last3 = [score(x) if x.get("origin") else x.get("score", 99999) for x in ds[-3:]]   # 按现在的评分规则重算
         d["rank_score"], d["n_runs"] = round(statistics.median(last3)), len(ds)
         d["spread"] = (max(last3) - min(last3)) if len(last3) > 1 else None
         rows.append(d)
     rows.sort(key=lambda d: d["rank_score"])
     L = ["===== 所有测过的节点（综合 = 最近 3 次的中位数，越小越好；其它列是最近一次）=====",
-         f"  {'节点':<24}{'综合':>7}{'次数':>5}{'BOOTH P50':>10}{'P95':>6}{'尖刺':>5}{'失败':>5}{'最早断开':>8}{'IP':>4}{'HTTP':>6}{'令牌':>6}  时间"]
+         f"  {'节点':<24}{'综合':>7}{'次数':>5}{'BOOTH P50':>10}{'P95':>6}{'尖刺':>5}{'失败':>5}{'最早断开':>8}{'IP':>4}{'店铺HTTP':>6}{'令牌':>6}  时间"]
     for d in rows:
         o = d.get("origin") or {}
         fd = (d.get("idle") or {}).get("first_dead")
         tok = ((d.get("browser") or {}).get("token") or {}).get("p50")
         gate = (d.get("gate") or {})
-        http = "-" if not gate else ("拦" if gate.get("blocked") else "✔")
+        http = "-" if not gate else ("拦" if "店铺" in (gate.get("blocked") or []) else "✔")
         L.append(f"  {d['name'][:22]:<24}{d['rank_score']:>7}{d['n_runs']:>5}{o.get('p50', '-'):>10}{o.get('p95', '-'):>6}"
                  f"{o.get('spikes', '-'):>5}{o.get('errors', '-'):>5}{(str(fd) + 's') if fd else '无':>8}"
                  f"{len(set(d.get('ips') or [])):>4}{http:>6}{tok if tok else '-':>6}  {d.get('time', '')}")
     gated = [d for d in rows if d.get("gate")]
     if len(gated) >= 2 and all(d["gate"].get("blocked") for d in gated):
-        L.append("  （所有节点的普通 HTTP 请求都被 Cloudflare 拦 → 是 BOOTH 那边收紧了，不是节点的问题；"
-                 "程序会自动改走浏览器结算，第 4 轮两条路线速度差不多）")
+        L.append("  （所有节点访问结算域名的普通 HTTP 请求都是 403 → 是 BOOTH 那边对非浏览器请求收紧了，不是节点的问题；"
+                 "程序会自动改走浏览器结算）")
     if rows:
         top = rows[0]
         L.append(f"  → 推荐：{top['name']}（开售当天固定它，不要开自动选节点）")
@@ -398,7 +402,8 @@ async def run_suite(name: str, proxy, item: int, shop: str | None, cdp: str | No
     r["new_conn"] = await test_new_conn(proxy, hosts_for(shop))
     r["gate"] = await test_gate(proxy, origin_url.replace(".json", ""))
     log(f"F 普通 HTTP 请求：结算 {r['gate']['结算']['status']} / 店铺 {r['gate']['店铺']['status']}"
-        + (f"  ✘ 被 Cloudflare 拦：{r['gate']['blocked']}" if r["gate"]["blocked"] else "  ✔ 没被拦"), tag="node")
+        + ("（结算 403 = BOOTH 对非浏览器请求的规定，和节点无关，只作参考）" if r["gate"]["blocked"] == ["结算"]
+           else f"  ✘ 被拦：{r['gate']['blocked']}" if r["gate"]["blocked"] else "  ✔ 没被拦"), tag="node")
     log("B 延时 / 波动（100 次）+ C 空闲断连（最长 60 秒）+ 浏览器令牌，同时进行，约 70 秒 …", tag="node")
     jobs = [test_origin(proxy, origin_url), test_edge(proxy), test_idle(proxy, origin_url)]
     if cdp:
