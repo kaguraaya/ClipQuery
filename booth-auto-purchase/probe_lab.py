@@ -50,7 +50,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 import httpx
 
 import probe_drill as PD
-from booth.checkout import (LOCKED, CheckoutResult, cart_verdict, fast_prepare, open_launchpad_page, pairs_diff,
+from booth.checkout import (LOCKED, NEED_COBAN, CheckoutResult, cart_verdict, fast_prepare, open_launchpad_page, pairs_diff,
                             recaptcha_token, run_checkout, spec_pairs, start_early_probes, step3_fields, warm_recaptcha,
                             early_hit_ok, set_premint)
 from booth.common import (JS_CART_ADD, JS_CART_ENSURE, JS_CART_REMOVE, LOG_DIR, connect, fetch_json, load_config, log,
@@ -486,14 +486,20 @@ class L7Lock(Exp):
         return self.lab.args.lock_mode == "page"
 
     @property
+    def coban(self) -> bool:
+        return self.lab.cfg.payment_type == "pixivcoban"
+
+    @property
     def title(self):
+        if self.page_mode and self.coban:
+            return "真实提交到 coban 付款页、等到「支払う」可点（测试商品，不点 = 不付款，付款单 15 分钟后自动失效）"
         if self.page_mode:
             return "真实提交到 pixiv 支付页（测试商品，不点确认 = 不触发 3D 验证、App 不会收到请求）"
         return "真实走到 3D 验证页：提交 → pixiv 确认 → 3D 验证页（测试商品，每次要在 App 里取消）"
 
     @property
     def unit(self):
-        end = "pixiv 支付页按钮可点" if self.page_mode else "3D 验证页"
+        end = ("coban「支払う」可点" if self.coban else "pixiv 支付页按钮可点") if self.page_mode else "3D 验证页"
         return f"ms（加购请求发出 → {end}，越小越好）"
 
     def default_variants(self):
@@ -509,11 +515,16 @@ class L7Lock(Exp):
         self.bm = botmod
         self.pay = self.paypal = None
         try:                       # 和正式流程一样预热支付页资源 + PayPal 连接，并且一直保活（失败不影响试验）
+            if self.coban:         # coban：和正式流程一样预开 coban 首页（缓存它的脚本、建好连接）
+                self.pay = await self.open("https://coban.pixiv.net/")
+                raise StopIteration
             self.pay = await self.open()
             await self.pay.goto("https://payment.pixiv.net/robots.txt", wait_until="domcontentloaded", timeout=15000)
             self.paypal = await self.open()
             await self.paypal.goto(botmod.PAYPAL_PREWARM_URL, wait_until="domcontentloaded", timeout=15000)
             await self.warm_tick()
+        except StopIteration:
+            pass
         except Exception as e:
             log(f"L7：预热支付页资源失败（不影响试验）{e!r}"[:120], tag="lab")
         self.template = None
@@ -528,6 +539,12 @@ class L7Lock(Exp):
 
     async def warm_tick(self):
         jobs = []
+        if self.coban:
+            if self.pay and not self.pay.is_closed():
+                jobs.append(self.pay.evaluate("() => fetch('/api/v1/users/me', {credentials: 'include', cache: 'no-store'})"
+                                              ".then(r => r.status).catch(() => 0)"))
+            await asyncio.gather(*jobs, return_exceptions=True)
+            return
         if self.pay and not self.pay.is_closed():
             jobs.append(self.pay.evaluate(self.bm.JS_PAY_PREWARM, {"urls": self.bm.PAY_PREWARM_URLS,
                                                                     "frames": self.bm.PAY_PREWARM_FRAMES}))
@@ -555,7 +572,7 @@ class L7Lock(Exp):
     async def trial(self, v):
         if self.page_mode:
             ans = (await asyncio.to_thread(
-                input, f"\n[L7] 即将真实提交一次订单（做法 {v}），停在 pixiv 支付页不点确认、App 不会收到请求。"
+                input, f"\n[L7] 即将真实提交一次订单（做法 {v}），停在{'coban 付款页不点「支払う」（不付款）' if self.coban else ' pixiv 支付页不点确认、App 不会收到请求'}。"
                        f"按回车开始，输入 s 跳过：")).strip().lower()
         else:
             ans = (await asyncio.to_thread(
@@ -650,6 +667,16 @@ class L7Lock(Exp):
             if not live:
                 await self.shop.evaluate(JS_CART_REMOVE, {"vid": t["vid"]})
         T = res.timings or {}
+        coban_info = None
+        if live and self.page_mode and res.status == NEED_COBAN:
+            # coban：等到「支払う」可点为止（不点），记成 pay_ready；读页面上的金额核对
+            from probe_amount import wait_ready
+            from booth.checkout import coban_usage_info, coban_verdict
+            if await wait_ready(lp, 20):
+                T["pay_ready"] = round((time.perf_counter() - (res.t0 or t_add0)) * 1000)
+            coban_info = await coban_usage_info(lp)
+            cv, cmsg = coban_verdict(coban_info, res.amount)
+            res.pay_info = {"amounts": [coban_info.get("amount")], "verdict": cv, "ctx": [coban_info.get("ctx") or ""]}
         off = ((res.t0 or t_add0) - t_add0) * 1000
         if pm_age is not None:          # 令牌年龄算到「提交发出」那一刻
             sent = T.get("create_sent")
@@ -659,7 +686,8 @@ class L7Lock(Exp):
         def at(k):
             return None if T.get(k) is None else round(T[k] + off)
         seg = {}
-        pts = [("加购发出", 0), ("提交发出", at("create_sent")), ("pixiv 页开始返回", at("create_commit")),
+        pts = [("加购发出", 0), ("提交发出", at("create_sent")),
+               ("coban 页开始返回" if coban_info is not None else "pixiv 页开始返回", at("create_commit")),
                ("按钮可点", at("pay_ready")), ("点击发出", at("pay_click")), ("3D 验证页", at("pay_locked"))]
         prev = None
         for name, x in pts:
@@ -687,7 +715,13 @@ class L7Lock(Exp):
         log(f"L7 {v}: {res.status} {seg} 金额核对 {info.get('verdict')} {info.get('amounts')}"
             + (f" 核对字段 {'一致 ✔' if out.get('spec_match') else '不一致 ✘ ' + str(out.get('spec_diff'))}"
                if spec and live else ""), tag="lab")
-        if live and self.page_mode:
+        if live and self.page_mode and coban_info is not None:
+            try:
+                await lp.goto("https://coban.pixiv.net/", wait_until="domcontentloaded", timeout=20000)
+            except Exception:
+                pass
+            out["cancel"] = "coban 付款单没有付款（标签页已带回 coban 首页），15 分钟后自动失效"
+        elif live and self.page_mode:
             out["cancel"] = await self.cancel_order(lp, info)
             if self.observer:
                 obs["取消后"] = await self.observer(until_avail=True)
@@ -1122,7 +1156,8 @@ class Lab:
                     continue
                 exps.append(e)
             if not exps:
-                log("没有可以跑的项目", tag="lab")
+                log(f"没有可以跑的项目：--only {' '.join(a.only) or '(全部)'}；可选 {[c.id for c in ALL_EXPS]}。"
+                    "L5 / L7 / L9 / L10 需要 --test-item（有货的测试商品），L7 还要 --lock-reps ≥ 1", tag="lab")
                 return
             base_order = exps[:]
             self.rnd.shuffle(base_order)
@@ -1132,8 +1167,12 @@ class Lab:
             if any(e.id == "L7" for e in exps):
                 n7 = a.lock_reps * len(exps[[e.id for e in exps].index('L7')].variants)
                 if a.lock_mode == "page":
-                    log(f"⚠ L7 会真实提交 {n7} 笔订单，停在 pixiv 支付页不点确认（App 不会收到请求），"
-                        f"程序会试着点页面上的取消；没付款的订单不会扣款", tag="lab")
+                    if cfg.payment_type == "pixivcoban":
+                        log(f"⚠ L7 会真实提交 {n7} 笔订单，停在 coban 付款页不点「支払う」（不付款），"
+                            f"付款单 15 分钟后自动失效。第一笔之后请到 BOOTH 订单列表看一下有没有留下「未付款」的订单", tag="lab")
+                    else:
+                        log(f"⚠ L7 会真实提交 {n7} 笔订单，停在 pixiv 支付页不点确认（App 不会收到请求），"
+                            f"程序会试着点页面上的取消；没付款的订单不会扣款", tag="lab")
                 else:
                     log(f"⚠ L7 会真实下单 {n7} 次并进入 3D 验证，每次都要你在手机 App 里取消", tag="lab")
             if not a.yes and (await asyncio.to_thread(input, "开始？(Y/n) ")).strip().lower() == "n":

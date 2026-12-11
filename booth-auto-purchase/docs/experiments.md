@@ -268,6 +268,32 @@ run.bat probe_lab --target-item <目标店铺里售罄的商品> --test-item <�
 node_test_windows.bat
 ```
 
+## 3h. 第 8 轮（第 15 轮更新）：金额对照、coban 版 L7、选节点
+
+```
+# 0. 和以前一样：booth.pm 右上角是头像；coban.pixiv.net 能看到余额。
+
+# 1. 金额对照（同一次运行里：0 = 对照，100 = 多写，-1 = 少写；都不付款）
+run.bat probe_amount <测试商品ID> --delta 0 100 -1 --payment pixivcoban
+#    期望：0 → 停在 coban 付款页（control）；100 / -1 → 被退回购物车（rejected）
+#    0 那一次会生成一张没付的 coban 付款单（15 分钟自动失效），BOOTH 订单列表里可能有一条「未付款」，不用管
+
+# 2. coban 版 L7：普通 / 预算字段 / 预算字段+备用令牌，停在 coban 付款页，不付款
+run.bat probe_lab --test-item <测试商品ID> --payment pixivcoban --only L7 --lock-variants normal spec premint --lock-reps 2
+#    第一次跑完先去 BOOTH 订单列表看一眼有没有未付款订单，再决定要不要继续
+
+# 3. 选节点（不用一次测完，每天晚上 19~21 点测）
+#    候选：JP04、JP05、JP02、JP11（JP10 排除；JP03、JP09 有空再测）
+#    每个节点交替测 3 轮（A B C D A B C D ...），启动时填测试商品 ID（会做 G 链路测试，记在 logs/node_test_item.txt）
+node_test_windows.bat
+#    前 2 名再各跑一次 10 分钟长测（看后半段会不会变慢）
+
+# 4. 选定节点后：L10 再跑一次，和第 7 轮对比
+run.bat probe_lab --target-item <售罄商品> --test-item <测试商品ID> --payment pixivcoban --only L10 --blocks 2 --reps 8
+
+# 5. （可选，会真实扣 100 円左右）coban 自动点「支払う」：开 coban_auto_pay: true，用测试商品正常跑一遍 bot
+```
+
 ## 4. 之后的路线
 
 1. ~~A、B 第 1 轮~~（2026-12-08 已完成）：提前取确认页 30+90 改为默认；S6~S8 拆清；找到连接冷热问题并修复；

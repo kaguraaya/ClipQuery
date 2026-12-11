@@ -1,12 +1,17 @@
 """运费估错实验（第 14 轮）+ coban 付款页打开速度（控制变量）。只用便宜的测试商品，不要用目标商品。
 
+    run.bat probe_amount 1234567 --delta 0 100 -1             # 对照（金额正确）+ 多写 100 + 少写 1，依次各跑一次
     run.bat probe_amount 1234567 --delta 100                  # 提交时把金额故意多写 100 円（模拟运费估高了）
     run.bat probe_amount 1234567 --delta -50                  # 少写 50 円（模拟运费估低了）
     run.bat probe_amount 1234567 --delta 100 --page-reps 4    # 读完金额后，在这张没付款的 coban 付款页上测 4 轮打开速度
     run.bat probe_amount 1234567 --delta 100 --allow-pay      # 付款页金额正确时，问你要不要自己点「支払う」验证能否正常完成
 
+第 7 轮实测（2026-12-11）：多写 100 円两次都被 BOOTH 退回购物车（没有生成付款单）→ 服务器会核对金额。
+之前 E7a「少 1 円也被接受」是误判：那次用 fetch 的 manual 跳转，看不到 302 跳去了哪里（其实很可能也是退回购物车）。
+下一步用 --delta 0 100 -1 带对照组再确认一次。
+
 要回答的问题：「预算字段」路线（不读确认页、加购一返回就提交，L5 实测省约 0.4s）只能估运费。估错了会怎样？
-  已知（E7a）：金额少 1 円的提交 BOOTH 也返回 302 接受了。不知道的是：付款页上要付的是哪个数字。
+  （E7a 当时判为「金额少 1 円也被接受」，已更正为误判，见上面。）
   A = 确认页上的正确金额，S = 这次提交的金额（A + delta），
   P = 付款页上要付的金额（coban：/api/v1/usages/<id> 的 amount 和页面上的「お支払い額」；银行卡：pixiv 支付页上的金额）
   P == A → 服务器自己重新算了金额，提交的数字只是参考 → 估错运费不影响付款金额（下一步：真付一次，看订单能不能正常完成）
@@ -33,7 +38,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from booth.checkout import (NEED_COBAN, PIXIV_CARD_CONFIRM, _submit_create_flag, fast_prepare, make_marker,
+from booth.checkout import (FAILED, NEED_COBAN, PIXIV_CARD_CONFIRM, _submit_create_flag, fast_prepare, make_marker,
                             open_launchpad_page, warm_recaptcha)
 from booth.common import JS_CART_REMOVE, JS_CART_ADD, LOG_DIR, connect, load_config, log, pick_variations, resolve_proxy
 from probe_shipping import JS_SHOP_CART
@@ -78,14 +83,23 @@ JS_COBAN_TEXT_AMOUNT = r"""
 """
 
 
-def amount_verdict(a: int | None, s: int | None, shown: list[int]) -> tuple[str, str]:
-    """A = 确认页金额，S = 提交的金额，shown = 付款页上看到的金额（可能有好几个数字）。
-    recomputed = 付款页是 A（服务器自己算）；trusted = 付款页是 S（服务器照抄提交的数字）；unclear = 看不出来。"""
+def amount_verdict(a: int | None, s: int | None, shown: list[int], bounced: bool = False) -> tuple[str, str]:
+    """A = 确认页金额，S = 提交的金额，shown = 付款页上看到的金额（可能有好几个数字），bounced = 提交后被退回购物车 / 结算步骤。
+    rejected = BOOTH 拒绝了金额不对的提交（没有生成付款单）；recomputed = 付款页是 A（服务器自己算）；
+    trusted = 付款页是 S（服务器照抄提交的数字）；control / control_fail = delta 0 的对照组；unclear = 看不出来。"""
     xs = [x for x in shown if x is not None]
+    if a is not None and a == s:
+        if bounced:
+            return "control_fail", ("对照组（金额正确）也被退回了 → 被退回和金额无关（可能是令牌过期、库存或页面问题），"
+                                    "这一轮的结论不能用")
+        if a in xs:
+            return "control", f"对照组：金额正确（{a}）的提交正常到了付款页"
+        return "unclear", f"对照组没读到付款页金额（{xs}）"
+    if bounced:
+        return "rejected", (f"BOOTH 拒绝了金额不对的提交（提交 {s}，正确 {a}）：页面退回购物车，没有生成付款单，商品还在购物车里"
+                            " → 估错运费不会付错钱，但这一次提交白费，要重新取确认页再提交")
     if a is None or s is None or not xs:
         return "unclear", f"读不到金额（确认页 {a}，提交 {s}，付款页 {xs}）"
-    if a == s:
-        return "unclear", "提交的金额和确认页一样（delta = 0），看不出服务器会不会重新算"
     has_a, has_s = a in xs, s in xs
     if has_a and not has_s:
         return "recomputed", (f"付款页要付 {a}（= 确认页的正确金额），不是提交的 {s} → 服务器自己重新算了金额，"
@@ -261,7 +275,13 @@ async def probe(ctx, t: dict, cfg, delta: int, ask, page_reps: int = 0, allow_pa
         elif res.pay_info:
             shown = list(res.pay_info.get("amounts") or [])
             out["pay_amounts"] = shown
-        v, msg = amount_verdict(a, s, shown)
+        u_now = urlparse(lp.url)
+        bounced = (res.status == FAILED and ("回到购物车" in res.detail or "回到结算步骤" in res.detail)) or \
+            (u_now.netloc.endswith("booth.pm") and (u_now.path.rstrip("/").endswith("/cart")
+                                                    or u_now.path.startswith("/checkout/step")))
+        out["bounced"] = bounced
+        out["url_path"] = "/cart" if u_now.path.rstrip("/").endswith("/cart") else u_now.path[:20]
+        v, msg = amount_verdict(a, s, shown, bounced)
         out.update(verdict=v, verdict_text=msg, shown=shown)
         log(f"结论：{msg}", tag="amount")
         coban = out.get("coban_path_ok")
@@ -271,7 +291,7 @@ async def probe(ctx, t: dict, cfg, delta: int, ask, page_reps: int = 0, allow_pa
             out["coban_reps"] = await coban_page_reps(ctx, lp, usage_url, page_reps, random.Random(seed))
             log(f"打开到「支払う」可点 P50：{out['coban_reps']['p50']}（失败 {out['coban_reps']['fails']}）", tag="amount")
         paid = False
-        if coban and v == "recomputed" and allow_pay:
+        if coban and v == "recomputed" and allow_pay and delta != 0:
             if urlparse(lp.url).path != urlparse(usage_url).path:
                 await lp.goto(usage_url, wait_until="domcontentloaded", timeout=20000)
                 await wait_ready(lp)
@@ -298,6 +318,8 @@ async def probe(ctx, t: dict, cfg, delta: int, ask, page_reps: int = 0, allow_pa
                 out["cleanup"] = "coban 付款单没有付款（标签页已带回 coban 首页），15 分钟后自动失效"
             elif res.pay_info:
                 out["cleanup"] = await cancel_pixiv(lp, res.pay_info)
+            elif bounced:
+                out["cleanup"] = "被退回购物车：没有订单、没有付款单"
             log(f"收尾：{out.get('cleanup')}", tag="amount")
         try:
             cart = await shop.evaluate(JS_SHOP_CART)
@@ -325,14 +347,14 @@ async def main() -> None:
     ap = argparse.ArgumentParser(description="运费估错实验：提交错误金额，停在付款页读要付多少（不付款）")
     ap.add_argument("item", type=int, help="便宜的测试商品 ID（不要用目标商品）")
     ap.add_argument("--variation", type=int, default=0)
-    ap.add_argument("--delta", type=int, default=100, help="提交金额 = 确认页金额 + delta（默认 +100；负数 = 估低了）")
+    ap.add_argument("--delta", type=int, nargs="+", default=[100],
+                    help="提交金额 = 确认页金额 + delta（默认 +100；负数 = 估低了；0 = 对照组：金额正确，停在付款页不付款）。"
+                         "可以写几个，按顺序各跑一次，如 --delta 0 100 -1")
     ap.add_argument("--page-reps", type=int, default=0, help="coban：读完金额后在这张付款单上测几轮打开速度（默认 0）")
     ap.add_argument("--allow-pay", action="store_true", help="coban 付款页金额正确时，问你要不要自己点「支払う」")
     ap.add_argument("--payment", default=None, help="支付方式（默认 config.yaml 里的）")
     ap.add_argument("--config", default="config.yaml")
     a = ap.parse_args()
-    if a.delta == 0:
-        raise SystemExit("--delta 不能是 0（那就是正常下单，看不出服务器会不会重新算）")
     cfg = load_config(a.config)
     if a.payment:
         cfg.payment_type = a.payment
@@ -345,15 +367,25 @@ async def main() -> None:
     t = {"item": a.item, "sub": d["shop"]["subdomain"], "uuid": d["shop"]["uuid"], "vid": picks[0]["id"],
          "price": int(picks[0].get("price") or 0)}
     pw, browser, ctx = await connect(cfg.cdp_url)
+    outs = []
     try:
-        out = await probe(ctx, t, cfg, a.delta, lambda q: asyncio.to_thread(input, q), a.page_reps, a.allow_pay)
+        for i, dl in enumerate(a.delta):
+            if i:
+                await asyncio.sleep(3)
+            out = await probe(ctx, t, cfg, dl, lambda q: asyncio.to_thread(input, q), a.page_reps if dl else 0,
+                              a.allow_pay)
+            outs.append(out)
+            if out.get("err"):
+                log(f"delta {dl:+d} 没有完成：{out['err']}", tag="amount")
     finally:
         await pw.stop()       # 只断开，不关闭你的 Chrome
-    if out.get("err"):
-        log(f"没有完成：{out['err']}", tag="amount")
+    log("===== 汇总 =====", tag="amount")
+    for o in outs:
+        log(f"  delta {o['delta']:+d}：{o.get('verdict')}  {o.get('verdict_text') or o.get('err')}"
+            + (f"  提交→返回 {o.get('create_commit')}ms" if o.get("create_commit") else ""), tag="amount")
     LOG_DIR.mkdir(exist_ok=True)
     f = LOG_DIR / f"amount-{datetime.now():%Y%m%d-%H%M%S}.json"
-    f.write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
+    f.write_text(json.dumps(outs if len(outs) > 1 else outs[0], ensure_ascii=False, indent=1), encoding="utf-8")
     log(f"已保存 {f}（把这个文件发给我）", tag="amount")
 
 

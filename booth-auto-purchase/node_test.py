@@ -15,7 +15,11 @@
   D 出口 IP：整个测试过程中出现过几个（多个 = 节点那边轮换出口）
   F 普通 HTTP 请求（不是浏览器）访问结算域名 / 店铺页会不会被 Cloudflare 拦（被拦 = 这个 IP 分数不高）
   E 浏览器（Chrome 用调试端口开着时）：起跳页能不能直接打开（Cloudflare 有没有要求验证）、reCAPTCHA 令牌生成 7 次的耗时
+  G （可选，填了测试商品时）结算链路：在你的 Chrome 里 加购 → 取确认页 → 移出购物车，6 轮（不下单）。
+    这是抢购真正走的路（浏览器 → 节点 → BOOTH），用来验证 B 项的排名和真实链路是否一致
   L （可选）10 分钟长时间：每秒 1 次，看会不会中途卡顿 / 断开 / 换 IP
+
+同一个节点多测几次时，名字可以写成 JP05、JP05-round2、JP05-r3：排行时都算作 JP05，取最近 3 次的中位数。
 
 结果：logs/node-results.jsonl（每个节点一行）、logs/node-<名字>-<时间>.json（明细）。IP 只记前两段 + 标记。
 """
@@ -24,6 +28,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 import statistics
 import time
 from datetime import datetime
@@ -242,6 +247,73 @@ async def test_browser(cdp: str, n=6) -> dict:
     return out
 
 
+# ------------------------------------------------------------------ G 结算链路（浏览器里，不下单）
+JS_TIMED_FETCH = """
+async ({u}) => {
+  const t = performance.now();
+  try { const r = await fetch(u, {cache: 'no-store', credentials: 'include'}); await r.text();
+        return {ok: r.ok, ms: performance.now() - t, rt: r.headers.get('x-runtime')}; }
+  catch (e) { return {ok: false, ms: performance.now() - t}; }
+}
+"""
+
+
+async def test_chain(cdp: str, test_item: int, proxy, rounds: int = 6) -> dict:
+    """测试商品：加购 → 取确认页（和抢购时一样在结算起跳页里取）→ 移出购物车。只在这家店购物车为空时跑。"""
+    from booth.checkout import fast_prepare, open_launchpad_page
+    from booth.common import JS_CART_ADD, JS_CART_REMOVE, connect, fetch_json, pick_variations
+    async with client(proxy) as c:
+        _, rr, e = await timed_get(c, f"https://booth.pm/ja/items/{test_item}.json", headers={"accept": "application/json"})
+    if rr is None or rr.status_code != 200:
+        return {"skipped": f"读不到测试商品 {test_item}（{e or rr.status_code}）"}
+    d = rr.json()
+    picks = pick_variations(d, [])
+    if not picks:
+        return {"skipped": "测试商品现在不能买（没库存）"}
+    sub, uuid, vid = d["shop"]["subdomain"], d["shop"]["uuid"], picks[0]["id"]
+    if not await cdp_alive(cdp):
+        return {"skipped": "Chrome 没开"}
+    pw, browser, ctx = await connect(cdp)
+    shop = await ctx.new_page()
+    lp = await ctx.new_page()
+    out: dict = {"add": [], "step3": [], "base": [], "step3_srv": []}
+    try:
+        await shop.goto(f"https://{sub}.booth.pm/items/{test_item}", wait_until="domcontentloaded", timeout=30000)
+        cj = (await fetch_json(shop, "/cart.json")).get("data") or {}
+        if any((cc.get("shop") or {}).get("subdomain") == sub and cc.get("cart_items") for cc in cj.get("carts", [])):
+            return {"skipped": "这家店的购物车里有东西（为了不动你的购物车，跳过）"}
+        csrf = await shop.evaluate("() => document.querySelector('meta[name=csrf-token]')?.content")
+        if not await open_launchpad_page(lp, timeout=20):
+            return {"skipped": "结算起跳页打不开"}
+        for i in range(rounds + 1):               # 第 0 轮预热，不计
+            b = await lp.evaluate(JS_TIMED_FETCH, {"u": f"/robots.txt?nt={time.time_ns()}"})
+            t = time.perf_counter()
+            r = await shop.evaluate(JS_CART_ADD, {"vid": vid, "manual": True})
+            t_add = (time.perf_counter() - t) * 1000
+            if not (200 <= (r.get("status") or 0) < 400):
+                out["err"] = f"加购 {r.get('status')}"
+                break
+            try:
+                t = time.perf_counter()
+                p = await fast_prepare(lp, uuid, "pixivcoban", csrf, max_tries=1, token_mode="none")
+                t_s3 = (time.perf_counter() - t) * 1000
+            finally:
+                await shop.evaluate(JS_CART_REMOVE, {"vid": vid})
+            if i and p.get("ok"):
+                out["add"].append(t_add)
+                out["step3"].append(t_s3)
+                out["base"].append(b.get("ms") or 0)
+            await asyncio.sleep(1.0)
+    finally:
+        for pg in (shop, lp):
+            try:
+                await pg.close()
+            except Exception:
+                pass
+        await pw.stop()
+    return {"add": stats(out["add"]), "step3": stats(out["step3"]), "base": stats(out["base"]), "err": out.get("err")}
+
+
 # ------------------------------------------------------------------ L 长时间
 async def test_long(proxy, url, minutes=10.0) -> dict:
     per_min, ips, t_end, k = [], set(), time.time() + minutes * 60, 0
@@ -335,11 +407,28 @@ def summary(r: dict) -> list[str]:
         L.append(f"  浏览器：起跳页 {'✔' if b.get('launchpad_ok') else '✘ ' + str(b.get('note'))} {b.get('launchpad_ms')}ms；"
                  f"reCAPTCHA 第一个令牌 {b.get('first_token_ms')}ms，之后 {t.get('n', 0)} 次 P50 {t.get('p50')} / 最大 {t.get('max')} ms，"
                  f"失败 {b.get('token_fails', 0)}")
+    ch = r.get("chain") or {}
+    if ch.get("skipped"):
+        L.append(f"  G 结算链路：跳过（{ch['skipped']}）")
+    elif ch:
+        L.append(f"  G 结算链路（浏览器，{(ch.get('step3') or {}).get('n', 0)} 轮）：加购 P50 {(ch.get('add') or {}).get('p50')} / "
+                 f"确认页 P50 {(ch.get('step3') or {}).get('p50')} P95 {(ch.get('step3') or {}).get('p95')} ms；"
+                 f"浏览器到结算域名的极小请求 P50 {(ch.get('base') or {}).get('p50')} ms"
+                 + (f"；{ch['err']}" if ch.get("err") else ""))
     lg = r.get("long")
     if lg:
         L.append(f"  10 分钟长时间：异常分钟 {lg['bad_minutes']} / {len(lg['minutes'])}（有失败或 P95 > 1 秒），出口 IP {lg['ips']}")
     L.append(f"  综合（估算一次抢购网络多花的时间，越小越好）：{r['score']} ms")
     return L
+
+
+def base_name(name: str) -> str:
+    """JP05-round2 / JP05_r3 / JP05 2次 / JP05 (2) → JP05（同一个节点的重复测试）。KR03 这种名字本身不动。"""
+    n = name.strip()
+    n = re.sub(r"\s*[\(（]\d+[\)）]$", "", n)
+    n = re.sub(r"[-_ ]+(round|rnd|run|try|r|第)\s*\d+\s*(次|轮)?$", "", n, flags=re.I)
+    n = re.sub(r"[-_ ]+\d+\s*(次|轮)$", "", n)
+    return n or name
 
 
 def ranking(path: Path) -> list[str]:
@@ -348,29 +437,34 @@ def ranking(path: Path) -> list[str]:
         for line in path.read_text(encoding="utf-8").splitlines():
             try:
                 d = json.loads(line)
-                runs.setdefault(d["name"], []).append(d)
+                runs.setdefault(base_name(d["name"]), []).append(d)
             except Exception:
                 continue
     # 同一个节点测过几次：综合取最近 3 次的中位数（一次 2 分钟的测试受当时网络影响大），其它列显示最近一次
     rows = []
     for name, ds in runs.items():
-        d = dict(ds[-1])
+        d = dict(ds[-1], name=name)
         last3 = [score(x) if x.get("origin") else x.get("score", 99999) for x in ds[-3:]]   # 按现在的评分规则重算
         d["rank_score"], d["n_runs"] = round(statistics.median(last3)), len(ds)
+        d["last3"] = last3
+        ch = [((x.get("chain") or {}).get("step3") or {}).get("p50") for x in ds[-3:]]
+        ch = [c for c in ch if c]
+        d["chain_p50"] = round(statistics.median(ch)) if ch else None
         d["spread"] = (max(last3) - min(last3)) if len(last3) > 1 else None
         rows.append(d)
     rows.sort(key=lambda d: d["rank_score"])
-    L = ["===== 所有测过的节点（综合 = 最近 3 次的中位数，越小越好；其它列是最近一次）=====",
-         f"  {'节点':<24}{'综合':>7}{'次数':>5}{'BOOTH P50':>10}{'P95':>6}{'尖刺':>5}{'失败':>5}{'最早断开':>8}{'IP':>4}{'店铺HTTP':>6}{'令牌':>6}  时间"]
+    L = ["===== 所有测过的节点（综合 = 最近 3 次的中位数，越小越好；确认页 = G 项结算链路最近 3 次的中位数；其它列是最近一次）=====",
+         f"  {'节点':<14}{'综合':>7}{'次数':>5}{'BOOTH P50':>10}{'P95':>6}{'尖刺':>5}{'失败':>5}{'最早断开':>8}{'IP':>4}{'店铺HTTP':>6}{'令牌':>6}{'确认页':>7}  最近几次综合 / 时间"]
     for d in rows:
         o = d.get("origin") or {}
         fd = (d.get("idle") or {}).get("first_dead")
         tok = ((d.get("browser") or {}).get("token") or {}).get("p50")
         gate = (d.get("gate") or {})
         http = "-" if not gate else ("拦" if "店铺" in (gate.get("blocked") or []) else "✔")
-        L.append(f"  {d['name'][:22]:<24}{d['rank_score']:>7}{d['n_runs']:>5}{o.get('p50', '-'):>10}{o.get('p95', '-'):>6}"
+        L.append(f"  {d['name'][:13]:<14}{d['rank_score']:>7}{d['n_runs']:>5}{o.get('p50', '-'):>10}{o.get('p95', '-'):>6}"
                  f"{o.get('spikes', '-'):>5}{o.get('errors', '-'):>5}{(str(fd) + 's') if fd else '无':>8}"
-                 f"{len(set(d.get('ips') or [])):>4}{http:>6}{tok if tok else '-':>6}  {d.get('time', '')}")
+                 f"{len(set(d.get('ips') or [])):>4}{http:>6}{tok if tok else '-':>6}{d.get('chain_p50') or '-':>7}"
+                 f"  {'/'.join(map(str, d.get('last3') or []))}  {d.get('time', '')}")
     gated = [d for d in rows if d.get("gate")]
     if len(gated) >= 2 and all(d["gate"].get("blocked") for d in gated):
         L.append("  （所有节点访问结算域名的普通 HTTP 请求都是 403 → 是 BOOTH 那边对非浏览器请求收紧了，不是节点的问题；"
@@ -379,6 +473,10 @@ def ranking(path: Path) -> list[str]:
         top = rows[0]
         L.append(f"  → 推荐：{top['name']}（开售当天固定它，不要开自动选节点）")
         close = [d["name"] for d in rows[1:4] if d["rank_score"] - top["rank_score"] < 250]
+        sp = [d for d in rows if len(d.get("last3") or []) >= 2]
+        if sp:
+            spread = statistics.median(max(d["last3"]) - min(d["last3"]) for d in sp)
+            L.append(f"  （同一个节点几次测试的综合分相差中位 {round(spread)}：差距小于这个数的节点之间，排名先后不代表真的更好）")
         if close or top["n_runs"] < 2:
             L.append(f"  （{'和 ' + '、'.join(close) + ' 差不到 250，' if close else ''}"
                      f"{'第一名只测过 1 次，' if top['n_runs'] < 2 else ''}建议前几名各再测 1~2 次、换个时间段，再看排名稳不稳）")
@@ -395,7 +493,8 @@ async def quick_check(proxy) -> str:
     return f"出口 {mask_ip(tr.get('ip'))}（{tr.get('loc')}），Cloudflare 机房 {tr.get('colo')}，{x:.0f}ms"
 
 
-async def run_suite(name: str, proxy, item: int, shop: str | None, cdp: str | None, long: bool) -> dict:
+async def run_suite(name: str, proxy, item: int, shop: str | None, cdp: str | None, long: bool,
+                    test_item: int = 0) -> dict:
     origin_url = f"https://{shop}.booth.pm/items/{item}.json" if shop else f"https://booth.pm/ja/items/{item}.json"
     r: dict = {"name": name, "time": f"{datetime.now():%Y-%m-%d %H:%M}", "proxy": proxy}
     log("A 新建连接（每个域名 3 次）…", tag="node")
@@ -413,6 +512,12 @@ async def run_suite(name: str, proxy, item: int, shop: str | None, cdp: str | No
     r["edge"], r["ips"], r["colos"] = res[1]
     r["idle"] = res[2]
     r["browser"] = res[3] if cdp else {"skipped": "没有 Chrome 地址"}
+    if cdp and test_item:
+        log("G 结算链路：加购 → 确认页 → 移出，6 轮（不下单）…", tag="node")
+        try:
+            r["chain"] = await test_chain(cdp, test_item, proxy)
+        except Exception as e:
+            r["chain"] = {"skipped": f"出错 {e!r}"[:100]}
     if long:
         log("L 10 分钟长时间稳定性 …（Ctrl+C 可提前结束这一项）", tag="node")
         try:
@@ -438,6 +543,7 @@ async def main() -> None:
     ap.add_argument("--name", default="", help="直接测这个节点（不进交互，测完退出）")
     ap.add_argument("--long", action="store_true", help="加测 10 分钟长时间稳定性")
     ap.add_argument("--no-browser", action="store_true")
+    ap.add_argument("--test-item", type=int, default=-1, help="G 结算链路用的有货测试商品 ID（0 = 不测）")
     a = ap.parse_args()
     cfg = None
     try:
@@ -456,6 +562,19 @@ async def main() -> None:
             shop = (rr.json().get("shop") or {}).get("subdomain")
     cdp = None if a.no_browser else (cfg.cdp_url if cfg else "http://127.0.0.1:9222")
     LOG_DIR.mkdir(exist_ok=True)
+    ti_file = LOG_DIR / "node_test_item.txt"
+    test_item = a.test_item
+    if test_item < 0:
+        last = ti_file.read_text(encoding="utf-8").strip() if ti_file.exists() else ""
+        if a.name:
+            test_item = int(last) if last.isdigit() else 0
+        else:
+            v = ask("（可选）G 结算链路用的测试商品 ID：有货、便宜、购物车里没有它那家店的东西；只加购再移出，不下单。"
+                    + (f"直接回车 = 用上次的 {last}；" if last.isdigit() else "")
+                    + "输入 0 = 不测：")
+            test_item = int(v) if v.isdigit() else (int(last) if (not v and last.isdigit()) else 0)
+    if test_item:
+        ti_file.write_text(str(test_item), encoding="utf-8")
     res_path = LOG_DIR / RESULTS
     if res_path.exists():
         print("\n".join(ranking(res_path)))
@@ -472,7 +591,10 @@ async def main() -> None:
                                              else "Chrome 没开 → 只测网络（要测令牌先双击 start_chrome_windows.bat，再按 r）")
             print(f"  BOOTH 服务器测试用商品 {item}（店铺 {shop or '?'}）；浏览器：{chrome}")
             print("  内容：新建连接（9~10 个域名）/ 普通请求会不会被 Cloudflare 拦 / BOOTH 延时波动 100 次 / 空闲断连 5~60 秒 / 出口 IP / 浏览器令牌"
+                  + (f" / 结算链路（测试商品 {test_item}，不下单）" if test_item and cdp else "")
                   + (" / 10 分钟长时间" if long else ""))
+            if base_name(name) != name:
+                print(f"  （排行时算作「{base_name(name)}」的第 N 次测试）")
             print(f"  大约 {'12 分钟' if long else '2 分钟'}。测试期间不要切换节点。")
             if a.name:
                 v = ""
@@ -487,7 +609,7 @@ async def main() -> None:
                 continue
             t0 = time.time()
             try:
-                r = await run_suite(name, proxy, item, shop, cdp, long)
+                r = await run_suite(name, proxy, item, shop, cdp, long, test_item)
             except KeyboardInterrupt:
                 print("已中止")
                 break

@@ -40,7 +40,8 @@ class MockBooth:
                  cart_double=False, check_amount=False, cart_302=False, add_resp_delay=0.0, add_commit_delay=0.0,
                  coban_login=True, coban_balance=5000, coban_amount_delta=0, coban_blank_n=0,
                  signed_out_s=0.0, checkout_signin=False, add_stall_n=0, step3_stall_n=0,
-                 coban_out_s=0.0, recompute_amount=False):
+                 coban_out_s=0.0, recompute_amount=False, amount_bounce=False):
+        self.amount_bounce = amount_bounce          # 金额对不上 → 302 回购物车（第 7 轮实测的真实行为），商品留在购物车
         self.recompute_amount = recompute_amount    # True = 服务器按购物车重新算金额（不照抄提交的 amount_of_customer_payment）
         self.coban_login = coban_login              # coban 已登录（/api/v1/users/me 200）；False = 401，过渡页跳 pixiv 登录
         self.coban_balance = coban_balance
@@ -265,6 +266,10 @@ class MockBooth:
                     "const f=e.target; if(f.dataset.ok)return; e.preventDefault();"
                     "setTimeout(()=>{f.querySelector('[name=g-recaptcha-response]').value='TOKEN';"
                     "f.dataset.ok=1; f.submit();},200);});</script>")
+            if path == "/checkout/create" and self.amount_bounce \
+                    and form.get("amount_of_customer_payment") != str(self.amount()):
+                self.log.append(f"CREATE-BOUNCE {form.get('amount_of_customer_payment')}")
+                return await redirect(f"https://{SHOP}.booth.pm/cart")
             if path == "/checkout/create":
                 assert form.get("g-recaptcha-response") == "TOKEN", "create 缺少 reCAPTCHA 令牌"
                 assert form.get("authenticity_token") == "CSRF" and form.get("amount_of_customer_payment"), form
@@ -887,20 +892,22 @@ def node_units() -> bool:
     p.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in
                            [dict(base, name="B", origin=dict(base["origin"], p50=130)),
                             dict(base, name="A", origin=dict(base["origin"], p50=140)),
-                            dict(base, name="A", origin=dict(base["origin"], p50=110)),
-                            dict(base, name="A", origin=dict(base["origin"], p50=100))]),
+                            dict(base, name="A-round2", origin=dict(base["origin"], p50=110)),
+                            dict(base, name="A_r3", origin=dict(base["origin"], p50=100))]),
                  encoding="utf-8")
     rk = NT.ranking(p)
     p.unlink(missing_ok=True)
     ia, ib = next(i for i, x in enumerate(rk) if x.strip().startswith("A")), next(i for i, x in enumerate(rk) if x.strip().startswith("B"))
-    return ok and ia < ib and any("推荐：A" in x for x in rk) and sum(1 for x in rk if x.strip().startswith("A ")) == 1
+    return (ok and ia < ib and any("推荐：A" in x for x in rk) and sum(1 for x in rk if x.strip().startswith("A ")) == 1
+            and not any(x.strip().startswith("A-round2") for x in rk)          # 重复测试合并成同一个节点
+            and NT.base_name("KR03") == "KR03" and NT.base_name("JP05-round3") == "JP05")
 
 
-async def amount_probe_case(recompute: bool, delta: int = 100) -> dict:
+async def amount_probe_case(recompute: bool, delta: int = 100, bounce: bool = False) -> dict:
     """probe_amount：提交「确认页金额 + delta」，停在 coban 付款页读要付多少；绝不点「支払う」。"""
     import probe_amount as PA
     PA.PAY_WAIT_S = 1.5
-    m = MockBooth(recompute_amount=recompute)
+    m = MockBooth(recompute_amount=recompute, amount_bounce=bounce)
     m.polls = 99                                   # 测试商品现在就能买
     pw, br = await _browser(m.handle)
     try:
@@ -918,6 +925,7 @@ async def amount_probe_case(recompute: bool, delta: int = 100) -> dict:
         await br.close()
         await pw.stop()
     out["_pays"], out["_asks"], out["_created"] = m.coban_pays, len(asks), m.created
+    out["_cart"] = dict(m.cart)
     print("amount probe", recompute, {k: out.get(k) for k in ("A", "S", "shown", "verdict", "coban_reps", "cleanup")})
     return out
 
@@ -950,11 +958,76 @@ async def lab_stages_case() -> tuple[bool, str]:
     return ok, txt
 
 
+async def lab_l7_coban_case() -> tuple[bool, list]:
+    """probe_lab L7 page 模式 + coban：提交 → coban「支払う」可点为止（不点），normal 和 spec（预算字段）各一次；
+    金额核对通过、没有付款、标签页带回 coban 首页。"""
+    import probe_lab as PL
+    from types import SimpleNamespace
+    m = MockBooth()
+    m.polls = 99
+    pw, br = await _browser(m.handle)
+    outs = []
+    try:
+        ctx = await br.new_context()
+        await ctx.route("**/*", m.handle)
+        args = SimpleNamespace(lock_mode="page", lock_variants=["normal", "spec"], lock_reps=1, premint_age=1)
+        lab = SimpleNamespace(ctx=ctx, cfg=make_cfg(payment_type="pixivcoban"), args=args,
+                              test={"item": ITEM, "sub": SHOP, "uuid": UUID, "vid": VID, "price": PRICE})
+        e = PL.L7Lock(lab)
+        await e.setup()
+        for v in ("normal", "spec"):
+            outs.append(dict(await e.run(v, live=True), variant=v))
+            m.cart.clear()
+        await e.teardown()
+    finally:
+        await br.close()
+        await pw.stop()
+    for o in outs:
+        print("L7 coban", o.get("variant"), o.get("ok"), o.get("ms"), o.get("seg"), o.get("pay_verdict"), o.get("cancel"))
+    ok = (len(outs) == 2 and all(o.get("ok") and o.get("ms") and o.get("pay_verdict") == "ready"
+                                  and "coban 首页" in (o.get("cancel") or "") for o in outs)
+          and m.created == 2 and m.coban_pays == 0)
+    return ok, outs
+
+
+async def node_chain_case() -> tuple[bool, dict]:
+    """node_test G 结算链路：测试商品 加购 → 确认页 → 移出 6 轮，不下单、结束时购物车为空。"""
+    import node_test as NT
+    from types import SimpleNamespace
+    m = MockBooth()
+    m.polls = 99
+    pw, br = await _browser(m.handle)
+    old = (NT.client, NT.cdp_alive, common.connect)
+    try:
+        ctx = await br.new_context()
+        await ctx.route("**/*", m.handle)
+
+        async def fake_connect(_):
+            return SimpleNamespace(stop=lambda: asyncio.sleep(0)), br, ctx
+
+        async def alive(_):
+            return True
+        NT.client = lambda proxy, timeout=8.0: httpx.AsyncClient(transport=transport_for(m), timeout=timeout)
+        NT.cdp_alive = alive
+        common.connect = fake_connect
+        r = await NT.test_chain("cdp", ITEM, None, rounds=3)
+    finally:
+        NT.client, NT.cdp_alive, common.connect = old
+        await br.close()
+        await pw.stop()
+    print("node chain", r)
+    ok = ((r.get("step3") or {}).get("n") == 3 and (r.get("add") or {}).get("n") == 3 and not m.cart
+          and m.created == 0 and not r.get("err"))
+    return ok, r
+
+
 def amount_verdict_unit() -> bool:
     import probe_amount as PA
     V = PA.amount_verdict
-    return (V(1500, 1600, [1500])[0] == "recomputed" and V(1500, 1600, [1600, 1600])[0] == "trusted"
-            and V(1500, 1600, [1500, 1600])[0] == "unclear" and V(1500, 1500, [1500])[0] == "unclear"
+    return (V(1500, 1600, [], True)[0] == "rejected" and V(1500, 1500, [1500])[0] == "control"
+            and V(1500, 1500, [], True)[0] == "control_fail"
+            and V(1500, 1600, [1500])[0] == "recomputed" and V(1500, 1600, [1600, 1600])[0] == "trusted"
+            and V(1500, 1600, [1500, 1600])[0] == "unclear"
             and V(None, 1600, [1600])[0] == "unclear" and V(1500, 1600, [])[0] == "unclear")
 
 
@@ -1358,6 +1431,10 @@ async def main() -> None:
     checks.append(("节点测速：评分、汇总、排行（每个节点取最近 3 次的中位数、推荐第一名；结算域名 403 不扣分）", node_units()))
     checks.append(("coban 授权：状态码判定 + 从检查记录估算授权保持时长", coban_auth_unit()))
     checks.append(("运费估错实验：金额判定（付款页是正确金额 / 提交的金额 / 看不出来）", amount_verdict_unit()))
+    okc, _ = await node_chain_case()
+    checks.append(("node_test G 结算链路：加购 → 确认页 → 移出（不下单，结束时购物车为空）", okc))
+    ok7, _ = await lab_l7_coban_case()
+    checks.append(("probe_lab L7 + coban：提交到 coban「支払う」可点（normal / 预算字段各一次），金额核对通过，不付款", ok7))
     ok10, _ = await lab_stages_case()
     checks.append(("probe_lab L10 单段计时：各段分开计时、报告关键路径估算；不下单、结束时购物车为空", ok10))
     o1 = await amount_probe_case(recompute=False)
@@ -1365,6 +1442,13 @@ async def main() -> None:
                    o1.get("verdict") == "trusted" and o1.get("S") == o1.get("A", 0) + 100 and o1["_pays"] == 0
                    and o1["_asks"] == 1 and o1["_created"] == 1 and "coban 首页" in (o1.get("cleanup") or "")
                    and (o1.get("coban_reps") or {}).get("p50", {}).get("goto") is not None))
+    o3 = await amount_probe_case(recompute=False, delta=100, bounce=True)
+    checks.append(("运费估错实验（真实行为：金额不对 → 退回购物车）：判为 rejected，没有订单，测试商品从购物车移出",
+                   o3.get("verdict") == "rejected" and o3.get("bounced") and o3["_created"] == 0 and o3["_pays"] == 0
+                   and not o3["_cart"] and "没有付款单" in (o3.get("cleanup") or "")))
+    o4 = await amount_probe_case(recompute=False, delta=0, bounce=True)
+    checks.append(("运费估错实验对照组（delta 0）：正常到 coban 付款页、判为 control，不付款",
+                   o4.get("verdict") == "control" and o4["_created"] == 1 and o4["_pays"] == 0))
     o2 = await amount_probe_case(recompute=True)
     checks.append(("运费估错实验（服务器重新算金额）：判为 recomputed；--allow-pay 时只问你、程序自己不点（模拟你输入回车但没点 → 没有付款）",
                    o2.get("verdict") == "recomputed" and o2["_pays"] == 0 and o2["_asks"] == 2
