@@ -36,6 +36,7 @@ from booth.checkout import (ABORTED, CART_EMPTY, CHECKOUT, FAILED, LAUNCHPAD, LO
                             click_coban_pay, coban_usage_info, coban_verdict,
                             confirm_pixiv_payment, fast_prepare, page_buttons, set_premint, is_locked_url, open_launchpad_page, post_nav, recaptcha_token, run_checkout, start_early_probes, early_hit_ok,
                             step3_fields, verdict_stop, warm_recaptcha)
+from booth.coban_auth import JS_COBAN_ME, auth_summary, coban_auto_auth, coban_me
 from booth.common import (JS_CART_ADD, JS_CART_ADD_FORM, JS_CART_ENSURE, JS_CART_REMOVE, LOG_DIR,
                           Config, ItemCfg, beep, connect, dump, fetch_json, fmt_ms,
                           flush_notify, is_cf_challenge_html, load_config, log, notify, parse_ms_list, pick_variations,
@@ -137,16 +138,7 @@ async () => {
 }
 """
 
-# coban 登录 / 授权保活（第 14 轮）：只读 /api/v1/users/me（coban 页面每次打开自己都会发这个请求）。
-# 页面不在 coban 域名上时调用方先把它带回 coban 首页（跨域 fetch 会失败，看起来就像「读不到」）。
-JS_COBAN_ME = """
-async () => {
-  try {
-    const r = await fetch('/api/v1/users/me', {credentials: 'include', cache: 'no-store'});
-    return {s: r.status};
-  } catch (e) { return {s: 0, err: String(e).slice(0, 60)}; }
-}
-"""
+# coban 登录 / 授权保活（第 14 轮）：JS_COBAN_ME 只读 /api/v1/users/me；第 16 轮起放在 booth/coban_auth.py（自动授权共用）。
 AUTH_LOG = LOG_DIR / "auth-checks.jsonl"     # 每次登录检查的结果（BOOTH / coban），用来估计授权能保持多久
 
 
@@ -352,6 +344,7 @@ class Bot:
         self.login_tab = None             # 登录失效时打开的「BOOTH 登录」标签页
         self.login_alerting = False
         self.coban_login_tab = None       # coban 授权失效时打开给你登录的标签页
+        self.coban_authing = False        # 正在自动授权（同一时间只跑一个）
         self.coban_alerting = False
         self.coban_checks: list = []
         self.login_checks: list = []      # 定时登录检查的记录（时间, 结果）             # Ctrl+C / 正常结束：支付观察马上收尾，让对话记录保存下来
@@ -563,10 +556,12 @@ class Bot:
             me = self.coban_state.get("me")
             self.auth_record("预检", lok, True if me == 200 else False if me in (401, 403) else None)
             if me in (401, 403):
+                good = await self.coban_try_auto("启动预检", tl)
                 t = time.perf_counter()
-                await self.coban_auth_alert("启动预检")
-                good = await self.wait_coban_auth(self.COBAN_WAIT_S)
-                tl.mark("等你登录 coban", "✔ 已恢复" if good else "✘ 没等到（继续运行，付款时要先在页面上登录）", start=t)
+                if not good:
+                    await self.coban_auth_alert("启动预检")
+                    good = await self.wait_coban_auth(self.COBAN_WAIT_S)
+                    tl.mark("等你登录 coban", "✔ 已恢复" if good else "✘ 没等到（继续运行，付款时要先在页面上登录）", start=t)
                 if not good:
                     log("⚠ coban 仍未登录：程序继续运行，但开售付款时会先跳到 pixiv 登录 / 本人確認，要你在页面上完成，"
                         "会多花十几秒到几十秒。等待期间每隔 coban_ping_minutes 还会再查、再提醒", tag="preflight")
@@ -750,11 +745,53 @@ class Bot:
         self.coban_checks.append((time.time(), ok))
         return ok, det
 
+    async def coban_try_auto(self, where: str, tl: Timeline | None = None) -> bool:
+        """coban 授权失效 → 在预开的 coban 标签页里自动走一遍授权（点「ログイン」→ 选择 pixiv 账号；第 16 轮）。
+        成功返回 True（之后预开页停在已登录的 coban 首页）；关掉了 / 失败 / 正在付款时返回 False，交给提醒流程。"""
+        if not self.cfg.coban_auto_auth or self.coban_authing or self.paying():
+            return False
+        self.coban_authing = True
+        t = time.perf_counter()
+        try:
+            p = self.coban_page
+            if p is None or p.is_closed():
+                p = self.coban_page = await self.ctx.new_page()
+            if urlparse(p.url).netloc != "coban.pixiv.net":
+                await p.goto(COBAN_HOME, wait_until="domcontentloaded", timeout=20000)
+            r = await coban_auto_auth(p, timeout=45)
+        except Exception as e:
+            r = {"ok": False, "why": f"自动授权出错 {e!r}"[:120], "ms": round((time.perf_counter() - t) * 1000), "steps": []}
+        finally:
+            self.coban_authing = False
+        log(f"coban 自动授权（{where}）：{auth_summary(r)}", tag="login")
+        if not r.get("ok") and r.get("texts"):
+            log(f"   停下时页面上的按钮：{r.get('texts')}", tag="login")
+        if tl:
+            tl.mark("coban 自动授权", f"{'✔' if r.get('ok') else '✘'} {r.get('why')}", start=t)
+        self.auth_record(f"自动授权（{where}）", None, True if r.get("ok") else None)
+        if r.get("ok"):
+            self.coban_state["me"] = 200
+            self.coban_checks.append((time.time(), True))
+            try:
+                if urlparse(self.coban_page.url).path not in ("", "/"):
+                    await self.open_coban_prewarm()      # 回到 coban 首页（付款单页面要停在首页等）
+            except Exception:
+                pass
+        return bool(r.get("ok"))
+
+    async def coban_reauth(self, where: str, wait_s: float = 600) -> bool:
+        """失效后的处理：先自动授权；不行再提醒你并等你登录（每 3 秒查一次）。"""
+        if await self.coban_try_auto(where):
+            return True
+        await self.coban_auth_alert(where)
+        return await self.wait_coban_auth(wait_s)
+
     async def coban_auth_alert(self, where: str) -> None:
         """coban 授权失效：提醒 + 打开 coban 首页给你登录。程序不替你点登录 / 本人確認（只打开页面）。"""
         self.coban_alerting = True
         log(f"🔑🔑 coban 登录 / 授权已失效（{where}）：开售付款时会先跳到 pixiv 的登录 /「本人確認」页再回来，"
-            "第 4 轮因此多花了 38 秒。现在请在 Chrome 里刚打开的 coban 标签页点「ログイン」（如果出现「本人確認 / 続ける」"
+            "第 4 轮因此多花了 38 秒。" + ("（自动授权没成功，原因见上一行）" if self.cfg.coban_auto_auth else "") +
+            "现在请在 Chrome 里刚打开的 coban 标签页点「ログイン」（如果出现「本人確認 / 続ける」"
             "就点它），回到 coban 首页、看到余额就好了。程序每 3 秒查一次，恢复后自动继续，不用重启。", tag="login")
         await notify(self.cfg, f"🔑 coban 授权已失效（{where}），请马上在 Chrome 里登录 coban",
                      event="need_human", title="🔑 coban 需要重新登录")
@@ -804,6 +841,8 @@ class Bot:
             ok, det = await self.coban_auth_state()
             self.auth_record("保活", None, ok)
             if ok is False:
+                if await self.coban_try_auto("等待开售期间的定时检查"):
+                    continue
                 await self.coban_auth_alert("等待开售期间的定时检查")
                 while not await self.wait_coban_auth(600) and not self.stopping:
                     await self.coban_auth_alert("仍未登录")
@@ -829,6 +868,8 @@ class Bot:
         if ok is False and not self.login_alerting:
             self.spawn(self._relogin_bg("开售前检查"))
         if cok is False and not self.coban_alerting:
+            if await self.coban_try_auto("开售前检查"):
+                return
             await self.coban_auth_alert("开售前检查")
             self.spawn(self.wait_coban_auth(600))
 
@@ -1816,6 +1857,30 @@ class Bot:
                 pass
         usage_path = None
         stage, since, reloaded = None, None, set()
+        auth_task: asyncio.Task | None = None
+
+        async def auto_auth() -> None:
+            """付款页跳登录（第 16 轮）：在这个页面上自动点「ログイン」→ 选择账号，授权完成后页面自己回到付款单。"""
+            r = await coban_auto_auth(page, timeout=45, open_home=False)
+            mark("coban：自动授权完成" if r.get("ok") else "coban：自动授权没成功", f"{r.get('ms')}ms {r.get('why')}")
+            log(f"coban 付款页自动授权：{auth_summary(r)}", tag=tag)
+            self.auth_record("付款时自动授权", None, True if r.get("ok") else None)
+            if not r.get("ok"):
+                log(f"⚠ 自动授权没成功（页面按钮 {r.get('texts')}）：请马上在打开的页面里自己登录 / 授权", tag=tag)
+                await notify(self.cfg, f"⚠ coban 自动授权没成功，请马上在 Chrome 里完成（商品 {names}）",
+                             event="need_human", title="⚠ coban 要求登录")
+
+        async def login_needed(where: str) -> None:
+            nonlocal auth_task
+            if not once("login", "coban：需要登录（跳到 pixiv 登录 / 授权）", where):
+                return
+            if self.cfg.coban_auto_auth:
+                log("⚠ coban 要求登录：程序自动授权（点「ログイン」→ 选择你的 pixiv 账号），完成后回到付款单", tag=tag)
+                auth_task = asyncio.create_task(auto_auth())
+            else:
+                log("⚠ coban 要求登录：请马上在打开的页面里登录 / 授权（下次开售前先在 Chrome 里登录 coban）", tag=tag)
+                await notify(self.cfg, f"⚠ coban 要求登录，请马上在 Chrome 里完成（商品 {names}）",
+                             event="need_human", title="⚠ coban 要求登录")
         try:
             while time.time() < t_end and not done.is_set() and not self.stopping:
                 try:
@@ -1827,8 +1892,15 @@ class Bot:
                 st = coban_stage(u.netloc, u.path)
                 if st != stage:
                     stage, since = st, time.monotonic()
+                if stage == "clearance" and "mecheck" not in seen and time.monotonic() - since > 0.4:
+                    seen.add("mecheck")      # 过渡页停住：看是不是没登录（真实页面没登录时停在 /clearance 显示「ログイン」）
+                    if await coban_me(page) in (401, 403):
+                        await login_needed("coban /clearance 显示登录")
+                        continue
                 if coban_watchdog(stage, since, time.monotonic(), reloaded,
-                                  "paywrite" in seen, "ready" in seen, self.cfg.coban_stuck_seconds):
+                                  "paywrite" in seen or (auth_task is not None and not auth_task.done())
+                                  or (stage == "clearance" and "login" in seen), "ready" in seen,
+                                  self.cfg.coban_stuck_seconds):
                     reloaded.add(stage)
                     waited = time.monotonic() - since
                     mark("coban：页面卡住，刷新一次", f"{stage} 停了 {waited:.1f}s")
@@ -1840,10 +1912,7 @@ class Bot:
                     since = time.monotonic()
                     continue
                 if u.netloc.endswith("accounts.pixiv.net") and "login" in u.path:
-                    if once("login", "coban：需要登录（跳到 pixiv 登录 / 授权）"):
-                        log("⚠ coban 要求登录：请马上在打开的页面里登录 / 授权（下次开售前先在 Chrome 里登录 coban）", tag=tag)
-                        await notify(self.cfg, f"⚠ coban 要求登录，请马上在 Chrome 里完成（商品 {names}）",
-                                     event="need_human", title="⚠ coban 要求登录")
+                    await login_needed("pixiv 登录页")
                 elif u.netloc == "coban.pixiv.net" and u.path.startswith("/usages/") and "ready" not in seen:
                     usage_path = u.path
                     once("usage", "coban 付款页打开（/usages，利用内容の確認）")
@@ -1871,6 +1940,8 @@ class Bot:
                     once("left", "coban 付款页之后的页面", f"{u.netloc}{idpat.sub('#', u.path)[:40]}")
                 await asyncio.sleep(0.1 if "ready" not in seen else 0.5)
         finally:
+            if auth_task and not auth_task.done():
+                auth_task.cancel()
             for ev, fn in (("request", on_req), ("response", on_resp)):
                 try:
                     page.remove_listener(ev, fn)

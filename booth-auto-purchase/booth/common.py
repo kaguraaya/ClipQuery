@@ -103,6 +103,7 @@ class Config:
     hedge_ms: int = 1500               # 确认页请求这么久没回来 → 再发一个一样的（谁先回来用谁）；加购则改为读购物车看是否已加入；0 = 关
     coban_stuck_seconds: float = 3.0   # coban 过渡页 / 付款页卡住（白屏、按钮没出来）这么久 → 刷新一次
     coban_ping_minutes: float = 5.0    # coban：等待开售期间每隔多久在预开的 coban 页读一次 users/me（保活 + 检查授权）；0 = 不查
+    coban_auto_auth: bool = True       # coban 授权失效时程序替你点「ログイン」→ 选择 pixiv 账号（不输密码、不点付款）；false = 只提醒
     login_check_minutes: float = 10.0  # 等待开售期间每隔多久检查一次 BOOTH 结算登录（pixiv 授权会过期）；0 = 只在预检时查
     token_premint: bool = False        # 实验：计划开售前 10 秒先生成好一个 reCAPTCHA 令牌（有效 2 分钟），发现有货时直接用
     pay_no_click: bool = False         # 试验用（probe_lab L7 page 模式）：停在 pixiv 支付页，不点确认（不会触发 3D 验证）
@@ -222,6 +223,7 @@ def load_config(path: str | os.PathLike) -> Config:
         coban_stuck_seconds=max(1.0, float(co.get("coban_stuck_seconds", 3.0) or 3.0)),
         login_check_minutes=max(0.0, float(co.get("login_check_minutes", 10) or 0)),
         coban_ping_minutes=max(0.0, float(co.get("coban_ping_minutes", 5) or 0)),
+        coban_auto_auth=bool(co.get("coban_auto_auth", True)),
         http_step3=bool(co.get("http_step3", True)),
         legacy_dom_wait=bool(co.get("legacy_dom_wait", False)),
         legacy_cookie_sync=bool(co.get("legacy_cookie_sync", False)),

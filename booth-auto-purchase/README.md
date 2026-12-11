@@ -345,6 +345,7 @@ run.bat node_test --test-item <测试商品ID>
 #     第 7 轮实测：金额不对 → 服务器把你退回购物车（不下单、没有付款单）→ 判为 rejected。
 #     程序不会点付款；付款页金额不对时绝不付款。--page-reps N 顺便测 coban 付款页几种打开方式的速度
 run.bat probe_amount <测试商品ID> --delta 0 100 -1 --page-reps 4 --payment pixivcoban
+#     第 16 轮：提交前先查 coban 登录和余额；授权失效会自动授权（点「ログイン」→ 选择账号，不输密码、不点付款）
 
 # 10) 运费体检（需要 Chrome 已登录）：同一家店现在有货的商品，加购到确认页读金额（不提交），算出运费后自动移出购物车。
 #     购物车里有这家店的东西时不会动它。报告：logs/shipping-*.json，并给出 max_extra_yen 建议

@@ -40,6 +40,7 @@ import httpx
 
 from booth.checkout import (FAILED, NEED_COBAN, PIXIV_CARD_CONFIRM, _submit_create_flag, fast_prepare, make_marker,
                             open_launchpad_page, warm_recaptcha)
+from booth.coban_auth import auth_summary, coban_auto_auth, coban_balance_now, coban_me
 from booth.common import JS_CART_REMOVE, JS_CART_ADD, LOG_DIR, connect, load_config, log, pick_variations, resolve_proxy
 from probe_shipping import JS_SHOP_CART
 
@@ -114,16 +115,59 @@ def med(xs):
     return round(statistics.median(xs)) if xs else None
 
 
-async def wait_ready(page, timeout: float = 15.0) -> bool:
-    """每 25ms 看一次「支払う」可点。页面跳转（/clearance → /usages）时 evaluate 会报错，忽略继续等。"""
+async def wait_ready(page, timeout: float = 15.0, info: dict | None = None, auth: bool = True,
+                     need: int | None = None) -> bool:
+    """每 25ms 看一次「支払う」可点。页面跳转（/clearance → /usages）时 evaluate 会报错，忽略继续等。
+    第 16 轮：页面跳到 pixiv 登录 / coban /clearance 停在「ログイン」时，先自动授权（auth=True，只点登录和选择账号，
+    不输密码、不点付款），授权用的时间不算在 timeout 里；余额比 need 少时「支払う」不会出现（只有チャージ），
+    付款页打开 2 秒后就不再等。info 里记下原因（why）和授权结果（auth）。每 5 秒打印一次在等什么。"""
+    info = info if info is not None else {}
     end = time.perf_counter() + timeout
+    t_note = time.perf_counter() + 5
+    t_usage = None
+    me_checked = False
     while time.perf_counter() < end:
+        try:
+            u = urlparse(page.url)
+        except Exception:
+            info["why"] = "页面不可用"
+            return False
+        login = u.netloc == "accounts.pixiv.net"
+        if u.netloc == "coban.pixiv.net" and u.path.startswith("/clearance") and not me_checked:
+            await asyncio.sleep(0.4)
+            me_checked = True
+            login = await coban_me(page) in (401, 403)
+        if login and "auth" not in info:
+            if not auth:
+                info["why"] = "coban 要求登录（没开自动授权）"
+                return False
+            log("coban 要求登录 → 自动授权（点「ログイン」→ 选择 pixiv 账号；不输密码、不点付款）…", tag="amount")
+            t_a = time.perf_counter()
+            r = await coban_auto_auth(page, timeout=45, open_home=False)
+            info["auth"] = auth_summary(r)
+            log(f"自动授权：{info['auth']}", tag="amount")
+            end += time.perf_counter() - t_a
+            if not r.get("ok"):
+                info["why"] = "自动授权没成功"
+                return False
+            continue
+        if u.netloc == "coban.pixiv.net" and u.path.startswith("/usages/"):
+            t_usage = t_usage or time.perf_counter()
+            if need is not None and info.get("balance") is not None and info["balance"] < need \
+                    and time.perf_counter() - t_usage > 2:
+                info["why"] = f"coban 余额 {info['balance']} 不够付 {need}：付款页上没有「支払う」（只能チャージ），不再等"
+                return False
         try:
             if await page.evaluate(JS_COBAN_READY):
                 return True
         except Exception:
             pass
+        if time.perf_counter() > t_note:
+            t_note = time.perf_counter() + 5
+            log(f"还在等 coban「支払う」可点：现在在 {u.netloc}{u.path[:24]}（最多再等 {end - time.perf_counter():.0f} 秒）",
+                tag="amount")
         await asyncio.sleep(0.025)
+    info["why"] = info.get("why") or f"{timeout:.0f} 秒内「支払う」没有变成可点"
     return False
 
 
@@ -201,6 +245,42 @@ async def cancel_pixiv(page, info: dict) -> str:
     return "没找到取消链接（这笔订单没有付款，请到 BOOTH 订单列表确认它会自动作废）"
 
 
+async def coban_precheck(ctx, price: int) -> dict:
+    """提交前先看 coban：没登录就自动授权（第 16 轮，按你的要求）；读余额。余额不够只影响「支払う」出不出现，
+    金额照样能从 coban 接口读到，所以实验照常进行，只是提醒你。"""
+    cp = await ctx.new_page()
+    res: dict = {}
+    try:
+        await cp.goto(COBAN_HOME, wait_until="domcontentloaded", timeout=20000)
+        me = await coban_me(cp)
+        res["me"] = me
+        if me in (401, 403):
+            log("coban 授权已失效 → 先自动授权（点「ログイン」→ 选择 pixiv 账号；不输密码、不点付款）…", tag="amount")
+            r = await coban_auto_auth(cp, timeout=45)
+            res["auth"] = auth_summary(r)
+            res["auth_ms"] = r.get("ms")
+            log(f"自动授权：{res['auth']}", tag="amount")
+            if not r.get("ok"):
+                log("⚠ 自动授权没成功：请在 Chrome 的 coban 页面上自己登录后再跑（付款页会要求登录）", tag="amount")
+                return res
+            if urlparse(cp.url).path not in ("", "/"):
+                await cp.goto(COBAN_HOME, wait_until="domcontentloaded", timeout=20000)
+        res["balance"] = await coban_balance_now(cp)
+        b = res["balance"]
+        log(f"coban：{'已登录' if res.get('auth') is None else '授权完成'}，余额 {b if b is not None else '读不到'}", tag="amount")
+        if b is not None and b < price:
+            log(f"⚠ coban 余额 {b} 不够付这件商品（{price} 円 + 运费）：付款页上不会出现「支払う」，"
+                "实验照样能读金额，但 --allow-pay 用不了；正式开售前一定要充够（4 件 + 运费）", tag="amount")
+    except Exception as e:
+        res["err"] = repr(e)[:120]
+    finally:
+        try:
+            await cp.close()
+        except Exception:
+            pass
+    return res
+
+
 async def probe(ctx, t: dict, cfg, delta: int, ask, page_reps: int = 0, allow_pay: bool = False,
                 seed: int | None = None) -> dict:
     """t = {item, sub, uuid, vid, price}。ask(提示) → 你输入的文字（测试时换成假的）。"""
@@ -220,6 +300,8 @@ async def probe(ctx, t: dict, cfg, delta: int, ask, page_reps: int = 0, allow_pa
             out["err"] = "结算起跳页打不开（Cloudflare 验证没通过？在 Chrome 里打开 checkout.booth.pm 完成后重试）"
             return out
         await warm_recaptcha(lp)
+        if cfg.payment_type == "pixivcoban":
+            out["coban_pre"] = await coban_precheck(ctx, t["price"])
         ans = (await ask(f"\n[金额实验] 测试商品 {t['item']}（{t['price']} 円 + 运费），提交时金额改成「确认页金额 {delta:+d}」，"
                          f"停在付款页、程序不会点付款。按回车开始，输入 q 取消：")).strip().lower()
         if ans == "q":
@@ -259,7 +341,11 @@ async def probe(ctx, t: dict, cfg, delta: int, ask, page_reps: int = 0, allow_pa
         shown: list[int] = []
         if res.status == NEED_COBAN or urlparse(lp.url).netloc == "coban.pixiv.net":
             t_c = time.perf_counter()
-            ready = await wait_ready(lp, 20)
+            wi = {"balance": (out.get("coban_pre") or {}).get("balance")}
+            ready = await wait_ready(lp, 20, wi, need=s)
+            out["coban_wait"] = wi
+            if not ready:
+                log(f"「支払う」没有变成可点：{wi.get('why')}（金额照样从 coban 接口读）", tag="amount")
             # 提交发出 → 「支払う」可点（T 里的时间都是相对 t0 的毫秒）
             out["coban_ready_ms"] = round((time.perf_counter() - t0) * 1000 - (T.get("create_sent") or 0)) \
                 if ready else None
@@ -286,7 +372,10 @@ async def probe(ctx, t: dict, cfg, delta: int, ask, page_reps: int = 0, allow_pa
         log(f"结论：{msg}", tag="amount")
         coban = out.get("coban_path_ok")
         usage_url = lp.url if coban else None
-        if coban and page_reps > 0:
+        short = ((out.get("coban_wait") or {}).get("why") or "").startswith("coban 余额")
+        if coban and page_reps > 0 and short:
+            log("余额不够、付款页上没有「支払う」：跳过打开速度测试（充值后再测）", tag="amount")
+        elif coban and page_reps > 0:
             log(f"在这张没付款的 coban 付款单上测 {page_reps} 轮打开速度（只打开、不点）…", tag="amount")
             out["coban_reps"] = await coban_page_reps(ctx, lp, usage_url, page_reps, random.Random(seed))
             log(f"打开到「支払う」可点 P50：{out['coban_reps']['p50']}（失败 {out['coban_reps']['fails']}）", tag="amount")
@@ -390,4 +479,8 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\n已中断（Ctrl+C）。如果已经提交到了 coban 付款页：那张付款单没有付款，15 分钟后自动失效；"
+              "BOOTH 订单列表里可能有一条未付款订单，会自动取消。测试商品如果还在购物车里请手动移出。")

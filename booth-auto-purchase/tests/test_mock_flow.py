@@ -40,7 +40,13 @@ class MockBooth:
                  cart_double=False, check_amount=False, cart_302=False, add_resp_delay=0.0, add_commit_delay=0.0,
                  coban_login=True, coban_balance=5000, coban_amount_delta=0, coban_blank_n=0,
                  signed_out_s=0.0, checkout_signin=False, add_stall_n=0, step3_stall_n=0,
-                 coban_out_s=0.0, recompute_amount=False, amount_bounce=False):
+                 coban_out_s=0.0, recompute_amount=False, amount_bounce=False,
+                 pixiv_pw=False, coban_drop_on_create=False):
+        self.pixiv_pw = pixiv_pw                    # pixiv 本身也退出了：选择账号页变成要输密码的登录页
+        self.coban_drop_on_create = coban_drop_on_create  # 下单（create）的一刻 coban 授权过期 → 付款页 /clearance 显示「ログイン」
+        self.pixiv_selected = False
+        self.coban_return = "/"
+        self.coban_auth_clicks = []                 # 自动授权点了哪些按钮（按钮 id）
         self.amount_bounce = amount_bounce          # 金额对不上 → 302 回购物车（第 7 轮实测的真实行为），商品留在购物车
         self.recompute_amount = recompute_amount    # True = 服务器按购物车重新算金额（不照抄提交的 amount_of_customer_payment）
         self.coban_login = coban_login              # coban 已登录（/api/v1/users/me 200）；False = 401，过渡页跳 pixiv 登录
@@ -275,6 +281,8 @@ class MockBooth:
                 assert form.get("authenticity_token") == "CSRF" and form.get("amount_of_customer_payment"), form
                 self.create_forms = getattr(self, "create_forms", []) + [form]
                 self.created += 1
+                if self.coban_drop_on_create:
+                    self.coban_login = False
                 self.order_amount = self.amount() if self.recompute_amount else \
                     int(form.get("amount_of_customer_payment") or 0)
                 self.cart.clear()
@@ -312,6 +320,26 @@ class MockBooth:
                 "?'TOKEN':'BAD'),150))}}};" % RC_KEY))
         if host == "coban.pixiv.net":
             return await self.coban(route, path, m, html)
+        if host == "oauth.secure.pixiv.net" and path == "/v2/auth/authorize":
+            # 抓包：先去 accounts.pixiv.net 选择账号，选完再回到这里 → coban /auth/callback
+            if self.pixiv_selected:
+                self.pixiv_selected = False
+                return await route.fulfill(status=302, headers={"location": "https://coban.pixiv.net/auth/callback?code=C"})
+            return await route.fulfill(status=302, headers={
+                "location": "https://accounts.pixiv.net/login?prompt=select_account&source=coban"})
+        if host == "accounts.pixiv.net" and path == "/account-selected" and m == "POST":
+            self.coban_auth_clicks.append("account")
+            self.pixiv_selected = True
+            return await route.fulfill(status=302, headers={"location": "https://oauth.secure.pixiv.net/v2/auth/authorize?x=2"})
+        if host == "accounts.pixiv.net" and path == "/login":
+            if self.pixiv_pw:
+                return await html("<h1>ログイン</h1><input type=text name=id><input type=password name=pw>"
+                                  "<button>ログイン</button>")
+            # 选择账号页（React 300ms 后才渲染出来）：「別のアカウント」不能点
+            return await html("<div id=root></div><script>setTimeout(()=>{document.getElementById('root').innerHTML="
+                              "'<a href=\"/login?other=1\" onclick=\"window.__bad=1\">別のアカウントでログイン</a>"
+                              "<form method=post action=\"/account-selected\"><input type=hidden name=tt value=x>"
+                              "<button type=submit>テストユーザー</button></form>'},300)</script>")
         if host == "accounts.pixiv.net":
             return await html("pixiv ログイン")
         if host == "accounts.booth.pm" and path.startswith("/orders"):
@@ -337,22 +365,39 @@ class MockBooth:
             self.coban_pays += 1
             self.log.append("COBAN-PAY")
             return await J(200, {"ok": True})
+        login_page = ("<title>pixivcoban - ログイン</title><a href='/signup'>新規登録</a>"
+                      "<button id=login onclick=\"fetch('/api/v1/auth/url',{method:'POST'}).then(r=>r.json())"
+                      ".then(j=>location.href=j.url)\">pixiv IDでログイン</button>")
+        if path == "/api/v1/auth/url" and m == "POST":
+            self.coban_auth_clicks.append("login")
+            # 真实 coban 把「登录完回到哪」记在这次授权里：从付款页 /clearance 发起的回到付款单，否则回首页
+            ref = urlparse(route.request.headers.get("referer") or "").path
+            self.coban_return = f"/usages/{uid}" if ref.startswith("/clearance") else "/"
+            return await J(200, {"url": "https://oauth.secure.pixiv.net/v2/auth/authorize?x=1"})
+        if path == "/auth/callback":
+            self.coban_login, self.coban_out_until = True, 0.0
+            self.log.append("COBAN-AUTHED")
+            return await html(f"<script>setTimeout(()=>location.replace('{self.coban_return}'),100)</script>")
         if path == "/clearance":
-            nxt = f"/usages/{uid}" if logged else "https://accounts.pixiv.net/login?return_to=x"
+            if not logged:          # 真实页面：没登录时停在 /clearance，显示「ログイン」（抓包 2026-12-11）
+                return await html(login_page)
             return await html("<button class='AccountWidget_badgeAnchor__x'></button><button></button>"
-                              f"<script>setTimeout(()=>location.replace('{nxt}'),150)</script>")
+                              f"<script>setTimeout(()=>location.replace('/usages/{uid}'),150)</script>")
         if path.startswith("/usages/"):
             self.coban_usage_loads += 1
             if self.coban_usage_loads <= self.coban_blank_n:
                 self.log.append("COBAN-BLANK")
                 return await html("")
             amt = (self.order_amount or 0) + self.coban_amount_delta
+            can = "false" if self.coban_balance >= amt else "true"   # 余额不够：「支払う」一直不能点（真实页面只能チャージ）
             return await html(
                 f"<h1>利用内容の確認</h1><div>支払いサービス BOOTH</div><div>お支払い額</div><div>{amt:,} コバン</div>"
                 f"<div>残高</div><div>{self.coban_balance:,} コバン</div><button id=pay disabled>支払う</button>"
-                "<script>setTimeout(()=>{document.getElementById('pay').disabled=false},200);"
+                f"<script>setTimeout(()=>{{document.getElementById('pay').disabled={can}}},200);"
                 f"document.getElementById('pay').onclick=()=>fetch('/api/v1/usages/{uid}/payment',{{method:'POST'}})"
                 ".then(()=>location.replace('https://accounts.booth.pm/orders/123'))</script>")
+        if not logged:
+            return await html(login_page)
         return await html("coban top")
 
 
@@ -903,11 +948,11 @@ def node_units() -> bool:
             and NT.base_name("KR03") == "KR03" and NT.base_name("JP05-round3") == "JP05")
 
 
-async def amount_probe_case(recompute: bool, delta: int = 100, bounce: bool = False) -> dict:
+async def amount_probe_case(recompute: bool, delta: int = 100, bounce: bool = False, **mk) -> dict:
     """probe_amount：提交「确认页金额 + delta」，停在 coban 付款页读要付多少；绝不点「支払う」。"""
     import probe_amount as PA
     PA.PAY_WAIT_S = 1.5
-    m = MockBooth(recompute_amount=recompute, amount_bounce=bounce)
+    m = MockBooth(recompute_amount=recompute, amount_bounce=bounce, **mk)
     m.polls = 99                                   # 测试商品现在就能买
     pw, br = await _browser(m.handle)
     try:
@@ -926,6 +971,7 @@ async def amount_probe_case(recompute: bool, delta: int = 100, bounce: bool = Fa
         await pw.stop()
     out["_pays"], out["_asks"], out["_created"] = m.coban_pays, len(asks), m.created
     out["_cart"] = dict(m.cart)
+    out["_auth"] = list(m.coban_auth_clicks)
     print("amount probe", recompute, {k: out.get(k) for k in ("A", "S", "shown", "verdict", "coban_reps", "cleanup")})
     return out
 
@@ -1240,7 +1286,8 @@ async def main() -> None:
     t_s = time.time() - 1
     m = MockBooth(coban_login=False)
     botmod.Bot.COBAN_WAIT_S = 4.0            # 预检等你登录 coban 的时间（正式 600 秒）；等不到也继续运行
-    st = await run_case("[http] coban：没登录", m, dry_run=False, coban_auto_pay=True, watch=2.5, **H)
+    st = await run_case("[http] coban：没登录", m, dry_run=False, coban_auto_pay=True, coban_auto_auth=False,
+                        watch=2.5, **H)
     S = tl_steps(t_s)
     checks.append(("[http] coban 没登录：预检就报出来；下单后跳 pixiv 登录时单独打点、不会点任何东西",
                    st == NEED_COBAN and m.bot.coban_state.get("me") == 401 and m.coban_pays == 0
@@ -1249,13 +1296,44 @@ async def main() -> None:
     m = MockBooth(coban_out_s=4.0)
     t0, t_s = time.monotonic(), time.time() - 1
     st = await run_case("[http] 启动时 coban 授权失效 → 提醒 + 打开 coban 页 → 登录后自动继续", m, dry_run=False,
-                        coban_auto_pay=True, watch=2.5, **H)
+                        coban_auto_pay=True, coban_auto_auth=False, watch=2.5, **H)
     S = tl_steps(t_s)
     checks.append(("[http] 预检发现 coban 没登录：打开 coban 页、提醒、等你登录 → 恢复后照常下单，付款页不再跳登录",
                    st == NEED_COBAN and m.created == 1 and m.bot.coban_state.get("me") == 200
                    and time.monotonic() - t0 > 4.0 and not has(S, "coban：需要登录")
                    and m.bot.coban_login_tab is None))
     botmod.Bot.COBAN_WAIT_S = 600.0
+
+    # 第 16 轮：coban 自动授权（按 2026-12-11 抓包的流程：「ログイン」→ 选择账号页（表单）→ 回到 coban）
+    m = MockBooth(coban_login=False)
+    t_s = time.time() - 1
+    st = await run_case("[http] 启动时 coban 授权失效 → 自动授权", m, dry_run=False, coban_auto_pay=True, watch=2.5, **H)
+    S = tl_steps(t_s)
+    checks.append(("[http] 预检发现 coban 没登录 → 自动点「ログイン」→ 选择账号 → 已登录；不打开提醒页、不点「別のアカウント」；"
+                   "付款页不再跳登录",
+                   st == NEED_COBAN and m.created == 1 and m.bot.coban_state.get("me") == 200
+                   and m.coban_auth_clicks == ["login", "account"] and m.bot.coban_login_tab is None
+                   and not has(S, "coban：需要登录") and m.coban_pays == 1))
+
+    m = MockBooth(coban_drop_on_create=True)
+    t_s = time.time() - 1
+    st = await run_case("[http] 下单时 coban 授权刚好过期 → 付款页上自动授权", m, dry_run=False, coban_auto_pay=True,
+                        watch=4.0, **H)
+    S = tl_steps(t_s)
+    checks.append(("[http] 付款页 /clearance 显示「ログイン」→ 自动授权 → 回到付款单 → 金额核对通过后（auto_pay）点「支払う」",
+                   st == NEED_COBAN and has(S, "coban：需要登录") and has(S, "coban：自动授权完成")
+                   and m.coban_auth_clicks == ["login", "account"] and m.coban_pays == 1))
+
+    m = MockBooth(coban_login=False, pixiv_pw=True)
+    botmod.Bot.COBAN_WAIT_S = 3.0
+    t_s = time.time() - 1
+    st = await run_case("[http] coban 授权失效 + pixiv 也要输密码 → 不输密码，改为提醒", m, dry_run=False,
+                        coban_auto_pay=True, watch=2.5, **H)
+    botmod.Bot.COBAN_WAIT_S = 600.0
+    S = tl_steps(t_s)
+    checks.append(("[http] pixiv 要输密码：自动授权停下（不输密码）→ 照旧提醒你登录；没有付款",
+                   m.bot.coban_state.get("me") == 401 and m.coban_pays == 0 and m.coban_auth_clicks == ["login"]
+                   and has(S, "coban：需要登录")))
 
     m = MockBooth(signed_out_s=4.0)
     t0 = time.monotonic()
@@ -1449,6 +1527,16 @@ async def main() -> None:
     o4 = await amount_probe_case(recompute=False, delta=0, bounce=True)
     checks.append(("运费估错实验对照组（delta 0）：正常到 coban 付款页、判为 control，不付款",
                    o4.get("verdict") == "control" and o4["_created"] == 1 and o4["_pays"] == 0))
+    o5 = await amount_probe_case(recompute=False, delta=0, bounce=True, coban_login=False, coban_balance=500)
+    print("o5", o5.get("coban_pre"), o5.get("coban_wait"))
+    checks.append(("金额实验 + coban 授权失效 + 余额不够（第 16 轮你遇到的情况）：提交前自动授权；付款页没有「支払う」时 2 秒就不等了，"
+                   "金额照样从接口读到 → control，不付款",
+                   o5.get("verdict") == "control" and o5["_auth"] == ["login", "account"]
+                   and (o5.get("coban_pre") or {}).get("balance") == 500
+                   and "余额" in ((o5.get("coban_wait") or {}).get("why") or "") and o5["_pays"] == 0))
+    o6 = await amount_probe_case(recompute=False, delta=0, bounce=True, coban_drop_on_create=True)
+    checks.append(("金额实验：提交后付款页才要求登录 → 付款页上自动授权，回到付款单读金额 → control，不付款",
+                   o6.get("verdict") == "control" and "auth" in (o6.get("coban_wait") or {}) and o6["_pays"] == 0))
     o2 = await amount_probe_case(recompute=True)
     checks.append(("运费估错实验（服务器重新算金额）：判为 recomputed；--allow-pay 时只问你、程序自己不点（模拟你输入回车但没点 → 没有付款）",
                    o2.get("verdict") == "recomputed" and o2["_pays"] == 0 and o2["_asks"] == 2

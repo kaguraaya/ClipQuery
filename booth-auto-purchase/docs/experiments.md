@@ -272,6 +272,8 @@ node_test_windows.bat
 
 ```
 # 0. 和以前一样：booth.pm 右上角是头像；coban.pixiv.net 能看到余额。
+#    第 16 轮：coban 授权失效时程序会自动授权（点「ログイン」→ 选择你的 pixiv 账号），不用你点；
+#    coban 余额要 ≥ 测试商品 + 运费（这次 500 < 1270，付款页没有「支払う」）。余额不够实验也能读金额，但测不了打开速度和 --allow-pay
 
 # 1. 金额对照（同一次运行里：0 = 对照，100 = 多写，-1 = 少写；都不付款）
 run.bat probe_amount <测试商品ID> --delta 0 100 -1 --payment pixivcoban
