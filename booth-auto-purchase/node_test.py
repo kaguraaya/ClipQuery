@@ -1,6 +1,7 @@
 """节点一键测速（只读、不登录、不下单）。双击 node_test_windows.bat，或：
 
     run.bat node_test
+    run.bat node_test --relabel "2026-12-11 19:35" JP04     # 名字填错了：把那个时间测的那一次改成 JP04（会先备份）
 
 1. 输入节点名字或编号 → 回车
 2. 确认页：显示现在的出口 IP / 机房、要测的内容和大约多久；一切就绪直接回车（L = 加测 10 分钟长时间稳定性，q = 返回）
@@ -431,6 +432,35 @@ def base_name(name: str) -> str:
     return n or name
 
 
+def relabel(path: Path, when: str, new_name: str) -> list[str]:
+    """把 node-results.jsonl 里「时间以 when 开头」的那一次测试改名（测的时候节点名写错了）。改之前先备份。
+    when 写到分钟，如 "2026-12-11 19:35"；同一分钟有多次就都列出来、不改。"""
+    if not path.exists():
+        return [f"没找到 {path}"]
+    lines = path.read_text(encoding="utf-8").splitlines()
+    hits = []
+    for i, line in enumerate(lines):
+        try:
+            d = json.loads(line)
+        except Exception:
+            continue
+        if str(d.get("time", "")).startswith(when.strip()):
+            hits.append((i, d))
+    if not hits:
+        return [f"没有时间以「{when}」开头的测试记录（时间格式如 2026-12-11 19:35，可以在排行或 node-*.json 文件名里看到）"]
+    if len(hits) > 1:
+        return [f"「{when}」对应 {len(hits)} 次测试：" + "、".join(f"{d['name']} {d['time']}" for _, d in hits) + "，请把时间写得更精确"]
+    i, d = hits[0]
+    old = d.get("name")
+    d["name"] = new_name
+    d["relabeled_from"] = old
+    lines[i] = json.dumps(d, ensure_ascii=False)
+    bak = path.with_suffix(".jsonl.bak")
+    bak.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return [f"已把 {d['time']} 那一次从「{old}」改成「{new_name}」（原文件备份为 {bak.name}）"]
+
+
 def ranking(path: Path) -> list[str]:
     runs: dict = {}
     if path.exists():
@@ -544,7 +574,13 @@ async def main() -> None:
     ap.add_argument("--long", action="store_true", help="加测 10 分钟长时间稳定性")
     ap.add_argument("--no-browser", action="store_true")
     ap.add_argument("--test-item", type=int, default=-1, help="G 结算链路用的有货测试商品 ID（0 = 不测）")
+    ap.add_argument("--relabel", nargs=2, metavar=("时间", "新名字"),
+                    help='测的时候名字写错了：--relabel "2026-12-11 19:35" JP04 → 改名后打印排行并退出')
     a = ap.parse_args()
+    if a.relabel:
+        for line in relabel(LOG_DIR / RESULTS, a.relabel[0], a.relabel[1]) + [""] + ranking(LOG_DIR / RESULTS):
+            print(line)
+        return
     cfg = None
     try:
         cfg = load_config(a.config)

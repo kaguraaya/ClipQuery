@@ -941,6 +941,16 @@ def node_units() -> bool:
                             dict(base, name="A_r3", origin=dict(base["origin"], p50=100))]),
                  encoding="utf-8")
     rk = NT.ranking(p)
+    # 名字填错了：按时间改名（同一时间前缀有多次时不改）
+    rows = [dict(base, name="X", time="2026-12-11 19:31"), dict(base, name="Y", time="2026-12-11 19:35")]
+    p2 = common.LOG_DIR / "unit-node-relabel.jsonl"
+    p2.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in rows), encoding="utf-8")
+    amb = NT.relabel(p2, "2026-12-11 19:3", "X")
+    done = NT.relabel(p2, "2026-12-11 19:35", "X")
+    names = [json.loads(x)["name"] for x in p2.read_text(encoding="utf-8").splitlines()]
+    ok = ok and "请把时间写得更精确" in amb[0] and "改成「X」" in done[0] and names == ["X", "X"]
+    p2.unlink(missing_ok=True)
+    p2.with_suffix(".jsonl.bak").unlink(missing_ok=True)
     p.unlink(missing_ok=True)
     ia, ib = next(i for i, x in enumerate(rk) if x.strip().startswith("A")), next(i for i, x in enumerate(rk) if x.strip().startswith("B"))
     return (ok and ia < ib and any("推荐：A" in x for x in rk) and sum(1 for x in rk if x.strip().startswith("A ")) == 1
