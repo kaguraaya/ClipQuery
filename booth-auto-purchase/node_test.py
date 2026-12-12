@@ -37,7 +37,7 @@ from pathlib import Path
 
 import httpx
 
-from booth.common import LOG_DIR, load_config, log, resolve_proxy
+from booth.common import LOG_DIR, done_sound, load_config, log, resolve_proxy
 from probe_egress import mask_ip, parse_trace, pct
 
 IDLE_GAPS = [5, 10, 20, 30, 45, 60]
@@ -660,6 +660,8 @@ async def main() -> None:
                 f.write(json.dumps({k: v for k, v in r.items() if k != "new_conn"}, ensure_ascii=False) + "\n")
             for x in ranking(res_path):
                 log(x, tag="node")
+            if not a.name:
+                done_sound()                    # 这个节点测完了（提示你切换下一个节点）
             break
         if a.name:
             return

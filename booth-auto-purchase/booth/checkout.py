@@ -1209,7 +1209,9 @@ async def _after_create(page, T: dict, amount: int | None, cfg: Config | None = 
         r.pay_info = info or None
         return r
     if c in (NEED_COBAN, NEED_3DS):
-        return CheckoutResult(c, page.url, "订单已提交，等待支付确认（付款完成才占住库存，请马上确认）", T, amount, page=page)
+        msg = ("已锁单：订单已生成、库存已占住（coban 未付款 15 分钟后自动取消），请在 coban 付款页点「支払う」"
+               if c == NEED_COBAN else "订单已提交，等待支付确认（银行卡：付款完成才占住库存，请马上确认）")
+        return CheckoutResult(c, page.url, msg, T, amount, page=page)
     host, path = _path(page.url)
     if host == "checkout.booth.pm" and path.startswith("/checkout/step"):
         p = await snapshot(page, "create-back")

@@ -254,10 +254,49 @@ def _want(cfg: Config, event: str) -> bool:
     return "all" in ev or event in ev
 
 
+# 第 18 轮：推送对抢购速度的影响
+#   - 新建 httpx 客户端要加载证书库（实测首次约 50ms、之后约 9ms 的同步 CPU），以前「发现有货」的推送排在购买任务前面，
+#     这段时间整个事件循环停住 → 加购晚发出。现在启动时建好一个客户端反复用（notify_warm），发的时候不再加载证书；
+#   - 「发现有货 / 启动 / 一般信息」这类不急的推送，在购买关键窗口里（发现有货后 NOTIFY_HOLD_S 秒）先排队，窗口过了再发；
+#     「已锁单 / 需要人工 / 支付完成」这些急的照常马上发（它们本来就在提交订单之后）。
+NOTIFY_HOLD_S = 4.0
+URGENT_EVENTS = ("locked", "need_human", "paid", "error")
+_NOTIFY_HOLD_UNTIL = 0.0
+_NOTIFY_CLIENTS: dict = {}
+
+
+def notify_hold(seconds: float = NOTIFY_HOLD_S) -> None:
+    """进入购买关键窗口：这段时间里不急的推送先排队（发现有货时调用）。"""
+    global _NOTIFY_HOLD_UNTIL
+    _NOTIFY_HOLD_UNTIL = max(_NOTIFY_HOLD_UNTIL, time.monotonic() + seconds)
+
+
+def _notify_client(cfg: Config):
+    import httpx
+    px = resolve_proxy(cfg)
+    c = _NOTIFY_CLIENTS.get(px)
+    if c is None or c.is_closed:
+        c = _NOTIFY_CLIENTS[px] = httpx.AsyncClient(timeout=8, proxy=px)
+    return c
+
+
+def notify_warm(cfg: Config | None) -> None:
+    """启动时（开售前很久）先把推送用的客户端建好：证书库在这时候加载，不在抢购时。"""
+    if cfg is not None and (cfg.discord_webhook or (cfg.telegram_bot_token and cfg.telegram_chat_id)
+                            or cfg.serverchan_sendkey):
+        try:
+            _notify_client(cfg)
+        except Exception:
+            pass
+
+
 async def _send(cfg: Config, msg: str, event: str, title: str) -> None:
     try:
-        import httpx
-        async with httpx.AsyncClient(timeout=8, proxy=resolve_proxy(cfg)) as c:
+        if event not in URGENT_EVENTS:
+            while (wait := _NOTIFY_HOLD_UNTIL - time.monotonic()) > 0:
+                await asyncio.sleep(wait)
+        c = _notify_client(cfg)
+        if True:
             jobs = []
             if cfg.discord_webhook:
                 jobs.append(c.post(cfg.discord_webhook, json={"content": msg[:1900]}))
@@ -290,8 +329,16 @@ async def notify(cfg: Config | None, msg: str, event: str = "info", title: str =
 
 
 async def flush_notify(timeout: float = 10.0) -> None:
+    global _NOTIFY_HOLD_UNTIL
+    _NOTIFY_HOLD_UNTIL = 0.0          # 程序要结束了：排队的推送马上发
     if _NOTIFY_TASKS:
         await asyncio.wait(list(_NOTIFY_TASKS), timeout=timeout)
+    for c in list(_NOTIFY_CLIENTS.values()):
+        try:
+            await c.aclose()
+        except Exception:
+            pass
+    _NOTIFY_CLIENTS.clear()
 
 
 def system_proxy() -> str | None:
@@ -324,6 +371,22 @@ def _beep_blocking() -> None:
             import winsound
             for _ in range(3):
                 winsound.Beep(1500, 250)
+        else:
+            print("\a", end="", flush=True)
+    except Exception:
+        pass
+
+
+def done_sound() -> None:
+    """一项测试 / 任务跑完的提示音（第 18 轮）：上升的三声，和需要你处理时的三声高音区分开。
+    同步播放约 0.6 秒，只在任务结束、不再计时的时候调用。环境变量 BOOTH_NO_BEEP=1 关闭。"""
+    if os.environ.get("BOOTH_NO_BEEP"):
+        return
+    try:
+        if os.name == "nt":
+            import winsound
+            for f in (880, 1175, 1568):
+                winsound.Beep(f, 180)
         else:
             print("\a", end="", flush=True)
     except Exception:

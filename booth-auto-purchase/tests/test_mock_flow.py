@@ -41,7 +41,8 @@ class MockBooth:
                  coban_login=True, coban_balance=5000, coban_amount_delta=0, coban_blank_n=0,
                  signed_out_s=0.0, checkout_signin=False, add_stall_n=0, step3_stall_n=0,
                  coban_out_s=0.0, recompute_amount=False, amount_bounce=False,
-                 pixiv_pw=False, coban_drop_on_create=False):
+                 pixiv_pw=False, coban_drop_on_create=False, pixiv_security=None):
+        self.pixiv_security = pixiv_security        # 第 18 轮：选完账号后插一页「セキュリティ確認」（"skip" 有跳过按钮 / "noskip" 没有）
         self.pixiv_pw = pixiv_pw                    # pixiv 本身也退出了：选择账号页变成要输密码的登录页
         self.coban_drop_on_create = coban_drop_on_create  # 下单（create）的一刻 coban 授权过期 → 付款页 /clearance 显示「ログイン」
         self.pixiv_selected = False
@@ -330,7 +331,24 @@ class MockBooth:
         if host == "accounts.pixiv.net" and path == "/account-selected" and m == "POST":
             self.coban_auth_clicks.append("account")
             self.pixiv_selected = True
+            if self.pixiv_security:
+                return await route.fulfill(status=302, headers={"location": "https://accounts.pixiv.net/security-confirmation"})
             return await route.fulfill(status=302, headers={"location": "https://oauth.secure.pixiv.net/v2/auth/authorize?x=2"})
+        if host == "accounts.pixiv.net" and path == "/security-confirmation":
+            # 真实页面（web.dev 的 pixiv 案例）：登录后推荐パスキー / 确认安全设置；有「スキップ」。设置类按钮绝不能点
+            skip = ("<a id=skip href=\"/security-skip\">スキップ</a>" if self.pixiv_security == "skip" else "")
+            return await html("<title>セキュリティ確認</title><div id=root></div><script>setTimeout(()=>{"
+                              "document.getElementById('root').innerHTML='<h1>セキュリティ確認</h1>"
+                              "<p>パスキーを設定すると、パスワードなしで安全にログインできます</p>"
+                              "<button onclick=\"fetch(\\'/security-bad\\')\">パスキーを試す</button>"
+                              "<button onclick=\"fetch(\\'/security-bad\\')\">2段階認証を設定する</button>"
+                              + skip + "'},200)</script>")
+        if host == "accounts.pixiv.net" and path == "/security-bad":
+            self.coban_auth_clicks.append("security-setup")
+            return await route.fulfill(status=200, body="")
+        if host == "accounts.pixiv.net" and path == "/security-skip":
+            self.coban_auth_clicks.append("skip")
+            return await route.fulfill(status=302, headers={"location": "https://oauth.secure.pixiv.net/v2/auth/authorize?x=3"})
         if host == "accounts.pixiv.net" and path == "/login":
             if self.pixiv_pw:
                 return await html("<h1>ログイン</h1><input type=text name=id><input type=password name=pw>"
@@ -916,6 +934,42 @@ def coban_watchdog_unit() -> bool:
             and not W("usages", 0, 60, set(), False, True) and not W(None, 0, 60, set(), False, False))
 
 
+async def notify_units() -> bool:
+    """第 18 轮：Server酱³ 推送不拖慢抢购 —— 客户端复用（不在抢购时加载证书）、关键窗口里不急的推送排队、急的马上发。"""
+    import booth.common as C
+    sent = []
+    t0 = time.monotonic()
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        sent.append((round(time.monotonic() - t0, 2), json.loads(req.content).get("title"), req.url.host))
+        return httpx.Response(200, json={"code": 0})
+    cfg = make_cfg()
+    cfg.serverchan_sendkey = "sctp123tTESTKEY"
+    made = []
+    orig = C._notify_client
+
+    def fake_client(c):
+        if not made:
+            made.append(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+        return made[0]
+    C._notify_client = fake_client
+    try:
+        C.notify_hold(0.6)
+        t1 = time.perf_counter()
+        await C.notify(cfg, "发现有货", event="detected", title="detected")
+        await C.notify(cfg, "已锁单", event="locked", title="locked")
+        call_ms = (time.perf_counter() - t1) * 1000
+        await asyncio.sleep(0.3)
+        early = list(sent)
+        await C.flush_notify(5)
+    finally:
+        C._notify_client = orig
+    print("notify units", early, sent, round(call_ms, 1))
+    return (call_ms < 20 and [x[1] for x in early] == ["locked"]
+            and [x[1] for x in sent] == ["locked", "detected"] and sent[1][0] >= 0.5
+            and all(h == "123.push.ft07.com" for *_, h in sent) and len(made) == 1)
+
+
 def node_units() -> bool:
     """节点测速：评分（尖刺 / 失败 / 早断 / 多 IP / 起跳页失败都加分）、汇总、排行（每个节点取最近一次）。"""
     import node_test as NT
@@ -1047,6 +1101,13 @@ async def lab_l7_coban_case() -> tuple[bool, list]:
         outs.append(dict(await e.run("spechedge", live=True), variant="hedge-wrong"))
         args.spec_delta = 0
         m.cart.clear()
+        # 第 18 轮 spechedge2：第二个起跳页取确认页；猜错时确认页一到就在第二页提交（不等退回）
+        outs.append(dict(await e.run("spechedge2", live=True), variant="hedge2-right"))
+        m.cart.clear()
+        args.spec_delta = 100
+        outs.append(dict(await e.run("spechedge2", live=True), variant="hedge2-wrong"))
+        args.spec_delta = 0
+        m.cart.clear()
         await e.teardown()
     finally:
         await br.close()
@@ -1062,7 +1123,10 @@ async def lab_l7_coban_case() -> tuple[bool, list]:
           and wrong.get("bounced") and not wrong.get("ok") and not bad_cart
           and hr.get("ok") and hr.get("guess") == "对" and hw.get("ok") and hw.get("guess", "").startswith("错")
           and hw.get("bounce_at") and hw.get("recover_sent_at") and hw["ms"] > hr["ms"]
-          and m.created == 5 and m.coban_pays == 0)
+          and outs[6].get("ok") and outs[6].get("guess") == "对"
+          and outs[7].get("ok") and outs[7].get("guess", "").startswith("错") and outs[7].get("recover_sent_at")
+          and not any(o.get("double") for o in outs)
+          and m.created == 7 and m.coban_pays == 0)
     return ok, outs
 
 
@@ -1373,6 +1437,36 @@ async def main() -> None:
                    st == NEED_COBAN and has(S, "coban：需要登录") and has(S, "coban：自动授权完成")
                    and m.coban_auth_clicks == ["login", "account"] and m.coban_pays == 1))
 
+    # 第 18 轮：选完账号后 pixiv 插一页「セキュリティ確認」→ 只点「スキップ」，不点パスキー / 2 段階認証设置
+    m = MockBooth(coban_drop_on_create=True, pixiv_security="skip")
+    t_s = time.time() - 1
+    st = await run_case("[http] 付款页授权时 pixiv 弹出安全确认页 → 点スキップ", m, dry_run=False, coban_auto_pay=True,
+                        watch=5.0, **H)
+    S = tl_steps(t_s)
+    checks.append(("[http] pixiv 安全确认页（推荐パスキー）：只点「スキップ」→ 授权完成 → 回到付款单付款；设置按钮一次没点",
+                   st == NEED_COBAN and has(S, "coban：自动授权完成")
+                   and m.coban_auth_clicks == ["login", "account", "skip"] and m.coban_pays == 1))
+
+    from booth.coban_auth import coban_auto_auth as _caa
+    m = MockBooth(coban_login=False, pixiv_security="noskip")
+    r_ns = None
+    pw_ns, br_ns = await _browser(m.handle)
+    try:
+        cx = await br_ns.new_context()
+        await cx.route("**/*", m.handle)
+        pg = await cx.new_page()
+        await pg.goto("https://coban.pixiv.net/", wait_until="domcontentloaded")
+        r_ns = await _caa(pg, timeout=20)
+    except Exception as e:
+        print("noskip case error", repr(e))
+    finally:
+        await br_ns.close()
+        await pw_ns.stop()
+    print("noskip:", r_ns and r_ns.get("why"), m.coban_auth_clicks)
+    checks.append(("[unit] 安全确认页没有跳过按钮：不乱点（パスキー / 设置都不点），约 12 秒后交回、原因写明「安全确认页」",
+                   bool(r_ns) and not r_ns.get("ok") and "安全确认页" in str(r_ns.get("why"))
+                   and "security-setup" not in m.coban_auth_clicks and r_ns.get("ms", 99999) < 16000))
+
     m = MockBooth(coban_login=False, pixiv_pw=True)
     botmod.Bot.COBAN_WAIT_S = 3.0
     t_s = time.time() - 1
@@ -1556,6 +1650,7 @@ async def main() -> None:
     checks.append(("coban：付款页判断（等待/可点/金额不符/余额不够/读不到）、余额解析、token 打码、程序/人/支付分段", coban_units()))
     checks.append(("结算登录页（/users/sign_in、pixiv 授权、账号选择）都识别为「需要重新登录」", signin_classify_unit()))
     checks.append(("coban 看门狗：过渡页 / 付款页卡住超时刷新一次（默认 3 秒）；每步一次；点过 / 可点后不刷新", coban_watchdog_unit()))
+    checks.append(("推送（Server酱³）：发出不阻塞；发现有货后的关键窗口里不急的推送排队、已锁单马上发；客户端复用", await notify_units()))
     checks.append(("节点测速：评分、汇总、排行（每个节点取最近 3 次的中位数、推荐第一名；结算域名 403 不扣分）", node_units()))
     checks.append(("coban 授权：状态码判定 + 从检查记录估算授权保持时长", coban_auth_unit()))
     checks.append(("运费估错实验：金额判定（付款页是正确金额 / 提交的金额 / 看不出来）", amount_verdict_unit()))

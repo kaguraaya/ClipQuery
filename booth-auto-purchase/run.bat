@@ -23,3 +23,8 @@ set "ARGS=%*"
 call set "ARGS=%%ARGS:*%1=%%"
 set PYTHONIOENCODING=utf-8
 "%VENV%\Scripts\python.exe" "%~dp0%SCRIPT%" %ARGS%
+set RC=%ERRORLEVEL%
+REM Done sound (round 18): three rising tones when the script ends; two low tones if it failed.
+REM Set BOOTH_NO_BEEP=1 to turn it off.
+if not defined BOOTH_NO_BEEP "%VENV%\Scripts\python.exe" -c "import winsound,sys;[winsound.Beep(f,180) for f in ((880,1175,1568) if sys.argv[1]=='0' else (440,330))]" %RC% 2>nul
+exit /b %RC%

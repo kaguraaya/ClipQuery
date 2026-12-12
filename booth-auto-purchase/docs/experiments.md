@@ -320,6 +320,29 @@ run.bat probe_shipping <目标店铺里有货的商品ID>
 通过标准（接进主链路之前）：spechedge 猜对时比 normal 快、猜错时比 normal 慢不超过约 0.2s；被退回后没有残留订单；
 L5 里 spec 的「可以提交」时刻比 normal 早（逐轮配对、3 段一致）。
 
+第 18 轮结果（12-12 22:47~22:58，各 1 次）：normal 2098 / spechedge 猜对 1505 / specfast 1191 / spechedge 猜错 2669（比 normal 慢 570，
+没达到「≤0.2s」）→ 原因是猜错后要等第一页被退回、/cart 页加载完才能提交（约 400ms，见 chain-breakdown §17.3）→ 新做法 spechedge2。
+
+## 3j. 第 10 轮（第 18 轮更新）：spechedge2（第二个起跳页）+ 每种做法多几次
+
+主节点用 JP02（§17.1）。关掉直播。仍然是**每次 L7 锁住测试商品 1 个库存 15 分钟、留下一笔未付款订单**，测试商品库存先调到 10 左右。
+测试商品放在你自己的店里（价格 100 円）。**跑 L7 时不要手动点 coban 的「支払う」**（上一轮就是这样误付了一单）。
+
+```
+# 1. spechedge2：猜对 2 次 + 故意猜错 2 次（确认页一到就比金额，不一样马上在第二个起跳页提交，不等退回）
+run.bat probe_lab --target-item <目标店铺的商品> --test-item <测试商品ID> --payment pixivcoban --only L7 --lock-variants spechedge2 --lock-reps 2
+run.bat probe_lab --target-item <目标店铺的商品> --test-item <测试商品ID> --payment pixivcoban --only L7 --lock-variants spechedge2 --lock-reps 2 --spec-delta 100
+#    报告里猜错的一行应该写「错（确认页先到，马上改提交）」；如果写「错（被退回）」说明那次退回比确认页先到
+
+# 2. 对照：specfast / normal 再各 2 次（上一轮各只有 1 次）
+run.bat probe_lab --target-item <目标店铺的商品> --test-item <测试商品ID> --payment pixivcoban --only L7 --lock-variants specfast normal --lock-reps 2
+```
+
+一共 8 笔未付款订单（15 分钟后自动取消）；库存不够就分两次、中间等 15 分钟。
+通过标准：spechedge2 猜错时比 normal 慢不超过约 0.2s（或更快）；猜对时和 spechedge 一样快；任何一次报告里出现
+「⚠⚠ 第一笔没有被退回」就立刻停（理论上不会发生）。
+
+
 ## 4. 之后的路线
 
 1. ~~A、B 第 1 轮~~（2026-12-08 已完成）：提前取确认页 30+90 改为默认；S6~S8 拆清；找到连接冷热问题并修复；

@@ -12,6 +12,9 @@ coban 的登录几个小时就会失效。失效后打开 coban（包括下单�
   - 不点「別のアカウント」「新規登録」「キャンセル」这类按钮；
   - 不点任何和付款有关的按钮（支払う / チャージ / 購入）；
   - 在 coban 的 /auth/ 回调页上不点任何东西（正在完成登录）。
+第 18 轮：pixiv 登录后偶尔会插一页「セキュリティ確認」（推荐设置パスキー / 2 段階認証，有「スキップ」）。
+  这一页只点「スキップ / あとで / 今はしない」这类跳过按钮；设置 / 登録 / パスキーを試す 一律不点。
+  找不到跳过按钮时 12 秒后交回给你（日志里写出页面上的按钮文字），不会乱点。
 找不到要点的按钮时，把页面上能看到的按钮文字记进日志（下一轮据此调整），交回给原来的「提醒你登录」流程。
 """
 from __future__ import annotations
@@ -21,7 +24,7 @@ import time
 from urllib.parse import urlparse
 
 COBAN_HOME = "https://coban.pixiv.net/"
-AUTH_HOSTS = ("coban.pixiv.net", "accounts.pixiv.net", "oauth.secure.pixiv.net")
+AUTH_HOSTS = ("coban.pixiv.net", "accounts.pixiv.net", "oauth.secure.pixiv.net", "www.pixiv.net")
 
 # coban 登录 / 授权状态：只读 /api/v1/users/me（coban 页面每次打开自己都会发这个请求）。
 # 页面不在 coban 域名上时调用方先把它带回 coban 首页（跨域 fetch 会失败，看起来就像「读不到」）。
@@ -50,6 +53,24 @@ JS_AUTH_STEP = r"""
   const BAD = /別の|他の|切り替え|切替|新規|会員登録|アカウント作成|キャンセル|戻る|ヘルプ|お問い合わせ|ログアウト|支払|払う|チャージ|購入|入金|できない|お困り|忘れ|other|another|switch|sign ?up|register|create|cancel|back|help|log ?out|pay|charge|purchase|trouble|forgot|其他|切换|注册|取消|返回|帮助|退出|支付|充值|购买|忘记/i;
   const mark = (el, via) => { el.setAttribute('data-bap-auth', '1'); return {host, path, kind, pick: txt(el).slice(0, 24) || '(按钮)', via, texts}; };
   let kind = 'other', want = null;
+  // 第 18 轮：pixiv 登录成功后偶尔插一页「セキュリティ確認」（确认账号安全设置、推荐パスキー / 2 段階認証），
+  // 页面上有「スキップ」。只点跳过类按钮；「設定する」「パスキーを試す」「登録」之类一律不点。
+  // 选择账号页（account-selected 表单）和密码页优先按原来的规则处理，不会被当成安全页。
+  const pixivHost = /(^|\.)pixiv\.net$/.test(host) && host !== 'coban.pixiv.net' && host !== 'oauth.secure.pixiv.net';
+  if (pixivHost && !document.querySelector('form[action*="account-selected"]')
+      && ![...document.querySelectorAll('input[type=password]')].some(vis)) {
+    const body = ((document.body && document.body.innerText) || '').slice(0, 4000) + ' ' + document.title + ' ' + path;
+    const SEC = /セキュリティ|パスキー|2段階認証|二段階認証|2要素|二要素|メールアドレス.{0,8}確認|連絡先.{0,6}確認|security|passkey|two.?factor|2.?step|2fa|安全|通行密钥|双重验证|两步验证|二次验证/i;
+    if (SEC.test(body)) {
+      kind = 'security';
+      const SKIP = /スキップ|あとで|後で|今はしない|今は設定しない|設定しない|閉じる|skip|later|not now|no thanks|dismiss|跳过|稍后|以后再说|暂不|不再提示/i;
+      const NO = /設定する|設定へ|登録|試す|作成|追加|有効|変更|try|set ?up|enable|register|create|add|change|setting|设置|设定|登记|创建|添加|启用|开启|更改/i;
+      const c = els.filter(el => SKIP.test(txt(el)) && !NO.test(txt(el)) && !BAD.test(txt(el)) && txt(el).length <= 30);
+      const isB = el => el.tagName === 'BUTTON' || el.tagName === 'INPUT' || el.getAttribute('role') === 'button';
+      c.sort((a, b) => (txt(a).length - txt(b).length) || (isB(b) - isB(a)));
+      return c[0] ? mark(c[0], 'security-skip') : {host, path, kind, texts};
+    }
+  }
   if (host === 'coban.pixiv.net') {
     if (path.startsWith('/auth/') || path.startsWith('/usages/')) return {host, path, kind: 'wait', texts};
     kind = 'coban';
@@ -155,6 +176,12 @@ async def coban_auto_auth(page, timeout: float = 45.0, max_clicks: int = 6, open
         if kind == "password":
             step("pixiv 要求输入密码")
             return done(False, "pixiv 本身也退出了（页面要输入密码）：程序不替你输密码，请自己登录")
+        if kind == "security" and not last.get("pick"):
+            if not any("安全确认页" in x for _, x in steps):
+                step(f"pixiv 安全确认页：没找到「スキップ」（按钮 {last.get('texts')}）")
+            if time.perf_counter() - t0 > min(timeout, 12.0):
+                return done(False, "pixiv 弹出了账号安全确认页，没找到「スキップ / あとで」：请在 Chrome 里手动点跳过"
+                            "（不要点设置 / パスキー），点完程序会继续")
         pick = last.get("pick")
         if pick:
             key = (u.netloc, u.path, pick)

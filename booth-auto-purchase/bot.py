@@ -39,7 +39,7 @@ from booth.checkout import (ABORTED, CART_EMPTY, CHECKOUT, FAILED, LAUNCHPAD, LO
 from booth.coban_auth import JS_COBAN_ME, auth_summary, coban_auto_auth, coban_me
 from booth.common import (JS_CART_ADD, JS_CART_ADD_FORM, JS_CART_ENSURE, JS_CART_REMOVE, LOG_DIR,
                           Config, ItemCfg, beep, connect, dump, fetch_json, fmt_ms,
-                          flush_notify, is_cf_challenge_html, load_config, log, notify, parse_ms_list, pick_variations,
+                          flush_notify, is_cf_challenge_html, notify_hold, notify_warm, load_config, log, notify, parse_ms_list, pick_variations,
                           resolve_proxy, snapshot)
 from booth.http_engine import HttpEngine, parse_trace
 from booth.monitor import HttpMonitor, stall_summary
@@ -346,6 +346,7 @@ class Bot:
         self.login_alerting = False
         self.coban_login_tab = None       # coban 授权失效时打开给你登录的标签页
         self.coban_authing = False        # 正在自动授权（同一时间只跑一个）
+        self.coban_auth_why = ""         # 上一次自动授权没成功的原因（提醒里带上，比如 pixiv 安全确认页）
         self.coban_alerting = False
         self.coban_checks: list = []
         self.login_checks: list = []      # 定时登录检查的记录（时间, 结果）             # Ctrl+C / 正常结束：支付观察马上收尾，让对话记录保存下来
@@ -766,6 +767,7 @@ class Bot:
         finally:
             self.coban_authing = False
         log(f"coban 自动授权（{where}）：{auth_summary(r)}", tag="login")
+        self.coban_auth_why = "" if r.get("ok") else str(r.get("why") or "")
         if not r.get("ok") and r.get("texts"):
             log(f"   停下时页面上的按钮：{r.get('texts')}", tag="login")
         if tl:
@@ -795,7 +797,12 @@ class Bot:
             "第 4 轮因此多花了 38 秒。" + ("（自动授权没成功，原因见上一行）" if self.cfg.coban_auto_auth else "") +
             "现在请在 Chrome 里刚打开的 coban 标签页点「ログイン」（如果出现「本人確認 / 続ける」"
             "就点它），回到 coban 首页、看到余额就好了。程序每 3 秒查一次，恢复后自动继续，不用重启。", tag="login")
-        await notify(self.cfg, f"🔑 coban 授权已失效（{where}），请马上在 Chrome 里登录 coban",
+        sec = "安全确认页" in (self.coban_auth_why or "")
+        if sec:
+            log("🔑 这次停在 pixiv 的账号安全确认页（推荐パスキー / 2 段階認証）：在 Chrome 里点「スキップ」/「あとで」就行，"
+                "不要点设置；点完会自动回到 coban", tag="login")
+        await notify(self.cfg, (f"🔑 pixiv 弹出账号安全确认页（{where}）：请在 Chrome 里点「スキップ」" if sec else
+                                f"🔑 coban 授权已失效（{where}），请马上在 Chrome 里登录 coban"),
                      event="need_human", title="🔑 coban 需要重新登录")
         beep()
         try:
@@ -1264,6 +1271,7 @@ class Bot:
             self.hmon.pause({st.cfg.id for st, _ in picks})
         det = min(dets, key=lambda d: d.recv)
         log(f"🚀 发现可购买: {[(s.cfg.id, v['id']) for s, v in picks]}", tag="poll")
+        notify_hold()                   # 购买关键窗口：「发现有货」这类不急的推送等窗口过了再发（第 18 轮）
         if not self.drill:
             self.spawn(notify(self.cfg, f"🚀 发现可购买 [{shop.sub}] {[(s.cfg.id, v['id']) for s, v in picks]}，正在下单",
                               event="detected", title="🚀 发现有货，正在下单"))
@@ -1899,8 +1907,11 @@ class Bot:
             self.auth_record("付款时自动授权", None, True if r.get("ok") else None)
             if not r.get("ok"):
                 log(f"⚠ 自动授权没成功（页面按钮 {r.get('texts')}）：请马上在打开的页面里自己登录 / 授权", tag=tag)
-                await notify(self.cfg, f"⚠ coban 自动授权没成功，请马上在 Chrome 里完成（商品 {names}）",
+                sec = "安全确认页" in str(r.get("why") or "")
+                await notify(self.cfg, (f"⚠ pixiv 弹出账号安全确认页：请马上在 Chrome 里点「スキップ」（商品 {names}）" if sec
+                                        else f"⚠ coban 自动授权没成功，请马上在 Chrome 里完成（商品 {names}）"),
                              event="need_human", title="⚠ coban 要求登录")
+                beep()
 
         async def login_needed(where: str) -> None:
             nonlocal auth_task
@@ -2815,6 +2826,7 @@ class Bot:
             if not ok:
                 if assume_yes or input("预检未通过，仍然继续？(y/N) ").strip().lower() != "y":
                     return
+            notify_warm(cfg)            # 推送客户端现在建好（证书库现在加载，不在抢购时）
             await notify(cfg, f"BOOTH bot 已启动，监控 {len(self.items)} 个商品，引擎={cfg.engine} dry_run={cfg.dry_run}",
                          event="started")
             if cfg.engine == "http":

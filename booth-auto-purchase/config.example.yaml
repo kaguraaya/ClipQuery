@@ -187,9 +187,12 @@ log:
 
 notify:
   # Server酱（手机推送）：填 SendKey 即可，支持 Server酱³（sctp 开头）和 Turbo 版（SCT 开头）
+  # 对抢购速度的影响（第 18 轮）：推送在后台发；客户端在启动时就建好（不在抢购时加载证书）；发现有货后 4 秒内
+  # 不急的推送（启动 / 发现有货 / 一般信息）先排队，已锁单 / 需要人工 / 支付完成马上发 —— 每次推送是 1 个小请求，
+  # 发生在提交订单之后，不占购买请求的时间
   serverchan_sendkey: ""
   # 推送哪些事件：all，或从下面选：
-  #   started 启动 / detected 发现有货 / locked 已进入 3D 等待确认（5 分钟内去 App 确认，最重要；付款完成前库存没被占住）/ paid 支付完成 /
+  #   started 启动 / detected 发现有货 / locked 已锁单（coban：15 分钟内点「支払う」）或已进入 3D 等待确认（银行卡：5 分钟内去 App 确认；付款完成前库存没被占住）/ paid 支付完成 /
   #   need_human 需要人工（验证、登录、结果不明确、没能点 pixiv 确认）/ result 其它结果
   events: [all]
   discord_webhook: ""

@@ -50,7 +50,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 import httpx
 
 import probe_drill as PD
-from booth.checkout import (LOCKED, NEED_COBAN, CheckoutResult, cart_verdict, fast_prepare, open_launchpad_page, pairs_diff,
+from booth.checkout import (FAILED, LOCKED, NEED_COBAN, CheckoutResult, cart_verdict, fast_prepare, open_launchpad_page, pairs_diff,
                             recaptcha_token, run_checkout, spec_pairs, start_early_probes, step3_fields, warm_recaptcha,
                             early_hit_ok, set_premint)
 from booth.common import (JS_CART_ADD, JS_CART_ENSURE, JS_CART_REMOVE, LOG_DIR, connect, fetch_json, load_config, log,
@@ -598,14 +598,21 @@ class L7Lock(Exp):
         cfg.auto_confirm_payment = cfg.auto_click_create = True
         cfg.pay_no_click = self.page_mode
         spec = v.startswith("spec")
-        hedge = v == "spechedge"
+        hedge = v in ("spechedge", "spechedge2")
+        hedge2 = v == "spechedge2"
         tok = tok2 = None
+        lp2 = None
+        if hedge2:
+            # 第 18 轮：第二个起跳页。确认页在这里取（不占提交页的主线程），猜错时也在这里马上提交，
+            # 不用等第一页被退回、/cart 页加载完（第 18 轮实测这一段白白多了约 400ms）
+            lp2 = await self.open(launchpad=True)
+            await warm_recaptcha(lp2)
         if spec:
             tok = await recaptcha_token(lp)              # 正式流程里由起跳页事先滚动生成
             if not tok.get("ok"):
                 return {"ok": False, "err": f"令牌失败 {tok.get('err')}"}
         if hedge:
-            tok2 = await recaptcha_token(lp)             # 猜错被退回时，普通路线提交用的第二个令牌（令牌只能用一次）
+            tok2 = await recaptcha_token(lp2 or lp)      # 猜错被退回时，普通路线提交用的第二个令牌（令牌只能用一次）
             if not tok2.get("ok"):
                 return {"ok": False, "err": f"令牌失败 {tok2.get('err')}"}
         pm_age = None
@@ -625,10 +632,11 @@ class L7Lock(Exp):
         if spec and (not live or hedge):
             async def verify():
                 await asyncio.wait({add_task}, timeout=0.03)   # 加购发出后 30ms，或加购一返回（先到者）
-                p = await fast_prepare(lp, t["uuid"], cfg.payment_type, self.csrf, max_tries=1, token_mode="none")
+                vp = lp2 or lp
+                p = await fast_prepare(vp, t["uuid"], cfg.payment_type, self.csrf, max_tries=1, token_mode="none")
                 if not (p.get("ok") and p.get("pairs")):
                     await add_task
-                    p = await fast_prepare(lp, t["uuid"], cfg.payment_type, self.csrf, max_tries=2, token_mode="none")
+                    p = await fast_prepare(vp, t["uuid"], cfg.payment_type, self.csrf, max_tries=2, token_mode="none")
                 return p, time.perf_counter()
             ver = asyncio.ensure_future(verify())
         elif cfg.early_confirm_ms and v != "premint":
@@ -661,7 +669,38 @@ class L7Lock(Exp):
                         await self.shop.evaluate(JS_CART_REMOVE, {"vid": t["vid"]})
                         return {**out, "ok": False, "err": f"购物车核对不通过（{cv}），没有提交"}
                 sd = getattr(self.lab.args, "spec_delta", 0) or 0
-                res = await self.run_spec(lp, live, tok.get("token") or "", delta=sd)
+                if hedge2:
+                    guess_amt = next((int(x) for k, x in self.template if k == "amount_of_customer_payment"), 0) + sd
+                    spec_t = asyncio.ensure_future(self.run_spec(lp, live, tok.get("token") or "", delta=sd))
+                    await asyncio.wait({spec_t, ver}, return_when=asyncio.FIRST_COMPLETED)
+                    if ver.done() and not spec_t.done() and not ver.exception():
+                        p, t_ver = ver.result()
+                        out["verify_at"] = round((t_ver - t_add0) * 1000)
+                        if p.get("ok") and p.get("pairs") and p.get("action") and p.get("amount") not in (None, guess_amt):
+                            # 确认页先到、金额和猜的不一样 → 第一笔一定会被退回（服务器核对金额），不等它：马上在第二页提交
+                            out["guess"], out["guess_delta"] = "错（确认页先到，马上改提交）", sd
+                            res = await self.submit_pairs(lp2, p["action"], p["pairs"], tok2.get("token") or "")
+                            out["recover_sent_at"] = round((res.t0 - t_add0) * 1000)
+                            try:
+                                r1 = await asyncio.wait_for(spec_t, 15)
+                            except Exception:
+                                r1 = None
+                            out["bounce_at"] = round((time.perf_counter() - t_add0) * 1000)
+                            if r1 is not None and r1.status != FAILED and \
+                                    not urlparse(lp.url).path.rstrip("/").endswith("/cart"):
+                                out["double"] = True     # 理论上不会发生（金额不对服务器必退回）；万一发生要马上知道
+                                log(f"⚠⚠ spechedge2：第一笔（猜的金额）没有被退回（{r1.status} {lp.url[:60]}），"
+                                    "可能下了两笔订单！请到 BOOTH 订单列表检查", tag="lab")
+                            lp, lp2 = lp2, lp            # 后面的 coban 核对 / 清理都在提交成功的那一页上
+                            hedge = False                # 已经处理完，下面不再按「退回」处理
+                            res_done = res
+                        else:
+                            res_done = None
+                    else:
+                        res_done = None
+                    res = res_done or await spec_t
+                else:
+                    res = await self.run_spec(lp, live, tok.get("token") or "", delta=sd)
                 t_spec_end = time.perf_counter()
                 u1 = urlparse(lp.url)
                 bounced1 = u1.netloc.endswith("booth.pm") and u1.path.rstrip("/").endswith("/cart")
@@ -676,8 +715,10 @@ class L7Lock(Exp):
                         if not (p.get("ok") and p.get("pairs") and p.get("action")):
                             await self.shop.evaluate(JS_CART_REMOVE, {"vid": t["vid"]})
                             return {**out, "ok": False, "err": f"猜错后确认页没取到 {p.get('err')}"}
-                        res = await self.submit_pairs(lp, p["action"], p["pairs"], tok2.get("token") or "")
+                        res = await self.submit_pairs(lp2 or lp, p["action"], p["pairs"], tok2.get("token") or "")
                         out["recover_sent_at"] = round((res.t0 - t_add0) * 1000)
+                        if lp2 is not None:
+                            lp, lp2 = lp2, lp
                     elif ver is not None:
                         ver.cancel()
                 elif ver is not None:
@@ -760,7 +801,8 @@ class L7Lock(Exp):
             obs[stage] = await self.observer()
         log(f"L7 {v}: {res.status} {seg} 金额核对 {info.get('verdict')} {info.get('amounts')}"
             + (f" 核对字段 {'一致 ✔' if out.get('spec_match') else '不一致 ✘ ' + str(out.get('spec_diff'))}"
-               if spec and live else ""), tag="lab")
+               if "spec_match" in out else "")
+            + (f" 猜金额{out.get('guess')}" if out.get("guess") else ""), tag="lab")
         if live and self.page_mode and coban_info is not None:
             try:
                 await lp.goto("https://coban.pixiv.net/", wait_until="domcontentloaded", timeout=20000)
@@ -1641,9 +1683,11 @@ async def main() -> None:
                     help="L7：page（默认）= 提交订单后停在 pixiv 支付页、不点确认（不触发 3D 验证，App 不会收到请求），"
                          "读页面金额并点页面上的取消；3ds = 点确认进入 3D 验证（每次要在 App 里取消）")
     ap.add_argument("--spec-delta", type=int, default=0,
-                    help="L7 spec / spechedge：故意把模板金额改这么多円（测猜错运费；BOOTH 会退回购物车，不下单）")
+                    help="L7 spec / spechedge / spechedge2：故意把模板金额改这么多円（测猜错运费；BOOTH 会退回购物车，不下单）")
     ap.add_argument("--lock-variants", nargs="+", default=None,
-                    help="L7 做法。page 模式：normal（现状：提前取确认页 + 提交）/ spec（预算字段：先核对模板和这次的确认页一致再提交，只验证能用，不测提速）"
+                    help="L7 做法。page 模式：normal（现状：提前取确认页 + 提交）/ spec（用模板字段，核对购物车后直接提交）"
+                         " / specfast（连购物车核对也不等）/ spechedge（猜金额提交，同时取确认页，猜错被退回后改提交）"
+                         " / spechedge2（同上，但确认页在第二个起跳页取，确认页一到发现金额不对就马上在第二页提交，不等退回）"
                          " / premint（用 --premint-age 秒前生成的备用令牌提交，看 BOOTH 接不接受）；"
                          "3ds 模式：pw-click / mouse-click / front-pw / front-mouse")
     ap.add_argument("--premint-age", type=float, default=60.0,
@@ -1687,7 +1731,7 @@ async def main() -> None:
     if a.lock_variants is None:
         a.lock_variants = ["normal", "spec"] if a.lock_mode == "page" else ["pw-click", "mouse-click"]
     a.lock_variants = [x for y in a.lock_variants for x in y.split(",") if x]
-    allowed = ("normal", "spec", "specfast", "spechedge", "premint") if a.lock_mode == "page" else ("pw-click", "mouse-click", "front-pw", "front-mouse")
+    allowed = ("normal", "spec", "specfast", "spechedge", "spechedge2", "premint") if a.lock_mode == "page" else ("pw-click", "mouse-click", "front-pw", "front-mouse")
     bad = [v for v in a.lock_variants if v not in allowed]
     if bad:
         ap.error(f"L7 {a.lock_mode} 模式不认识的做法 {bad}（可选 {allowed}；spec 只在 page 模式里跑，不会点确认）")
