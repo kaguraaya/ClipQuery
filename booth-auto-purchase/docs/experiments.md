@@ -343,6 +343,23 @@ run.bat probe_lab --target-item <目标店铺的商品> --test-item <测试商�
 「⚠⚠ 第一笔没有被退回」就立刻停（理论上不会发生）。
 
 
+## 3k. 第 10 轮（第 19 轮更新）：一条命令跑完所有优化项 + 对照组（代替 3j）
+
+```
+# 先看一眼会跑什么、会留下几笔未付款订单（不运行）
+run.bat probe_suite --target-item <目标店铺的商品> --test-item <测试商品ID> --payment pixivcoban --dry
+# 正式跑（约 40~50 分钟，按一次回车后全自动；每一步结束响一次提示音）
+run.bat probe_suite --target-item <目标店铺的商品> --test-item <测试商品ID> --payment pixivcoban
+```
+
+顺序：L5（不下单）→ L7 8 种做法 × 2 笔，交替跑（normal / specfast / spechedge / spechedge-wrong / spechedge2 / spechedge2-wrong /
+specpipe@0 / specpipe@60）→ 整点加密轮询（只读）。最后写 logs/suite-时间.txt（各步的速度合集、和 normal 的逐轮对比、
+L7 分段、理论下限、加密结果），把整个 logs 文件夹打包发我。
+
+准备：节点 JP02，关掉直播；测试商品（你自己店里 100 円）库存调到 ≥16；跑的时候不要点 coban 的「支払う」。
+16 笔未付款订单 15 分钟后自动取消。库存不够可以 `--lock-reps 1`（8 笔），或者 `--skip L7` 先跑不下单的部分。
+
+
 ## 4. 之后的路线
 
 1. ~~A、B 第 1 轮~~（2026-12-08 已完成）：提前取确认页 30+90 改为默认；S6~S8 拆清；找到连接冷热问题并修复；

@@ -571,7 +571,9 @@ class L7Lock(Exp):
         await self.run(self.variants[0], live=False)      # 预热：走到「可以提交」为止，不下单
 
     async def trial(self, v):
-        if self.page_mode:
+        if self.page_mode and getattr(self.lab.args, "lock_yes", False):
+            ans = ""                    # --lock-yes：page 模式不付款，不再逐笔询问（一键测试套件用）
+        elif self.page_mode:
             ans = (await asyncio.to_thread(
                 input, f"\n[L7] 即将真实提交一次订单（做法 {v}），停在{'coban 付款页不点「支払う」（不付款）' if self.coban else ' pixiv 支付页不点确认、App 不会收到请求'}。"
                        f"按回车开始，输入 s 跳过：")).strip().lower()
@@ -597,9 +599,16 @@ class L7Lock(Exp):
         cfg.pay_click = "mouse" if "mouse" in v or v.startswith("spec") else "pw"
         cfg.auto_confirm_payment = cfg.auto_click_create = True
         cfg.pay_no_click = self.page_mode
-        spec = v.startswith("spec")
-        hedge = v in ("spechedge", "spechedge2")
-        hedge2 = v == "spechedge2"
+        # 做法名：基本做法 + 可选后缀。「-wrong」= 故意猜错金额（--spec-delta，默认 +100 円）；
+        # 「specpipe@N」= 加购发出后 N ms 就提交（不等加购返回，第 19 轮）
+        vb, _, vopt = v.partition("@")
+        wrong = vb.endswith("-wrong")
+        if wrong:
+            vb = vb[:-len("-wrong")]
+        pipe_ms = int(vopt or 0) if vb == "specpipe" else None
+        spec = vb.startswith("spec")
+        hedge = vb in ("spechedge", "spechedge2", "specpipe")
+        hedge2 = vb in ("spechedge2", "specpipe")
         tok = tok2 = None
         lp2 = None
         if hedge2:
@@ -616,7 +625,7 @@ class L7Lock(Exp):
             if not tok2.get("ok"):
                 return {"ok": False, "err": f"令牌失败 {tok2.get('err')}"}
         pm_age = None
-        if v == "premint":
+        if vb == "premint":
             # 备用令牌：先生成令牌，等 --premint-age 秒（正式流程里令牌最多是 90 秒前生成的），再放进起跳页，
             # 走普通路线提交。到了 pixiv 支付页 = BOOTH 接受了这个提前生成的令牌（page 模式不点确认、不付款）。
             pt = await recaptcha_token(lp)
@@ -639,15 +648,28 @@ class L7Lock(Exp):
                     p = await fast_prepare(vp, t["uuid"], cfg.payment_type, self.csrf, max_tries=2, token_mode="none")
                 return p, time.perf_counter()
             ver = asyncio.ensure_future(verify())
-        elif cfg.early_confirm_ms and v != "premint":
+        sd = (getattr(self.lab.args, "spec_delta", 0) or (100 if wrong else 0)) if spec else 0
+        pipe_t = None
+        if pipe_ms is not None and live:
+            # 流水线：不等加购返回，N ms 后就用模板提交。提交比加购先生效 → 服务器按空购物车核对金额 → 退回（不下单），
+            # 再用第二页取到的确认页马上改提交
+            async def piped():
+                await asyncio.sleep(pipe_ms / 1000)
+                return await self.run_spec(lp, live, tok.get("token") or "", delta=sd)
+            pipe_t = asyncio.ensure_future(piped())
+        elif cfg.early_confirm_ms and vb != "premint":
             early = start_early_probes(lp, t["uuid"], cfg.payment_type, self.csrf, cfg.early_confirm_ms, add_task,
                                        accept=lambda q: early_hit_ok(q, t["price"], cfg))
         try:
             r = await add_task
         except Exception as e:
+            if pipe_t:
+                await asyncio.wait({pipe_t}, timeout=15)      # 已经发出的流水线提交：等它结束（购物车是空的 → 会被退回）
             return {"ok": False, "err": f"加购失败 {e!r}"[:100]}
         t_add = time.perf_counter()
         if not (200 <= (r.get("status") or 0) < 400):
+            if pipe_t:
+                await asyncio.wait({pipe_t}, timeout=15)
             return {"ok": False, "err": f"加购 {r.get('status')}"}
         obs: dict = {}
         if live and self.observer:            # L9：加购之后、提交之前，看别人眼里还有没有货
@@ -662,16 +684,15 @@ class L7Lock(Exp):
                 # 第 16 轮：BOOTH 会核对金额（第 7 轮实测：金额不对 → 退回购物车，不下单、不付款），所以不用再先取确认页核对：
                 # 加购完成（spec：再核对一次购物车）就直接用模板提交 —— 这才是预算字段路线真正的速度。
                 # specfast = 连购物车核对也跳过（数量 / 商品不对时金额也会对不上，被服务器退回；只有「同价的另一个购买项」防不住）。
-                if v != "specfast":
+                if vb not in ("specfast", "specpipe"):
                     cv = await pre_create()
                     out["cart_verify_at"] = round((time.perf_counter() - t_add0) * 1000)
                     if not (cv.startswith("ok") or cv.startswith("refresh")):
                         await self.shop.evaluate(JS_CART_REMOVE, {"vid": t["vid"]})
                         return {**out, "ok": False, "err": f"购物车核对不通过（{cv}），没有提交"}
-                sd = getattr(self.lab.args, "spec_delta", 0) or 0
                 if hedge2:
                     guess_amt = next((int(x) for k, x in self.template if k == "amount_of_customer_payment"), 0) + sd
-                    spec_t = asyncio.ensure_future(self.run_spec(lp, live, tok.get("token") or "", delta=sd))
+                    spec_t = pipe_t or asyncio.ensure_future(self.run_spec(lp, live, tok.get("token") or "", delta=sd))
                     await asyncio.wait({spec_t, ver}, return_when=asyncio.FIRST_COMPLETED)
                     if ver.done() and not spec_t.done() and not ver.exception():
                         p, t_ver = ver.result()
@@ -704,8 +725,12 @@ class L7Lock(Exp):
                 t_spec_end = time.perf_counter()
                 u1 = urlparse(lp.url)
                 bounced1 = u1.netloc.endswith("booth.pm") and u1.path.rstrip("/").endswith("/cart")
+                if pipe_ms is not None and hedge and not bounced1 and res.status == FAILED and \
+                        not u1.netloc.endswith("pixiv.net"):
+                    bounced1 = True            # 流水线：服务器明确没成交（不在 coban、不是结果未知）→ 一样改提交
                 if hedge:
-                    out["guess"] = "对" if not bounced1 else "错（被退回）"
+                    out["guess"] = ("对" if not bounced1 else "错（被退回）") if pipe_ms is None else \
+                        ("对（提交时加购已生效）" if not bounced1 else "被退回（提交比加购先到）")
                     out["guess_delta"] = sd
                     if bounced1:
                         # 猜错：确认页早就在并行取了 → 用它的字段 + 第二个令牌马上走普通提交
@@ -796,6 +821,10 @@ class L7Lock(Exp):
             out["pre_last"] = "购物车核对" if cc > fp else "确认页数据"
             out["pre_margin"] = abs(cc - fp)
         out["create_call"] = at("create_call")
+        # 第 19 轮：每段的绝对时刻（相对加购发出），报告里按做法汇总；发起延迟 = 程序叫浏览器提交 → 请求真正发出
+        out["sent_at"], out["lock_at"] = at("create_sent"), at("create_commit")
+        if out["sent_at"] is not None and out["create_call"] is not None:
+            out["submit_lag"] = out["sent_at"] - out["create_call"]
         if live and self.observer:
             stage = "pixiv 支付页（已提交、未点确认）" if self.page_mode else "3D 验证页（已点确认、未在 App 里确认）"
             obs[stage] = await self.observer()
@@ -1523,6 +1552,7 @@ def analyze(trials: list[dict], exps: list[Exp]) -> tuple[list[str], dict]:
                          + (f"；预算字段核对 {'一致' if t.get('spec_match') else '不一致 ' + str(t.get('spec_diff'))}"
                             f"（核对结果在加购发出后 {t.get('verify_at')}ms 到）" if t.get("spec_match") is not None else "")
                          + (f"；取消：{t.get('cancel')}" if t.get("cancel") else ""))
+            L += lock_seg_lines(ts)
             L += spec_lines(ts)
         if e.id == "L8":
             L += idle_lines(ts)
@@ -1592,6 +1622,30 @@ def early_lines(ts: list[dict]) -> list[str]:
         out.append(f"  核对顺序（同一轮数据换算）：发了 ≥2 个提前请求的 {multi} 轮里，按返回先后核对比按发出顺序等"
                    f"更早拿到结果 {len(d)} 轮" + (f"（中位早 {round(statistics.median(d))}ms，最多 {max(d)}ms）" if d else "")
                    + f"；第一个返回「有金额但对不上」的 {inval_first} 轮（旧做法会整轮判为没命中）")
+    return out
+
+
+def lock_seg_lines(ts: list) -> list:
+    """L7 各做法的分段（P50，相对加购发出）+ 「不等任何东西」的理论下限（第 19 轮）。"""
+    out = ["", "  L7 分段（P50，ms，相对加购发出）：加购返回 / 提交发出 / 发起延迟（叫浏览器提交 → 请求真正发出）/ create 本身 / 锁单"]
+    by: dict = {}
+    for t in ts:
+        if t.get("ok") and t.get("lock_at") is not None:
+            by.setdefault(t["variant"], []).append(t)
+    med = lambda xs: round(statistics.median(xs)) if xs else None      # noqa: E731
+    adds, creates = [], []
+    for v, xs in by.items():
+        a = [x["add_done"] for x in xs if x.get("add_done") is not None]
+        snt = [x["sent_at"] for x in xs if x.get("sent_at") is not None]
+        lag = [x["submit_lag"] for x in xs if x.get("submit_lag") is not None]
+        cr = [x["lock_at"] - x["sent_at"] for x in xs if x.get("sent_at") is not None]
+        adds += a
+        creates += cr
+        out.append(f"    {v:20} {med(a)} / {med(snt)} / {med(lag)} / {med(cr)} / {med([x['lock_at'] for x in xs])}（{len(xs)} 次）")
+    if adds and creates:
+        lo = med(adds) + med(creates)
+        out.append(f"  理论下限（加购返回就提交、没有任何额外等待）：加购 {med(adds)} + create {med(creates)} = {lo}ms；"
+                   "再加上发现有货的时间（平均约 190ms）就是开售 → 锁单的下限")
     return out
 
 
@@ -1688,6 +1742,8 @@ async def main() -> None:
                     help="L7 做法。page 模式：normal（现状：提前取确认页 + 提交）/ spec（用模板字段，核对购物车后直接提交）"
                          " / specfast（连购物车核对也不等）/ spechedge（猜金额提交，同时取确认页，猜错被退回后改提交）"
                          " / spechedge2（同上，但确认页在第二个起跳页取，确认页一到发现金额不对就马上在第二页提交，不等退回）"
+                         " / 加「-wrong」= 故意猜错金额（spechedge-wrong / spechedge2-wrong，默认 +100 円）"
+                         " / specpipe@N（加购发出 N ms 后就提交，不等加购返回；被退回就马上改提交）"
                          " / premint（用 --premint-age 秒前生成的备用令牌提交，看 BOOTH 接不接受）；"
                          "3ds 模式：pw-click / mouse-click / front-pw / front-mouse")
     ap.add_argument("--premint-age", type=float, default=60.0,
@@ -1704,6 +1760,8 @@ async def main() -> None:
                          "（默认 ka-40 collide-3 collide-40；不写 = 不跑）")
     ap.add_argument("--seed", type=int, default=None, help="随机顺序的种子（复现同样的顺序）")
     ap.add_argument("--yes", action="store_true", help="不询问，直接开始")
+    ap.add_argument("--lock-yes", action="store_true",
+                    help="L7 page 模式（不付款）不再每一笔都问「按回车开始」，一笔接一笔自动跑（3ds 模式仍然每笔都问）")
     a = ap.parse_args()
     a.only = [x.upper() for y in a.only for x in y.split(",") if x]
     a.skip = [x.upper() for y in a.skip for x in y.split(",") if x]
@@ -1732,9 +1790,20 @@ async def main() -> None:
         a.lock_variants = ["normal", "spec"] if a.lock_mode == "page" else ["pw-click", "mouse-click"]
     a.lock_variants = [x for y in a.lock_variants for x in y.split(",") if x]
     allowed = ("normal", "spec", "specfast", "spechedge", "spechedge2", "premint") if a.lock_mode == "page" else ("pw-click", "mouse-click", "front-pw", "front-mouse")
-    bad = [v for v in a.lock_variants if v not in allowed]
+
+    def lock_ok(v: str) -> bool:
+        if v in allowed:
+            return True
+        if a.lock_mode != "page":
+            return False
+        if v in ("spechedge-wrong", "spechedge2-wrong"):
+            return True
+        base, _, ms = v.partition("@")
+        return base == "specpipe" and ms.isdigit() and int(ms) <= 400
+    bad = [v for v in a.lock_variants if not lock_ok(v)]
     if bad:
-        ap.error(f"L7 {a.lock_mode} 模式不认识的做法 {bad}（可选 {allowed}；spec 只在 page 模式里跑，不会点确认）")
+        ap.error(f"L7 {a.lock_mode} 模式不认识的做法 {bad}（可选 {allowed}，以及 spechedge-wrong / spechedge2-wrong / "
+                 "specpipe@毫秒（0~400）；spec 只在 page 模式里跑，不会点确认）")
     cfg = load_config(a.config)
     if a.payment:
         cfg.payment_type = a.payment

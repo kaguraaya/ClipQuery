@@ -369,6 +369,8 @@ run.bat probe_lab --target-item <同上> --test-item <测试商品ID> --payment 
 # 提交到 pixiv 支付页但不点确认（不触发 3D 验证，App 不会收到请求）：读页面金额、试着点取消；
 # 第 16 轮：spec 不再先等确认页（BOOTH 自己会拒绝错金额）；specfast = 连购物车核对也不等；
 # spechedge = 猜金额先提交 + 同时取确认页，猜错马上普通提交；--spec-delta 100 故意猜错。
+# 一键套件（第 19 轮）：run.bat probe_suite --target-item <目标店铺的商品> --test-item <测试商品ID> --payment pixivcoban
+#   按顺序跑 L5（不下单）→ L7 8 种做法交替（不付款）→ 整点加密轮询（只读），最后合成 logs/suite-时间.txt；--dry 只列命令。
 # spechedge2（第 18 轮）= 同上，但确认页在第二个起跳页取，确认页一到发现金额不对就马上在第二页提交，不等第一笔被退回（省约 400ms）。
 # coban：成绩算到 create 返回（已锁单），每次会锁住测试商品 1 个库存 15 分钟、留一笔未付款订单
 run.bat probe_lab --target-item <同上> --test-item <测试商品ID> --payment ucc --only L7 --lock-reps 3

@@ -3,6 +3,7 @@
     python probe_ratelimit.py --item 8285350
     python probe_ratelimit.py --item 8285350 --max-rps 10 --stage-seconds 30
     python probe_ratelimit.py --item 8285350 --hold 8 --hold-minutes 15   # 长时间保持 8 次/秒（开售窗口可能半小时）
+    python probe_ratelimit.py --item 8285350 --burst 16                   # 平时 8 次/秒、每分钟加密到 16 次/秒 10 秒，5 次
 
 说明：
 - 只请求公开的商品 JSON（不需要登录、不带 Cookie），走店铺子域名（和正式监控相同），HTTP/2 长连接。
@@ -110,6 +111,42 @@ async def hold(c: httpx.AsyncClient, url: str, rps: float, minutes: float, base:
     out.write_text(json.dumps({"url": url, "rps": rps, "minutes": rows}, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
+BURST_CAP = 16
+
+
+async def burst(c: httpx.AsyncClient, url: str, rps: float, base_rps: float, on_s: float, off_s: float,
+                times: int, base: dict) -> dict:
+    """第 19 轮：开售整点前后短时加密轮询（平时 base_rps，整点前后 on_s 秒提到 rps）会不会被限流。
+    重复 times 次：加密 on_s 秒 → 平时频率 off_s 秒。被限制立即停。"""
+    log(f"短时加密：平时 {base_rps:g} 次/秒，每次加密到 {rps:g} 次/秒 {on_s:g} 秒，中间恢复 {off_s:g} 秒，共 {times} 次"
+        f"（理论上发现有货的平均等待从 {500 / base_rps:.0f}ms 降到 {500 / rps:.0f}ms）", tag="rate")
+    rows = []
+    for k in range(times):
+        t = time.perf_counter()
+        s_on = summarize(await stage(c, url, rps, on_s), time.perf_counter() - t)
+        t = time.perf_counter()
+        s_off = summarize(await stage(c, url, base_rps, off_s), time.perf_counter() - t) if not s_on["limited"] else None
+        rows.append({"burst": s_on, "after": s_off})
+        log(f"第 {k + 1} 次加密：{s_on['rps']:.1f} 次/秒 p50={s_on['p50']:.0f}ms p90={s_on['p90']:.0f}ms 状态={s_on['codes']}"
+            + (f"；之后 {base_rps:g} 次/秒 p50={s_off['p50']:.0f}ms p90={s_off['p90']:.0f}ms 状态={s_off['codes']}" if s_off else ""),
+            tag="rate")
+        if s_on["limited"] or (s_off and s_off["limited"]):
+            when = "加密时" if s_on["limited"] else "加密之后恢复平时频率时"
+            codes = s_on["codes"] if s_on["limited"] else s_off["codes"]
+            log(f"⚠ 第 {k + 1} 次{when}被限制（{codes}）：不要在开售时加密轮询", tag="rate")
+            break
+    else:
+        on_p50 = statistics.median([r["burst"]["p50"] for r in rows])
+        log(f"✔ {times} 次加密都没被限制；加密时 p50 {on_p50:.0f}ms（基线 {base['p50']:.0f}ms）"
+            + ("——延迟没有变高，可以考虑在开售整点前后几秒加密" if on_p50 <= base["p50"] * 1.3 + 20
+               else "——但延迟变高了，加密省下的等待会被抵消，不建议"), tag="rate")
+    out = {"url": url, "rps": rps, "base_rps": base_rps, "on_s": on_s, "off_s": off_s, "rows": rows}
+    LOG_DIR.mkdir(exist_ok=True)
+    (LOG_DIR / f"ratelimit-burst-{datetime.now():%Y%m%d-%H%M%S}.json").write_text(
+        json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
+    return out
+
+
 async def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--item", type=int, required=True, help="商品 ID（任意公开商品，建议用你要抢的店铺的商品）")
@@ -120,6 +157,13 @@ async def main() -> None:
     ap.add_argument("--hold", type=float, default=0, metavar="RPS",
                     help="不走阶梯：一直保持这个频率 --hold-minutes 分钟，每分钟报告一次（验证开售窗口里长时间高频会不会被限流）")
     ap.add_argument("--hold-minutes", type=float, default=15)
+    ap.add_argument("--burst", type=float, default=0, metavar="RPS",
+                    help=f"短时加密测试（第 19 轮）：平时 --burst-base 次/秒，每次加密到 RPS（最多 {BURST_CAP}）持续 --burst-on 秒，"
+                         "重复 --burst-times 次（模拟开售整点前后几秒加密轮询）")
+    ap.add_argument("--burst-base", type=float, default=8)
+    ap.add_argument("--burst-on", type=float, default=10)
+    ap.add_argument("--burst-off", type=float, default=50)
+    ap.add_argument("--burst-times", type=int, default=5)
     ap.add_argument("--proxy", default="auto", help="auto = 跟随系统代理（默认）；none = 直连；或 http://127.0.0.1:7890")
     a = ap.parse_args()
     max_rps = min(HARD_CAP, a.max_rps)
@@ -149,6 +193,10 @@ async def main() -> None:
                 "程序已加超时重试和连接重建，但网络本身丢包时任何方案都会变慢", tag="rate")
         if a.hold:
             await hold(c, url, min(HARD_CAP, a.hold), a.hold_minutes, base)
+            return
+        if a.burst:
+            await burst(c, url, min(BURST_CAP, a.burst), min(HARD_CAP, a.burst_base), a.burst_on, a.burst_off,
+                        a.burst_times, base)
             return
         report = {"url": url, "baseline": base, "stages": [], "time": datetime.now().isoformat()}
         best_clean = 1.0 if not base["limited"] else 0.0

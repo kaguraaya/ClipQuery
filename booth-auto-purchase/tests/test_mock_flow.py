@@ -970,6 +970,38 @@ async def notify_units() -> bool:
             and all(h == "123.push.ft07.com" for *_, h in sent) and len(made) == 1)
 
 
+async def suite_units() -> bool:
+    """第 19 轮：一键套件的命令（normal 排第一、L7 不逐笔询问）、报告摘取、短时加密轮询（被限制立即停）。"""
+    import probe_ratelimit as PR
+    import probe_suite as PS
+    from types import SimpleNamespace
+    a = SimpleNamespace(target_item=1, test_item=2, payment="pixivcoban", skip=[], variants=PS.L7_VARIANTS,
+                        lock_reps=2, l5_reps=5, burst_times=3)
+    steps = PS.build_steps(a)
+    l7 = dict(steps)["L7"]
+    ok1 = ([n for n, _ in steps] == ["L5", "L7", "burst"] and "--lock-yes" in l7 and "--yes" in l7
+           and l7[l7.index("--lock-variants") + 1] == "normal" and "specpipe@60" in l7)
+    rep = ("===== 速度合集（P50 / P95，ms）=====\n  L7 normal   2098 / 2098   成功 2/2\n"
+           "  逐轮对比 normal vs specfast：2 轮，各快 0/2\n  L7 分段（P50）\n    specfast             128 / 138 / 10 / 1053 / 1191（2 次）\n"
+           "  理论下限（加购返回就提交）：= 1180ms\n  无关的一行\n")
+    picked = PS.pick_lines(rep)
+    ok2 = len(picked) == 6 and not any("无关" in x for x in picked)
+    calls = {"n": 0}
+
+    def handler(req):
+        calls["n"] += 1
+        if calls["n"] > 12:
+            return httpx.Response(429, headers={"retry-after": "30"})
+        return httpx.Response(200, json={})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+        base = PR.summarize(await PR.stage(c, "https://x.test/i.json", 10, 0.3), 0.3)
+        r = await PR.burst(c, "https://x.test/i.json", 16, 8, 0.4, 0.3, 5, base)
+    lim = any((x.get("burst") or {}).get("limited") or (x.get("after") or {}).get("limited") for x in r["rows"])
+    ok3 = lim and len(r["rows"]) < 5          # 被限制（429）后立即停，不再继续加密
+    print("suite units", ok1, ok2, ok3, picked, len(r["rows"]))
+    return ok1 and ok2 and ok3
+
+
 def node_units() -> bool:
     """节点测速：评分（尖刺 / 失败 / 早断 / 多 IP / 起跳页失败都加分）、汇总、排行（每个节点取最近一次）。"""
     import node_test as NT
@@ -1108,6 +1140,15 @@ async def lab_l7_coban_case() -> tuple[bool, list]:
         outs.append(dict(await e.run("spechedge2", live=True), variant="hedge2-wrong"))
         args.spec_delta = 0
         m.cart.clear()
+        # 第 19 轮：做法名后缀（一键套件里猜对 / 猜错混着跑）+ 流水线提交
+        outs.append(dict(await e.run("spechedge2-wrong", live=True), variant="suffix-wrong"))
+        m.cart.clear()
+        m.add_commit_delay = 0.3            # 加购 0.3 秒后才生效：specpipe@0 的提交先到 → 空购物车 → 退回 → 马上改提交
+        outs.append(dict(await e.run("specpipe@0", live=True), variant="pipe-early"))
+        m.add_commit_delay = 0.0
+        m.cart.clear()
+        outs.append(dict(await e.run("specpipe@60", live=True), variant="pipe-ok"))
+        m.cart.clear()
         await e.teardown()
     finally:
         await br.close()
@@ -1126,7 +1167,15 @@ async def lab_l7_coban_case() -> tuple[bool, list]:
           and outs[6].get("ok") and outs[6].get("guess") == "对"
           and outs[7].get("ok") and outs[7].get("guess", "").startswith("错") and outs[7].get("recover_sent_at")
           and not any(o.get("double") for o in outs)
-          and m.created == 7 and m.coban_pays == 0)
+          and outs[8].get("ok") and outs[8].get("guess", "").startswith("错") and outs[8].get("guess_delta") == 100
+          and outs[9].get("ok") and outs[9].get("guess") == "被退回（提交比加购先到）" and outs[9].get("recover_sent_at")
+          and outs[10].get("ok") and outs[10].get("guess", "").startswith("对")
+          and all(o.get("submit_lag") is not None for o in outs if o.get("ok"))
+          and m.created == 10 and m.coban_pays == 0)
+    import probe_lab as PL2
+    seg = PL2.lock_seg_lines([dict(o, variant=o["variant"]) for o in outs])
+    print("\n".join(seg))
+    ok = ok and any("理论下限" in x for x in seg)
     return ok, outs
 
 
@@ -1650,6 +1699,7 @@ async def main() -> None:
     checks.append(("coban：付款页判断（等待/可点/金额不符/余额不够/读不到）、余额解析、token 打码、程序/人/支付分段", coban_units()))
     checks.append(("结算登录页（/users/sign_in、pixiv 授权、账号选择）都识别为「需要重新登录」", signin_classify_unit()))
     checks.append(("coban 看门狗：过渡页 / 付款页卡住超时刷新一次（默认 3 秒）；每步一次；点过 / 可点后不刷新", coban_watchdog_unit()))
+    checks.append(("一键测试套件：命令顺序 / normal 当对照 / L7 不逐笔询问；报告摘取；短时加密被限流立即停", await suite_units()))
     checks.append(("推送（Server酱³）：发出不阻塞；发现有货后的关键窗口里不急的推送排队、已锁单马上发；客户端复用", await notify_units()))
     checks.append(("节点测速：评分、汇总、排行（每个节点取最近 3 次的中位数、推荐第一名；结算域名 403 不扣分）", node_units()))
     checks.append(("coban 授权：状态码判定 + 从检查记录估算授权保持时长", coban_auth_unit()))
