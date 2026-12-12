@@ -370,7 +370,9 @@ run.bat probe_lab --target-item <同上> --test-item <测试商品ID> --payment 
 # 第 16 轮：spec 不再先等确认页（BOOTH 自己会拒绝错金额）；specfast = 连购物车核对也不等；
 # spechedge = 猜金额先提交 + 同时取确认页，猜错马上普通提交；--spec-delta 100 故意猜错。
 # 一键套件（第 19 轮）：run.bat probe_suite --target-item <目标店铺的商品> --test-item <测试商品ID> --payment pixivcoban
-#   按顺序跑 L5（不下单）→ L7 8 种做法交替（不付款）→ 整点加密轮询（只读），最后合成 logs/suite-时间.txt；--dry 只列命令。
+#   第 20 轮起默认只跑 L7：normal / specfast2 / specfast2-wrong 各 5 笔（约 3~4 分钟），--with-l5 / --with-burst 加回其它步骤；
+#   最后合成 logs/suite-时间.txt；--dry 只列命令。第 19 轮结果：16 次/秒加密会 429、specpipe 多半被退回 → 都不用（chain-breakdown.md §19）。
+# specfast2（第 20 轮，准备接主链路）= specfast（不核对购物车）+ spechedge2 的第二页兜底：猜对 ≈ specfast，猜错 ≈ normal。
 # spechedge2（第 18 轮）= 同上，但确认页在第二个起跳页取，确认页一到发现金额不对就马上在第二页提交，不等第一笔被退回（省约 400ms）。
 # coban：成绩算到 create 返回（已锁单），每次会锁住测试商品 1 个库存 15 分钟、留一笔未付款订单
 run.bat probe_lab --target-item <同上> --test-item <测试商品ID> --payment ucc --only L7 --lock-reps 3

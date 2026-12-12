@@ -607,8 +607,8 @@ class L7Lock(Exp):
             vb = vb[:-len("-wrong")]
         pipe_ms = int(vopt or 0) if vb == "specpipe" else None
         spec = vb.startswith("spec")
-        hedge = vb in ("spechedge", "spechedge2", "specpipe")
-        hedge2 = vb in ("spechedge2", "specpipe")
+        hedge = vb in ("spechedge", "spechedge2", "specpipe", "specfast2")
+        hedge2 = vb in ("spechedge2", "specpipe", "specfast2")       # specfast2 = specfast + 第二页取确认页兜底（第 19 轮）
         tok = tok2 = None
         lp2 = None
         if hedge2:
@@ -684,7 +684,7 @@ class L7Lock(Exp):
                 # 第 16 轮：BOOTH 会核对金额（第 7 轮实测：金额不对 → 退回购物车，不下单、不付款），所以不用再先取确认页核对：
                 # 加购完成（spec：再核对一次购物车）就直接用模板提交 —— 这才是预算字段路线真正的速度。
                 # specfast = 连购物车核对也跳过（数量 / 商品不对时金额也会对不上，被服务器退回；只有「同价的另一个购买项」防不住）。
-                if vb not in ("specfast", "specpipe"):
+                if vb not in ("specfast", "specpipe", "specfast2"):
                     cv = await pre_create()
                     out["cart_verify_at"] = round((time.perf_counter() - t_add0) * 1000)
                     if not (cv.startswith("ok") or cv.startswith("refresh")):
@@ -736,6 +736,16 @@ class L7Lock(Exp):
                         # 猜错：确认页早就在并行取了 → 用它的字段 + 第二个令牌马上走普通提交
                         out["bounce_at"] = round((t_spec_end - t_add0) * 1000)
                         p, t_ver = await ver
+                        if not (p.get("ok") and p.get("pairs")) and lp2 is None:
+                            # 第 19 轮实测：spechedge 在提交页上取确认页，页面正被退回 → 「Execution context was destroyed」。
+                            # 等 /cart 页加载完再取一次（spechedge2 / specfast2 在第二页取，不受影响）
+                            try:
+                                await lp.wait_for_load_state("domcontentloaded", timeout=5000)
+                            except Exception:
+                                pass
+                            p = await fast_prepare(lp, t["uuid"], cfg.payment_type, self.csrf, max_tries=2,
+                                                   token_mode="none")
+                            t_ver = time.perf_counter()
                         out["verify_at"] = round((t_ver - t_add0) * 1000)
                         if not (p.get("ok") and p.get("pairs") and p.get("action")):
                             await self.shop.evaluate(JS_CART_REMOVE, {"vid": t["vid"]})
@@ -1742,7 +1752,8 @@ async def main() -> None:
                     help="L7 做法。page 模式：normal（现状：提前取确认页 + 提交）/ spec（用模板字段，核对购物车后直接提交）"
                          " / specfast（连购物车核对也不等）/ spechedge（猜金额提交，同时取确认页，猜错被退回后改提交）"
                          " / spechedge2（同上，但确认页在第二个起跳页取，确认页一到发现金额不对就马上在第二页提交，不等退回）"
-                         " / 加「-wrong」= 故意猜错金额（spechedge-wrong / spechedge2-wrong，默认 +100 円）"
+                         " / specfast2（不核对购物车、加购一返回就用猜的金额提交，同时在第二页取确认页，猜错马上改提交）"
+                         " / 加「-wrong」= 故意猜错金额（spechedge-wrong / spechedge2-wrong / specfast2-wrong，默认 +100 円）"
                          " / specpipe@N（加购发出 N ms 后就提交，不等加购返回；被退回就马上改提交）"
                          " / premint（用 --premint-age 秒前生成的备用令牌提交，看 BOOTH 接不接受）；"
                          "3ds 模式：pw-click / mouse-click / front-pw / front-mouse")
@@ -1796,13 +1807,13 @@ async def main() -> None:
             return True
         if a.lock_mode != "page":
             return False
-        if v in ("spechedge-wrong", "spechedge2-wrong"):
+        if v in ("spechedge-wrong", "spechedge2-wrong", "specfast2", "specfast2-wrong"):
             return True
         base, _, ms = v.partition("@")
         return base == "specpipe" and ms.isdigit() and int(ms) <= 400
     bad = [v for v in a.lock_variants if not lock_ok(v)]
     if bad:
-        ap.error(f"L7 {a.lock_mode} 模式不认识的做法 {bad}（可选 {allowed}，以及 spechedge-wrong / spechedge2-wrong / "
+        ap.error(f"L7 {a.lock_mode} 模式不认识的做法 {bad}（可选 {allowed}，以及 specfast2 / spechedge-wrong / spechedge2-wrong / specfast2-wrong / "
                  "specpipe@毫秒（0~400）；spec 只在 page 模式里跑，不会点确认）")
     cfg = load_config(a.config)
     if a.payment:

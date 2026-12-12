@@ -976,11 +976,14 @@ async def suite_units() -> bool:
     import probe_suite as PS
     from types import SimpleNamespace
     a = SimpleNamespace(target_item=1, test_item=2, payment="pixivcoban", skip=[], variants=PS.L7_VARIANTS,
-                        lock_reps=2, l5_reps=5, burst_times=3)
+                        lock_reps=2, l5_reps=5, burst_times=3, burst_rps=16)
     steps = PS.build_steps(a)
     l7 = dict(steps)["L7"]
-    ok1 = ([n for n, _ in steps] == ["L5", "L7", "burst"] and "--lock-yes" in l7 and "--yes" in l7
-           and l7[l7.index("--lock-variants") + 1] == "normal" and "specpipe@60" in l7)
+    # 第 20 轮：默认只跑 L7（normal / specfast2 / specfast2-wrong）；L5 / 加密要显式打开
+    ok1 = ([n for n, _ in steps] == ["L7"] and "--lock-yes" in l7 and "--yes" in l7
+           and l7[l7.index("--lock-variants") + 1] == "normal" and "specfast2" in l7 and "specpipe@60" not in l7)
+    a.with_l5 = a.with_burst = True
+    ok1 = ok1 and [n for n, _ in PS.build_steps(a)] == ["L5", "L7", "burst"]
     rep = ("===== 速度合集（P50 / P95，ms）=====\n  L7 normal   2098 / 2098   成功 2/2\n"
            "  逐轮对比 normal vs specfast：2 轮，各快 0/2\n  L7 分段（P50）\n    specfast             128 / 138 / 10 / 1053 / 1191（2 次）\n"
            "  理论下限（加购返回就提交）：= 1180ms\n  无关的一行\n")
@@ -1149,6 +1152,11 @@ async def lab_l7_coban_case() -> tuple[bool, list]:
         m.cart.clear()
         outs.append(dict(await e.run("specpipe@60", live=True), variant="pipe-ok"))
         m.cart.clear()
+        # 第 20 轮 specfast2：不核对购物车 + 第二页兜底；猜对 / 猜错都锁单
+        outs.append(dict(await e.run("specfast2", live=True), variant="fast2-right"))
+        m.cart.clear()
+        outs.append(dict(await e.run("specfast2-wrong", live=True), variant="fast2-wrong"))
+        m.cart.clear()
         await e.teardown()
     finally:
         await br.close()
@@ -1171,7 +1179,9 @@ async def lab_l7_coban_case() -> tuple[bool, list]:
           and outs[9].get("ok") and outs[9].get("guess") == "被退回（提交比加购先到）" and outs[9].get("recover_sent_at")
           and outs[10].get("ok") and outs[10].get("guess", "").startswith("对")
           and all(o.get("submit_lag") is not None for o in outs if o.get("ok"))
-          and m.created == 10 and m.coban_pays == 0)
+          and outs[11].get("ok") and outs[11].get("guess") == "对" and "cart_verify_at" not in outs[11]
+          and outs[12].get("ok") and outs[12].get("guess", "").startswith("错") and outs[12].get("recover_sent_at")
+          and m.created == 12 and m.coban_pays == 0)
     import probe_lab as PL2
     seg = PL2.lock_seg_lines([dict(o, variant=o["variant"]) for o in outs])
     print("\n".join(seg))
