@@ -1366,8 +1366,22 @@ def round23_units() -> bool:
     ok4 = b.ship_guess(st, shop)[0] == 270
     shop.ship_learned = 440
     ok4 = ok4 and b.ship_guess(st, shop)[0] == 440
-    print("round23 units", ok1, ok2, ok3, ok4)
-    return ok1 and ok2 and ok3 and ok4
+    import booth.template as BT
+    base = [["authenticity_token", "A"], ["uuid", "U1"], ["order[warehouse_shipping_method]", ""],
+            ["shipping_address[name]", "N"], ["order[payment_type]", "pixivcoban"],
+            ["amount_of_customer_payment", "100"], ["commit", "x"]]
+    saved = BT.strip_template(base)
+    other = [["authenticity_token", "B"], ["uuid", "U2"], ["order[warehouse_shipping_method]", ""],
+             ["shipping_address[name]", "N"], ["order[payment_type]", "pixivcoban"],
+             ["amount_of_customer_payment", "2170"], ["commit", "x"], ["g-recaptcha-response", ""]]
+    r1 = BT.compare_template(saved, [p for p in other if p[0] != "g-recaptcha-response"])
+    r2 = BT.compare_template(saved, [["order[warehouse_shipping_method]", "anshin"] if p[0].startswith("order[w") else p
+                                     for p in other] + [["order[gift]", "0"]])
+    r3 = BT.compare_template(None, other)
+    ok5 = (r1[0] is True and r2[0] is False and "order[gift]" in r2[1] and "order[warehouse_shipping_method]" in r2[1]
+           and "anshin" not in r2[1] and "N" not in r2[1].replace("N", "", 0) and r3[0] is None)
+    print("round23 units", ok1, ok2, ok3, ok4, ok5, r1[1][:30], r2[1][:80])
+    return ok1 and ok2 and ok3 and ok4 and ok5
 
 
 async def lab_l7_coban_case() -> tuple[bool, list]:
@@ -1485,6 +1499,49 @@ async def node_chain_case() -> tuple[bool, dict]:
     ok = ((r.get("step3") or {}).get("n") == 3 and (r.get("add") or {}).get("n") == 3 and not m.cart
           and m.created == 0 and not r.get("err"))
     return ok, r
+
+
+async def shipping_template_case() -> tuple[bool, list]:
+    """第 23 轮「工具 → 测运费 + 核对订单模板」：加购 → 读确认页 → 移出（不下单）；本机没有模板时用读到的字段保存，
+    有模板时比较字段（只输出字段名）。"""
+    import tempfile
+    import probe_shipping as PS
+    import booth.template as BT
+    from types import SimpleNamespace
+    d0 = Path(tempfile.mkdtemp())
+    cfgp = d0 / "p.yaml"
+    cfgp.write_text("cdp_url: http://127.0.0.1:9\nitems: [{id: 1}]\ncheckout: {payment_type: pixivcoban}\n",
+                    encoding="utf-8")
+    old = (PS.connect, PS.TRANSPORT, BT.TEMPLATE_FILE, sys.argv)
+    BT.TEMPLATE_FILE = d0 / "order-template.json"
+    out = []
+    try:
+        for _ in range(2):
+            m = MockBooth()
+            m.polls = 99
+            pw, br = await _browser(m.handle)
+            ctx = await br.new_context()
+            await ctx.route("**/*", m.handle)
+
+            async def fake_connect(_, br=br, ctx=ctx):
+                return SimpleNamespace(stop=lambda: asyncio.sleep(0)), br, ctx
+            PS.connect = fake_connect
+            PS.TRANSPORT = transport_for(m)
+            sys.argv = ["probe_shipping.py", str(ITEM), "--config", str(cfgp)]
+            try:
+                await PS.main()
+            finally:
+                await br.close()
+                await pw.stop()
+            out.append((BT.TEMPLATE_FILE.exists(), m.created, not m.cart))
+    finally:
+        PS.connect, PS.TRANSPORT, BT.TEMPLATE_FILE, sys.argv = old
+    rows = sorted((common.LOG_DIR).glob("shipping-*.json"))[-1]
+    last = json.loads(rows.read_text(encoding="utf-8"))["rows"][0]
+    ok = (all(x[0] and x[1] == 0 and x[2] for x in out) and last.get("template_ok") is True
+          and last.get("shipping") == SHIPPING)
+    print("shipping template", out, last.get("template"), last.get("shipping"))
+    return ok, out
 
 
 def amount_verdict_unit() -> bool:
@@ -1984,7 +2041,7 @@ async def main() -> None:
     checks.append(("第 21 轮菜单：开售时间解析 / 配置保存（程序读得懂）/ 新的在前 / 全局推送设置", menu_units()))
     checks.append(("第 22 轮：时区填错的防护（本机 / 日本时间、明天、窗口内）、旧 idle 60→10、窗口已结束的警告、成交后自动存模板",
                    await asyncio.to_thread(round22_units)))
-    checks.append(("第 23 轮：1 件商品按 max_rps 查、从说明里猜运费、余额日志不带用户 ID", round23_units()))
+    checks.append(("第 23 轮：1 件商品按 max_rps 查、从说明里猜运费、余额日志不带用户 ID、模板跨店核对", round23_units()))
     for name, okx in await bot_spec_cases():
         checks.append((name, okx))
     checks.append(("推送（Server酱³）：发出不阻塞；发现有货后的关键窗口里不急的推送排队、已锁单马上发；客户端复用", await notify_units()))
@@ -1993,6 +2050,8 @@ async def main() -> None:
     checks.append(("运费估错实验：金额判定（付款页是正确金额 / 提交的金额 / 看不出来）", amount_verdict_unit()))
     okc, _ = await node_chain_case()
     checks.append(("node_test G 结算链路：加购 → 确认页 → 移出（不下单，结束时购物车为空）", okc))
+    okst, _ = await shipping_template_case()
+    checks.append(("工具「测运费 + 核对订单模板」：不下单、购物车清空；没有模板时保存，第二次核对一致", okst))
     ok7, _ = await lab_l7_coban_case()
     checks.append(("probe_lab L7 + coban：提交到 coban「支払う」可点（normal / 预算字段各一次），金额核对通过，不付款", ok7))
     ok10, _ = await lab_stages_case()

@@ -21,6 +21,7 @@ from datetime import datetime
 import httpx
 
 from booth.checkout import fast_prepare, open_launchpad_page
+from booth.template import compare_template, load_template, save_template
 from booth.common import (JS_CART_ADD, JS_CART_REMOVE, LOG_DIR, connect, load_config, log, pick_variations,
                           resolve_proxy)
 
@@ -102,12 +103,20 @@ async def main() -> None:
                         amt = p.get("amount")
                         r.update(amount=amt, shipping=(amt - price) if amt is not None else None,
                                  fields=len(p.get("pairs") or []), err=None if amt is not None else p.get("err"))
+                        if p.get("pairs"):         # 第 23 轮：顺便核对订单模板能不能用在这家店（不下单）
+                            saved, _ = load_template(payment)
+                            r["template_ok"], r["template"] = compare_template(saved, p["pairs"])
+                            if saved is None and save_template(p["pairs"], payment, source=f"{sub} 的确认页（测运费时）"):
+                                r["template"] = "本机还没有模板 → 已用这次读到的字段保存（开售时就能用模板提交）"
                     finally:
                         r["removed"] = await page.evaluate(JS_CART_REMOVE, {"vid": v["id"]})
                 finally:
                     await page.close()
                 log(f"商品 {iid}（{r.get('shop')}）价格 {r.get('price')} 円 → 确认页 {r.get('amount')} 円，"
                     f"运费 {r.get('shipping')} 円 {r.get('err') or ''}", tag="shipping")
+                if r.get("template"):
+                    log(f"   订单模板：{'✔ ' if r.get('template_ok') else '✘ ' if r.get('template_ok') is False else ''}"
+                        f"{r['template']}", tag="shipping")
     finally:
         await lp.close()
         await pw.stop()       # 只断开，不关闭你的 Chrome

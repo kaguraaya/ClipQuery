@@ -444,8 +444,14 @@ def buy_now() -> None:
         print(f"  开售 {cfg.window_start.astimezone(JST):%Y-%m-%d %H:%M} 日本时间"
               f"（本机 {cfg.window_start.astimezone():%H:%M}），提前 {cfg.lead_seconds / 60:.0f} 分钟高频，"
               f"之后最多等 {(cfg.window_end - cfg.window_start).total_seconds() / 60:.0f} 分钟" if cfg.window_end else "")
+    tm, tinfo = load_template(cfg.payment_type)
+    tnote = (f"本机已有（{template_age_note(tinfo)}，来自{tinfo.get('source') or '?'}）→ 加购一返回就提交" if tm else
+             "本机还没有 → 这次走普通路线（慢约 0.7 秒），锁单后自动保存")
+    if cfg.template_item:
+        tnote = f"预检时用商品 {cfg.template_item} 重新取一次（不下单）；" + tnote
     print(f"  付款 {cfg.payment_type}{'，自动点「支払う」' if cfg.coban_auto_pay else ''}；运费 "
-          f"{cfg.shipping_yen if cfg.shipping_yen is not None else '不知道'}；模板商品 {cfg.template_item or '用本机模板'}")
+          f"{cfg.shipping_yen if cfg.shipping_yen is not None else '不知道（从商品说明猜，猜不到按 0）'}")
+    print(f"  订单模板：{tnote}")
     print(f"  推送：{'已设置' if (cfg.serverchan_sendkey or cfg.discord_webhook or cfg.telegram_bot_token) else '没有（菜单 4 设置）'}")
     print("=" * 56)
     default = ["live", "lock", "dry"].index(d.get("mode", "live")) + 1
@@ -527,14 +533,17 @@ def notify_settings() -> None:
 
 
 def tools() -> None:
-    c = choose("\n工具", ["节点测速（node_test）", "测目标店铺运费（probe_shipping，不下单）", "删除配置",
+    c = choose("\n工具", ["节点测速（node_test）", "测运费 + 核对订单模板（别的店现在能买的商品；加购→读确认页→移出，不下单）", "删除配置",
                          "打开日志文件夹", "返回"], 5)
     if c == 1:
         subprocess.call([sys.executable, str(ROOT / "node_test.py")], cwd=str(ROOT))
     elif c == 2:
-        ids = ask("  目标店铺里现在能买的商品 ID（空格分隔）", "", show_default=False)
+        ids = ask("  现在能买的商品 ID（空格分隔；最好是实体、あんしんBOOTHパック、和目标同类的）", "", show_default=False)
+        fs = profile_files()
         if ids:
-            subprocess.call([sys.executable, str(ROOT / "probe_shipping.py"), *ids.split()], cwd=str(ROOT))
+            extra = ["--config", str(fs[0])] if fs else []      # 用最新的配置（Chrome 地址、代理、付款方式）
+            subprocess.call([sys.executable, str(ROOT / "probe_shipping.py"), *re.findall(r"\d+", ids), *extra],
+                            cwd=str(ROOT))
     elif c == 3:
         p = pick_profile("删除哪个配置")
         if p and ask_yn(f"  确定删除「{p.stem}」", False):

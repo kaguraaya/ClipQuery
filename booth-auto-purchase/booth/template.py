@@ -87,3 +87,26 @@ def template_age_note(info: dict) -> str:
         return ""
     days = (time.time() - t) / 86400
     return f"{days:.0f} 天前" if days >= 1 else f"{(time.time() - t) / 3600:.0f} 小时前"
+
+
+def compare_template(saved: list | None, pairs: list) -> tuple[bool | None, str]:
+    """第 23 轮：拿另一家店的确认页字段和本机模板比（只比字段名和「是否相同」，不输出内容——里面是你的地址）。
+    一致 = 模板提交到这家店时，除了每次现填的 4 个字段，发出去的内容和普通路线完全一样。"""
+    if not saved:
+        return None, "本机还没有模板"
+    a = {k: str(v) for k, v in saved}
+    b = {k: str(v) for k, v in strip_template(pairs)}
+    extra = [k for k in b if k not in a]
+    miss = [k for k in a if k not in b]
+    diff = [k for k in a if k in b and k not in VOLATILE and a[k] != b[k]]
+    if not (extra or miss or diff):
+        return True, f"和本机模板一致（{len(b)} 个字段，除了每次现填的 4 个，名字和内容都一样）→ 模板可以直接用在这家店"
+    parts = []
+    if extra:
+        parts.append("这家店多了 " + "、".join(extra))
+    if miss:
+        parts.append("这家店没有 " + "、".join(miss))
+    if diff:
+        parts.append("内容不同的字段 " + "、".join(diff))
+    return False, "和本机模板不一样：" + "；".join(parts) + "（模板提交到这家店大概率被退回 → 普通速度）"
+
