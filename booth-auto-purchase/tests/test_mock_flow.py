@@ -1103,6 +1103,150 @@ async def lab_stages_case() -> tuple[bool, str]:
     return ok, txt
 
 
+async def bot_spec_cases() -> list[tuple[str, bool]]:
+    """第 21 轮：正式流程里的模板提交（specfast2）。模板文件写到临时目录（不碰你本机保存的模板）。"""
+    import tempfile
+    import booth.template as BT
+    BT.TEMPLATE_FILE = Path(tempfile.mkdtemp()) / "order-template.json"
+    H = {"engine": "http", "route": "direct_step3", "cart_via": "auto", "fast_create": True}
+    out = []
+
+    def creates(m):
+        return [x for x in m.log if x.startswith("POST booth.pm/checkout/create") or x.startswith("CREATE-BOUNCE")]
+    # 1) 猜对：取模板（模板商品加购 → 读字段 → 移出）→ 加购一返回就用模板提交，一次就锁单
+    m = MockBooth(amount_bounce=True)
+    st = await run_case("[spec] 猜对", m, dry_run=False, template_item=WARM_ITEM, shipping_yen=SHIPPING, **H)
+    b = m.bot
+    rec = b.spec_log[0] if b.spec_log else {}
+    out.append(("模板提交（猜对）：预检取模板、模板商品移出购物车；加购返回就提交，金额 = 商品 + 运费，一次锁单",
+                st == NEED_COBAN and m.created == 1 and rec.get("result") == "猜对" and rec.get("guess") == PRICE + SHIPPING
+                and not any("BOUNCE" in x for x in m.log) and WARM_VID not in m.cart
+                and BT.TEMPLATE_FILE.exists() and b.template is not None
+                and any(n == "模板提交" and ok for n, ok, _ in b.preflight_checks)))
+    # 2) 猜错（运费多猜 100）：第一笔被退回 → 第二页真实确认页改提交 → 锁单；学到真实运费
+    m = MockBooth(amount_bounce=True)
+    st = await run_case("[spec] 猜错", m, dry_run=False, template_item=WARM_ITEM, shipping_yen=SHIPPING + 100, **H)
+    b = m.bot
+    rec = b.spec_log[0] if b.spec_log else {}
+    shop = next(iter(b.shops.values()))
+    out.append(("模板提交（猜错运费）：第一笔被退回（不下单）→ 第二页用真实确认页改提交 → 锁单 1 笔；记住真实运费",
+                st == NEED_COBAN and m.created == 1 and str(rec.get("result", "")).startswith("猜错")
+                and rec.get("real") == PRICE + SHIPPING and shop.ship_learned == SHIPPING
+                and sum("BOUNCE" in x for x in m.log) == 1))
+    # 3) 不填 template_item：用上次保存的模板
+    m = MockBooth(amount_bounce=True)
+    st = await run_case("[spec] 已保存的模板", m, dry_run=False, shipping_yen=SHIPPING, **H)
+    rec = m.bot.spec_log[0] if m.bot.spec_log else {}
+    out.append(("模板提交：没填模板商品时用本机保存的模板", st == NEED_COBAN and m.created == 1 and rec.get("result") == "猜对"
+                and WARM_VID not in [int(x) for x in m.cart]))
+    # 4) 购物车里有别的东西：金额对不上 → 退回 → 购物车清理后重新取确认页 → 只买目标
+    m = MockBooth(amount_bounce=True, leftover=True)
+    st = await run_case("[spec] 购物车残留", m, dry_run=False, shipping_yen=SHIPPING, **H)
+    rec = m.bot.spec_log[0] if m.bot.spec_log else {}
+    out.append(("模板提交：购物车里有别的商品 → 被退回 → 清理后用真实确认页提交，只买目标",
+                st == NEED_COBAN and m.created == 1 and m.order_amount == PRICE + SHIPPING
+                and str(rec.get("result", "")).startswith("猜错")))
+    # 5) 锁单测试：开了自动付款也不点「支払う」，看到付款页就结束
+    m = MockBooth(amount_bounce=True)
+    st = await run_case("[spec] 锁单测试", m, dry_run=False, lock_only=True, coban_auto_pay=True, shipping_yen=SHIPPING,
+                        watch=8, **H)
+    out.append(("锁单测试：提交 → 停在 coban 付款页，不付款（自动付款开着也不点）",
+                st == NEED_COBAN and m.created == 1 and m.coban_pays == 0 and m.bot.cfg.lock_only))
+    # 6) 没有模板（关掉）→ 普通路线照常
+    m = MockBooth(amount_bounce=True)
+    st = await run_case("[spec] 关闭", m, dry_run=False, spec="off", shipping_yen=SHIPPING, **H)
+    out.append(("checkout.spec: off → 普通路线照常锁单", st == NEED_COBAN and m.created == 1 and not m.bot.spec_log))
+    return out
+
+
+def round21_units() -> bool:
+    """第 21 轮：模板字段替换、卖完后继续盯的节奏、加购次数上限、状态栏。"""
+    import booth.template as BT
+    tmpl = BT.strip_template([["authenticity_token", "A"], ["uuid", "U"], ["shipping_address[name]", "N"],
+                              ["order[payment_type]", "pixivcoban"], ["amount_of_customer_payment", "1500"],
+                              ["commit", "x"], ["g-recaptcha-response", ""]])
+    pr = BT.build_pairs(tmpl, "U2", "C2", "T2", 1100)
+    ok1 = (dict(pr) == {"authenticity_token": "C2", "uuid": "U2", "shipping_address[name]": "N",
+                        "order[payment_type]": "pixivcoban", "amount_of_customer_payment": "1100", "commit": "x",
+                        "g-recaptcha-response": "T2"} and [k for k, _ in pr][0] == "authenticity_token")
+    cfg = make_cfg(cancel_watch_minutes=20, after_sold_rps=2, max_rps=8)
+    b = botmod.Bot(cfg)
+
+    class HM:
+        rps_override = None
+    b.hmon = HM()
+    st = next(iter(b.items.values()))
+    ok2 = b.cancel_watch_state(1000.0) is None          # 没卖完
+    st.sold_at = 1000.0
+    s_low = b.cancel_watch_state(1100.0)
+    low_rps = b.hmon.rps_override
+    s_peak = b.cancel_watch_state(1000.0 + 900)
+    peak_rps = b.hmon.rps_override
+    s_end = b.cancel_watch_state(1000.0 + 20 * 60 + 1)
+    ok2 = ok2 and s_low == "low" and low_rps == 2 and s_peak == "peak" and peak_rps is None and s_end == "ended"
+    b.end_cancel_watch()
+    ok2 = ok2 and st.done
+    # 加购上限：10 分钟内 6 次 → 第 7 次不加购
+    cfg2 = make_cfg(max_adds_10min=6)
+    b2 = botmod.Bot(cfg2)
+    st2 = next(iter(b2.items.values()))
+    st2.add_times = [time.monotonic() - 10] * 6
+    from booth.timeline import Timeline
+    left = b2.within_add_cap([(st2, {"id": VID})], Timeline("t"))
+    st2.add_times = [time.monotonic() - 700] * 6
+    left2 = b2.within_add_cap([(st2, {"id": VID})], Timeline("t"))
+    ok3 = left == [] and len(left2) == 1
+    b.hmon = None
+    line = b.status_line()
+    ok4 = "商品：" in line and "登录✔" in line
+    print("round21 units", ok1, ok2, ok3, ok4, line)
+    return ok1 and ok2 and ok3 and ok4
+
+
+
+def menu_units() -> bool:
+    """第 21 轮菜单：开售时间解析、配置保存（程序读得懂）、新的在前、全局推送设置合并进配置。"""
+    import tempfile
+    import booth_menu as BM
+    from datetime import datetime as _dt
+    now = _dt(2026, 12, 13, 10, 0, tzinfo=BM.JST)
+    t1 = BM.parse_sale_time("17:35", now)
+    t2 = BM.parse_sale_time("12-20 20:00", now)
+    t3 = BM.parse_sale_time("2026/12/20 20:00", now)
+    ok1 = (t1.hour, t1.minute, t1.day) == (17, 35, 13) and (t2.month, t2.day, t2.hour) == (12, 20, 20) and t3 == t2 \
+        and BM.parse_sale_time("abc", now) is None
+    d0 = tempfile.mkdtemp()
+    old = (BM.PROFILES, common.GLOBAL_NOTIFY, BM.GLOBAL_NOTIFY)
+    BM.PROFILES = Path(d0) / "profiles"
+    common.GLOBAL_NOTIFY = BM.GLOBAL_NOTIFY = Path(d0) / "notify.yaml"
+    try:
+        base = BM.base_config()
+        mk = lambda name, ts: dict(base, name=name, items=[{"id": 1, "label": "a", "shop": "s"}],      # noqa: E731
+                                   window={"start": "2026-12-20T20:00:00+09:00", "end": "2026-12-20T20:40:00+09:00",
+                                           "lead_seconds": 600},
+                                   checkout=dict(base.get("checkout") or {}, shipping_yen=800, template_item=5,
+                                                 coban_auto_pay=True),
+                                   polling=dict(base.get("polling") or {}, cancel_watch_minutes=20), mode="lock",
+                                   dry_run=True, _saved_at=ts)
+        BM.save_profile(mk("旧的", 1000.0))
+        BM.save_profile(mk("新的", 2000.0))
+        fs = BM.profile_files()
+        ok2 = [f.stem for f in fs] == ["新的", "旧的"]
+        cfg = common.load_config(fs[0])
+        ok3 = (cfg.shipping_yen == 800 and cfg.template_item == 5 and cfg.coban_auto_pay and cfg.dry_run
+               and cfg.cancel_watch_minutes == 20 and cfg.token_premint and cfg.spec == "auto" and not cfg.serverchan_sendkey)
+        common.GLOBAL_NOTIFY.write_text("serverchan_sendkey: sctp1tKEY\nevents: [locked, paid]\n", encoding="utf-8")
+        cfg2 = common.load_config(fs[0])
+        ok4 = cfg2.serverchan_sendkey == "sctp1tKEY" and cfg2.notify_events == ["locked", "paid"]
+        desc = BM.describe(BM.read_profile(fs[0]))
+        ok5 = "12-20 20:00" in desc and "锁单测试" in desc
+    finally:
+        BM.PROFILES, common.GLOBAL_NOTIFY, BM.GLOBAL_NOTIFY = old
+    print("menu units", ok1, ok2, ok3, ok4, ok5, desc)
+    return ok1 and ok2 and ok3 and ok4 and ok5
+
+
+
 async def lab_l7_coban_case() -> tuple[bool, list]:
     """probe_lab L7 page 模式 + coban（第 16 轮）：成绩 = 加购发出 → create 返回（coban 已锁单），不再等「支払う」；
     normal / spec（加购 + 购物车核对后直接用模板提交，不等确认页）/ specfast（连购物车核对也不等）各一次，
@@ -1710,6 +1854,10 @@ async def main() -> None:
     checks.append(("结算登录页（/users/sign_in、pixiv 授权、账号选择）都识别为「需要重新登录」", signin_classify_unit()))
     checks.append(("coban 看门狗：过渡页 / 付款页卡住超时刷新一次（默认 3 秒）；每步一次；点过 / 可点后不刷新", coban_watchdog_unit()))
     checks.append(("一键测试套件：命令顺序 / normal 当对照 / L7 不逐笔询问；报告摘取；短时加密被限流立即停", await suite_units()))
+    checks.append(("第 21 轮：模板字段替换 / 卖完后继续盯的节奏 / 加购次数上限 / 状态栏", round21_units()))
+    checks.append(("第 21 轮菜单：开售时间解析 / 配置保存（程序读得懂）/ 新的在前 / 全局推送设置", menu_units()))
+    for name, okx in await bot_spec_cases():
+        checks.append((name, okx))
     checks.append(("推送（Server酱³）：发出不阻塞；发现有货后的关键窗口里不急的推送排队、已锁单马上发；客户端复用", await notify_units()))
     checks.append(("节点测速：评分、汇总、排行（每个节点取最近 3 次的中位数、推荐第一名；结算域名 403 不扣分）", node_units()))
     checks.append(("coban 授权：状态码判定 + 从检查记录估算授权保持时长", coban_auth_unit()))

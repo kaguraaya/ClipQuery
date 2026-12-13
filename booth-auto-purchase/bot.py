@@ -34,14 +34,15 @@ from booth.checkout import (ABORTED, CART_EMPTY, CHECKOUT, FAILED, LAUNCHPAD, LO
                             NEED_LOGIN, PIXIV_CARD_CONFIRM, READY, RECAPTCHA_ACTION, RECAPTCHA_SITE_KEY,
                             RECAPTCHA_SRC, SUCCESS, CheckoutResult, _pre_lock, amount_stop, capture_profile, cart_verdict, classify,
                             click_coban_pay, coban_usage_info, coban_verdict,
-                            confirm_pixiv_payment, fast_prepare, page_buttons, set_premint, is_locked_url, open_launchpad_page, post_nav, recaptcha_token, run_checkout, start_early_probes, early_hit_ok,
+                            _submit_create_flag, make_marker, confirm_pixiv_payment, fast_prepare, page_buttons, set_premint, is_locked_url, open_launchpad_page, post_nav, recaptcha_token, run_checkout, start_early_probes, early_hit_ok,
                             step3_fields, verdict_stop, warm_recaptcha)
 from booth.coban_auth import JS_COBAN_ME, auth_summary, coban_auto_auth, coban_me
 from booth.common import (JS_CART_ADD, JS_CART_ADD_FORM, JS_CART_ENSURE, JS_CART_REMOVE, LOG_DIR,
                           Config, ItemCfg, beep, connect, dump, fetch_json, fmt_ms,
                           flush_notify, is_cf_challenge_html, notify_hold, notify_warm, load_config, log, notify, parse_ms_list, pick_variations,
-                          resolve_proxy, snapshot)
+                          resolve_proxy, set_status, snapshot)
 from booth.http_engine import HttpEngine, parse_trace
+from booth.template import build_pairs, load_template, save_template, template_age_note
 from booth.monitor import HttpMonitor, stall_summary
 from booth.netlog import NetLog
 from booth.timeline import Timeline, wall
@@ -279,6 +280,11 @@ class ItemState:
     # 免得对着已经没货的商品反复加购（白白增加写请求和风控风险）。接口先变成无货、再变回有货（真有人取消）时立即解除。
     sold_hold: float = 0.0
     soldouts: int = 0
+    # 第 21 轮：卖完后继续盯（等别人不付款被取消）
+    seen_available: bool = False     # 见过「有货」
+    sold_at: float = 0.0             # 从有货变成无货的时刻（本机校准时间，秒）；0 = 现在不是「卖完」状态
+    add_times: list = field(default_factory=list)   # 最近的自动加购时刻（monotonic），10 分钟内最多 max_adds_10min 次
+    capped_note: float = 0.0
 
 
 @dataclass
@@ -298,6 +304,8 @@ class Shop:
     page: object = None              # 店铺子域名上的标签页（浏览器加购用，同源）
     launch: object = None            # 预先打开的 checkout 域名起跳页（direct_step3 用）
     launch_bad: bool = False         # 起跳页不可用（如被 Cloudflare 拦截）→ 该店铺直接走 skip_step2
+    launch2: object = None           # 第 21 轮：第二个起跳页（模板提交时在这里取确认页兜底，猜错马上在这里改提交）
+    ship_learned: int | None = None  # 猜错后从真实确认页学到的运费（同店下一次直接用）
     csrf: str | None = None          # HTTP 引擎：店铺页上的 CSRF 令牌（结算域名同样接受）
     busy: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -307,6 +315,8 @@ class Bot:
     LOGIN_WAIT_S = 600.0                  # 预检发现没登录时最多等你登录多久
 
     def __init__(self, cfg: Config, *, drill: float = 0.0):
+        if cfg.lock_only:            # 锁单测试：一定提交订单、一定不付款
+            cfg.dry_run, cfg.coban_auto_pay, cfg.auto_confirm_payment = False, False, False
         self.cfg = cfg
         self.items: dict[int, ItemState] = {i: ItemState(it) for i, it in enumerate(cfg.items)}
         self.shops: dict[str, Shop] = {}
@@ -355,6 +365,11 @@ class Bot:
         self.moments: list[dict] = []     # 每次下单的 5 个关键时间点
         self.last_add: dict = {}           # 最近一次浏览器加购的结果（用来打「加购请求发出」的点）
         self.sale_lags: list[dict] = []    # 发现有货的时刻相对计划开售时刻（ms）
+        self.template: list | None = None  # 第 21 轮：订单字段模板（模板提交 / specfast2）
+        self.template_ship: dict = {}      # 模板商品所在店铺 → 由模板确认页算出的运费
+        self.spec_log: list[dict] = []     # 每次模板提交：猜的金额、猜对没有、各时刻
+        self.preflight_checks: list[tuple[str, bool | None, str]] = []   # 预检清单（✔ / ✘ / ⚠）
+        self.cancel_note = ""              # 卖完后继续盯的状态（状态栏显示）
 
     def spawn(self, coro) -> asyncio.Task:
         t = asyncio.create_task(coro)
@@ -431,6 +446,7 @@ class Bot:
         ok = True
         ntp_ok = await self.time_sync()
         tl.mark("NTP 时间同步", "✔" if ntp_ok else "✘")
+        self.check("时间校准", ntp_ok or None, f"偏差 {self.clock.offset * 1000:+.0f}ms" if ntp_ok else "NTP 失败，改用 HTTP 时间")
         await self.open_token_page(tl)
         t = time.perf_counter()
         proxy = resolve_proxy(cfg) if HTTP_TRANSPORT is None else None
@@ -542,6 +558,7 @@ class Bot:
         t = time.perf_counter()
         lok, ldet = await self.login_state()
         tl.mark("浏览器：BOOTH 登录检查", ldet, start=t)
+        login0 = lok      # True / False / None（读不到）
         if lok is False:
             await self.login_alert("启动预检")
             if not await self.wait_login(self.LOGIN_WAIT_S):
@@ -567,6 +584,25 @@ class Bot:
                 if not good:
                     log("⚠ coban 仍未登录：程序继续运行，但开售付款时会先跳到 pixiv 登录 / 本人確認，要你在页面上完成，"
                         "会多花十几秒到几十秒。等待期间每隔 coban_ping_minutes 还会再查、再提醒", tag="preflight")
+                self.check("coban 登录", bool(good), "已自动授权" if good else "没登录：付款时要在页面上登录")
+            elif me == 200:
+                self.check("coban 登录", True, "")
+            else:
+                self.check("coban 登录", None, f"读不到（{me}）")
+            bal, need = self.coban_state.get("balance"), self.coban_state.get("need") or 0
+            self.check("coban 余额", None if bal is None else bal >= need,
+                       f"{bal if bal is not None else '读不到'}（商品合计 {need} 円 + 运费）")
+        if login0 is False:
+            self.check("BOOTH 登录", ok, "启动时失效，已重新登录" if ok else "失效，10 分钟内没等到登录")
+        else:
+            self.check("BOOTH 登录", login0, "" if login0 else f"读不到（{ldet}）"[:60])
+        if self.caps["token"]:
+            for shop in self.shops.values():
+                if not self._page_ok(shop.launch):
+                    await self.open_launchpad(shop)
+            await self.prepare_spec(tl)
+        else:
+            self.check("模板提交", False, "起跳页打不开（Cloudflare？）→ 普通路线")
         tl.print_table()
         log(f"引擎=http（自动混合）  监控=HTTP  加购={'HTTP' if self.caps['cart'] else '浏览器'}  "
             f"结算={'HTTP' if self.caps['checkout'] and self.caps['token'] else '浏览器'}  "
@@ -954,6 +990,8 @@ class Bot:
                             await old.close()
                         except Exception:
                             pass
+                if shop.launch2 is not None and not shop.busy:
+                    await self.open_launchpad(shop, "launch2")     # 旧的那个在里面关掉
             except Exception as e:
                 log(f"开售前刷新标签页失败（不影响）: {e!r}", tag=shop.sub)
         log("开售前已刷新店铺页和起跳页", tag="main")
@@ -1141,11 +1179,15 @@ class Bot:
 
     def premint_window(self) -> tuple[float, float] | None:
         cfg = self.cfg
-        if not (cfg.token_premint and cfg.window_start) or self.drill:
+        if not cfg.token_premint or self.drill:
             return None
-        a = cfg.window_start.timestamp() - self.PREMINT_LEAD
+        if not cfg.window_start:          # 没写开售时间（补货监控）：一直滚动（模板提交要用）
+            now = self.clock.now()
+            return now, now + 30 * 86400
+        # 第 21 轮：跟高频监控一起开始（卖家可能提前几分钟上架；以前是开售前 10 秒）
+        a = cfg.window_start.timestamp() - max(self.PREMINT_LEAD, cfg.lead_seconds)
         b = cfg.window_end.timestamp() if cfg.window_end else cfg.window_start.timestamp() + self.PREMINT_SPAN
-        return a, b
+        return a, b + (cfg.cancel_watch_minutes + 20) * 60     # 卖完后继续盯期间也要有（取消放回时一样快）
 
     async def publish_premint(self, token: str) -> None:
         """只有一个店铺时，把备用令牌也放进它的起跳页：浏览器结算路线（--route early）取确认页时直接用。"""
@@ -1234,6 +1276,11 @@ class Bot:
                 st.latest_pick, st.pos = None, None      # 接口还没更新的「有货」，等它先变成无货
                 continue
             if picks:
+                st.seen_available = True
+                if st.sold_at:
+                    log(f"商品 {st.cfg.id} 又有货了（卖完 {(self.clock.now() - st.sold_at) / 60:.1f} 分钟后，可能是有人没付款被取消）",
+                        tag="poll")
+                    st.sold_at = 0.0
                 st.latest_pick = picks[0]
                 if st.pos is None:
                     st.pos = Detection(iid, sent, recv, st.neg_sent, st.neg_recv, r.get("http", ""))
@@ -1242,6 +1289,13 @@ class Bot:
                 st.latest_pick, st.pos = None, None
                 st.neg_sent, st.neg_recv = sent, recv
                 st.sold_hold = 0.0
+                if st.seen_available and not st.sold_at:
+                    st.sold_at = self.clock.now()
+                    if self.cfg.cancel_watch_minutes:
+                        log(f"商品 {st.cfg.id} 卖完了 → 继续盯 {self.cfg.cancel_watch_minutes:g} 分钟（别人锁单不付款，"
+                            f"15 分钟后会放回；约 {time.strftime('%H:%M', time.localtime(time.time() + 870))}~"
+                            f"{time.strftime('%H:%M', time.localtime(time.time() + 1020))} 是高峰，那段时间回到最高频率）",
+                            tag="poll")
         for sub in touched:
             self.kick(self.shops[sub])
 
@@ -1249,13 +1303,32 @@ class Bot:
         """预检时还没公开（404）的商品第一次读到数据：补上店铺信息。"""
         sub, uuid = d["shop"]["subdomain"], d["shop"]["uuid"]
         st.shop_sub, st.shop_uuid, st.name = sub, uuid, (d.get("name") or "")[:40]
+        new = sub not in self.shops
         shop = self.shops.setdefault(sub, Shop(sub, uuid))
         shop.uuid = shop.uuid or uuid
+        if new and self.ctx is not None:
+            self.spawn(self.prepare_late_shop(shop))
         if self.hmon:
             self.hmon.targets[st.cfg.id] = sub
         self._check_vids(st, d)
         log(f"商品 {st.cfg.id} 已公开：「{st.name}」 店铺={sub} 状态="
             f"{[(v['id'], v.get('status')) for v in d.get('variations') or []]}", tag="poll")
+
+    async def prepare_late_shop(self, shop: Shop) -> None:
+        """预检时还不知道的店铺（商品 404、配置里没写 shop）：第一次读到时补开店铺页和两个起跳页。
+        这一次多半来不及（商品可能已经能买了），但取消放回 / 下一件能用上。配置里写上 shop 就不会这样。"""
+        log(f"店铺 {shop.sub} 预检时不知道（配置里没写 shop）→ 现在补开页面；下次请在配置里写上店铺", tag="poll")
+        try:
+            await self.ensure_shop_page(shop)
+            if not shop.csrf:
+                shop.csrf = await self.token_for(shop)
+            if self.caps["token"]:
+                if not self._page_ok(shop.launch):
+                    await self.open_launchpad(shop)
+                if self.template and not self._page_ok(shop.launch2):
+                    await self.open_launchpad(shop, "launch2")
+        except Exception as e:
+            log(f"补开页面失败（不影响，会现场打开）: {e!r}", tag=shop.sub)
 
     def kick(self, shop: Shop) -> None:
         if shop.busy:
@@ -1350,7 +1423,7 @@ class Bot:
             jobs.append(self.pay_warm_tick())
             pings = []
             if self.cfg.tab_keepalive:     # 正在购买的店铺不用保活：它的页面正在发真正的请求
-                pings = [self._tab_ping(p) for s in self.shops.values() if not s.busy for p in (s.page, s.launch)
+                pings = [self._tab_ping(p) for s in self.shops.values() if not s.busy for p in (s.page, s.launch, s.launch2)
                          if p is not None and not p.is_closed()]
             if self.pay_page and not self.pay_page.is_closed():
                 pings.append(self._tab_ping(self.pay_page))
@@ -1489,18 +1562,24 @@ class Bot:
             n_todo = len([1 for st, _ in picks if not st.done])
             http_checkout = self.caps["checkout"] and self.caps["token"] and (
                 cfg.http_step3 or n_todo != 1 or not cfg.early_confirm_ms)
-            tl.mark("结算路线", route_note(http_checkout, n_todo, cfg,
-                                       self.premint is not None and not self.premint_off)
+            todo = [(st, v) for st, v in picks if not st.done]
+            todo = self.within_add_cap(todo, tl)
+            spec = self.spec_usable(shop, todo)
+            tl.mark("结算路线", ("模板提交（第 21 轮）：加购一返回就用模板 + 猜的金额提交，第二个起跳页取确认页兜底；"
+                             f"令牌{'用滚动备好的' if self.premint is not None and not self.premint_off else '现场生成'}"
+                             if spec else route_note(http_checkout, n_todo, cfg,
+                                                     self.premint is not None and not self.premint_off))
                     + f"；商品 {sorted({st.cfg.id for st, _ in picks})}", at=det.recv, quiet=True)
-            tok_task = self.spawn(self.get_token()) if http_checkout else None   # 令牌与加购/确认页并行
+            # 令牌与加购/确认页并行（模板提交：用滚动备好的令牌，没有就现在生成）
+            tok_task = self.spawn(self.get_token()) if (http_checkout or spec) else None
 
             added: list[tuple[ItemState, dict]] = []
-            todo = [(st, v) for st, v in picks if not st.done]
             early = None
             for st, v in todo:
                 st.attempts += 1
+                st.add_times.append(time.monotonic())
                 add_t = self.spawn(self.cart_add(shop, v["id"], st.cfg.id, tl))
-                if len(todo) == 1 and not http_checkout:
+                if len(todo) == 1 and not http_checkout and not spec:
                     early = self.start_early_confirm(shop, add_t, tl, int(v.get("price") or 0) or None)
                 if await add_t:
                     added.append((st, v))
@@ -1513,9 +1592,15 @@ class Bot:
             expected = {str(v["id"]): 1 for _, v in added}
             expected_total = sum(int(v.get("price") or 0) for _, v in added) or None
             names = ", ".join(str(s.cfg.id) for s, _ in added)
-            ensure_task = self.spawn(self.cart_ensure(shop, expected, tl))
-            res = await self.checkout_once(shop, http_checkout, ensure_task, tok_task, expected, expected_total, tl,
-                                           early=early)
+            res = None
+            if spec and len(added) == 1:
+                res = await self.checkout_spec(shop, added[0], tok_task, expected, expected_total, tl)
+                if res is None and http_checkout:
+                    tok_task = self.spawn(self.get_token())
+            if res is None:
+                ensure_task = self.spawn(self.cart_ensure(shop, expected, tl))
+                res = await self.checkout_once(shop, http_checkout, ensure_task, tok_task, expected, expected_total, tl,
+                                               early=early)
             # 银行卡在点 pixiv 支付确认之前商品一直在购物车里：网络错误 / 错误页 / 提交被拒绝 / 结果不明确
             # 都可以安全地重走结算。重试前重新检查购物车（商品不在了 = 被买走 → 中止）。
             tries = 1
@@ -1613,6 +1698,8 @@ class Bot:
         extra = ""
         if res.status == NEED_COBAN:
             extra = f"\n付款期限约 {time.strftime('%H:%M:%S', time.localtime(time.time() + 15 * 60))}（coban 付款单 15 分钟有效）"
+            if cfg.lock_only:
+                extra = "\n锁单测试：不付款，这笔订单 15 分钟后自动取消"
         if res.status == LOCKED:
             extra = f"\n付款期限约 {time.strftime('%H:%M:%S', time.localtime(time.time() + 300))}（进入 3D 后约 5 分钟；越早确认越好，付款完成才占住库存）"
         await notify(cfg, f"{STATUS_MSG.get(res.status, res.status)} [{shop.sub}] 商品 {names} 金额 {res.amount}{extra}\n"
@@ -1771,7 +1858,9 @@ class Bot:
         t_start = time.time()
         t_end = t_start + (self.coban_watch_seconds if coban else self.watch_seconds)
         st = {"n3ds": 0 if coban else 1, "result": None, "navs": 0}   # 银行卡：调用时已经在第 1 次 3D 验证页上
-        remind = list(self.coban_remind_min) if coban else []     # coban：付款单 15 分钟有效，没付就按时再提醒
+        remind = list(self.coban_remind_min) if coban and not self.cfg.lock_only else []   # coban：没付就按时再提醒
+        if self.cfg.lock_only:
+            t_end = t_start + 40          # 锁单测试：看到付款页（记下「支払う」可点的时刻）就结束，不等付款
 
         def mark(label: str, note: str = "") -> None:
             """支付结果补记进这次下单的时间线（同一个文件），release_report 用它算「放货 → 付款完成」。"""
@@ -1972,6 +2061,10 @@ class Bot:
                         if v in ("mismatch", "short"):
                             log(f"{msg}：不会自动点，请自己判断（商品 {names}）", tag=tag)
                             await notify(self.cfg, f"{msg}（商品 {names}）", event="need_human", title="⚠ coban 付款页")
+                        elif self.cfg.lock_only:
+                            seen.add("auto")
+                            mark("锁单测试：不付款")
+                            log(f"锁单测试：coban 付款页就绪（{msg}），不付款（15 分钟后自动取消）", tag=tag)
                         elif self.cfg.coban_auto_pay and v == "ready":
                             seen.add("auto")
                             r = await click_coban_pay(page)
@@ -2201,6 +2294,288 @@ class Bot:
         return CheckoutResult(NEED_HUMAN, loc, f"提交后结果不明确（status={cr['status']} {cr.get('error', '')}），"
                                                f"请在订单列表确认是否成交（不会自动重试）", amount=amount)
 
+    # ================================================================== 第 21 轮：模板提交（specfast2）
+    def within_add_cap(self, todo: list, tl: Timeline) -> list:
+        """每件商品 10 分钟内最多自动加购 max_adds_10min 次：对着没货 / 反复被抢走的商品不停加购，
+        写请求太多容易被风控。超过就跳过这次（只提醒），过一会儿额度恢复了照常。"""
+        cap, out, now = self.cfg.max_adds_10min, [], time.monotonic()
+        for st, v in todo:
+            st.add_times = [t for t in st.add_times if now - t < 600]
+            if len(st.add_times) >= cap:
+                st.sold_hold = time.perf_counter() + 30
+                if now - st.capped_note > 60:
+                    st.capped_note = now
+                    log(f"⚠ 商品 {st.cfg.id} 10 分钟内已经自动加购 {len(st.add_times)} 次（上限 {cap}）→ 这次不加购，"
+                        f"额度恢复后照常（checkout.max_adds_per_10min）", tag=tl.name)
+                    self.spawn(notify(self.cfg, f"⚠ 商品 {st.cfg.id} 10 分钟内加购了 {len(st.add_times)} 次，暂停自动加购"
+                                                f"（防止被风控），额度恢复后继续", event="need_human"))
+                continue
+            out.append((st, v))
+        return out
+
+    @staticmethod
+    def _page_ok(p) -> bool:
+        try:
+            return p is not None and not p.is_closed() and urlparse(p.url).netloc == "checkout.booth.pm"
+        except Exception:
+            return False
+
+    def spec_usable(self, shop: Shop, todo: list) -> bool:
+        cfg = self.cfg
+        return bool(cfg.spec != "off" and self.template and not cfg.dry_run and cfg.auto_click_create
+                    and len(todo) == 1 and shop.uuid and self.caps["token"] and cfg.fast_create
+                    and self._page_ok(shop.launch) and self._page_ok(shop.launch2))
+
+    def ship_guess(self, st: ItemState, shop: Shop) -> tuple[int, str]:
+        cfg = self.cfg
+        if shop.ship_learned is not None:
+            return shop.ship_learned, "这家店上一次的真实确认页"
+        if st.cfg.shipping is not None:
+            return st.cfg.shipping, "配置（这件商品）"
+        if cfg.shipping_yen is not None:
+            return cfg.shipping_yen, "配置"
+        if shop.sub in self.template_ship:
+            return self.template_ship[shop.sub], "同店模板商品的确认页"
+        return 0, "不知道，按 0 猜"
+
+    @staticmethod
+    def _spec_bounced(res: CheckoutResult, page) -> bool:
+        """模板提交「明确没有成交」：被服务器退回（回到购物车 / 结算步骤 / 仍是确认页），或请求根本没发出。"""
+        if res.status != FAILED:
+            return False
+        if getattr(res, "not_sent", False) or "未成交" in res.detail or "回到购物车" in res.detail:
+            return True
+        try:
+            u = urlparse(page.url)
+            return u.netloc.endswith("booth.pm") and u.path.rstrip("/").endswith("/cart")
+        except Exception:
+            return False
+
+    async def checkout_spec(self, shop: Shop, pick: tuple, tok_task, expected: dict, expected_total,
+                            tl: Timeline) -> CheckoutResult | None:
+        """定型做法（第 20 轮 specfast2：加购发出 → 锁单 1131ms vs 普通 1853ms，5 胜 0 负）：
+        加购一返回就用「模板字段 + 猜的金额（商品价 + 运费）+ 令牌」在起跳页 1 提交；同时在起跳页 2 取真实确认页。
+          - 猜对：create 返回 = 锁单；
+          - 确认页先到、金额不对：第一笔一定会被退回（BOOTH 核对金额）→ 不等退回，马上在起跳页 2 用真实字段提交；
+          - 第一笔被退回：同上（用起跳页 2 的确认页 + 第二个令牌）。
+        改提交之前一定先等购物车核对（多出来的东西已移除；不在了 = 被抢走 → 停）。
+        返回 None = 没有提交（令牌没拿到）→ 调用方走普通路线。"""
+        cfg, tag = self.cfg, tl.name
+        st, v = pick
+        lp, lp2 = shop.launch, shop.launch2
+        tok = await tok_task
+        tl.mark("reCAPTCHA 令牌", ("✔" if tok.get("ok") else f"✘ {tok.get('err')}") +
+                (f" 提前备好的（{tok.get('age_s')}s 前生成）" if tok.get("premint") else "（现场生成）"),
+                start=tok.get("t0"), at=tok.get("t1"), quiet=True)
+        self.last_tok_premint = bool(tok.get("premint"))
+        if not tok.get("ok"):
+            log(f"模板提交：令牌没拿到（{tok.get('err')}）→ 走普通路线", tag=tag)
+            return None
+        shop.launch = shop.launch2 = None
+        if lp is getattr(self, "premint_page", None) or lp2 is getattr(self, "premint_page", None):
+            self.premint_used(clear_page=False)
+        price = int(v.get("price") or 0)
+        ship, ship_src = self.ship_guess(st, shop)
+        guess = price + ship
+        rec: dict = {"item": st.cfg.id, "guess": guess, "price": price, "ship": ship, "ship_src": ship_src,
+                     "premint": bool(tok.get("premint"))}
+        self.spec_log.append(rec)
+        pairs = build_pairs(self.template, shop.uuid, shop.csrf, tok["token"], guess)
+        T: dict = {}
+        t0 = time.perf_counter()
+        log(f"模板提交：金额 {guess} 円（商品 {price} + 运费 {ship}，运费来源：{ship_src}）", tag=tag)
+        spec_t = self.spawn(_submit_create_flag(lp, cfg, T, make_marker(T, t0), f"{CHECKOUT}/checkout/create", pairs,
+                                                guess, "spec-create-timeout"))
+        await asyncio.sleep(0)                          # 让提交先发出去，再做下面这些不急的
+        ensure_task = self.spawn(self.cart_ensure(shop, expected, tl))
+
+        async def verify():
+            p = await fast_prepare(lp2, shop.uuid, cfg.payment_type, shop.csrf, max_tries=2, token_mode="none")
+            return p, time.perf_counter()
+        ver_t = self.spawn(verify())
+
+        async def token2():
+            await asyncio.sleep(0.05)                   # 不和提交抢浏览器主线程
+            return await recaptcha_token(lp2)
+        tok2_t = self.spawn(token2())
+        try:
+            await asyncio.wait({spec_t, ver_t}, return_when=asyncio.FIRST_COMPLETED)
+            early_fix = False
+            if ver_t.done() and not spec_t.done() and not ver_t.exception():
+                p, _ = ver_t.result()
+                early_fix = bool(p.get("ok") and p.get("pairs") and p.get("action")
+                                 and p.get("amount") not in (None, guess))
+            if not early_fix:
+                res = await spec_t
+                res.t0 = t0
+                if not self._spec_bounced(res, lp):
+                    rec.update(result="猜对" if res.status in (NEED_COBAN, LOCKED, SUCCESS, NEED_3DS) else res.status,
+                               lock_ms=(T.get("create_commit")))
+                    tl.mark("模板提交", f"金额 {guess} → {res.status}", start=t0, quiet=True)
+                    res.page = lp
+                    self._spec_cleanup(ver_t, tok2_t)
+                    return res
+                rec["result"] = "猜错（被退回）"
+                tl.mark("模板提交被退回（未成交）", f"金额 {guess}：{res.detail[:50]}", start=t0)
+            else:
+                rec["result"] = "猜错（确认页先到）"
+                tl.mark("确认页先到、金额和猜的不一样", f"猜 {guess}，实际 {ver_t.result()[0].get('amount')}"
+                        "（第一笔一定会被退回）→ 马上改提交", quiet=True)
+            # ---- 改提交：真实确认页 + 第二个令牌，在起跳页 2
+            p, t_ver = await ver_t
+            verdict = self._ensure_verdict(await ensure_task, expected)
+            stop_r = verdict_stop(verdict, "", {})
+            if stop_r:
+                await self._spec_wait_first(spec_t, lp, tag, early_fix)
+                return stop_r
+            if verdict == "refresh" or not (p.get("ok") and p.get("pairs") and p.get("action")):
+                p = await fast_prepare(lp2, shop.uuid, cfg.payment_type, shop.csrf, max_tries=2, token_mode="none")
+            if not (p.get("ok") and p.get("pairs") and p.get("action")):
+                await self._spec_wait_first(spec_t, lp, tag, early_fix)
+                return CheckoutResult(FAILED, lp2.url, f"模板提交被退回后确认页没取到（{p.get('err')}），未成交",
+                                      retryable=True, not_sent=True)
+            amount = p.get("amount")
+            stop_r = amount_stop(amount, expected_total, cfg, "", {})
+            if stop_r:
+                await self._spec_wait_first(spec_t, lp, tag, early_fix)
+                return stop_r
+            if isinstance(amount, int) and amount >= price:
+                shop.ship_learned = amount - price       # 同店下一次（比如取消放回）直接猜对
+            t2 = await tok2_t
+            if not t2.get("ok"):
+                t2 = await recaptcha_token(lp2)
+            pp = [[k, x] for k, x in p["pairs"] if k != "g-recaptcha-response"] + \
+                [["g-recaptcha-response", t2.get("token") or ""]]
+            T2: dict = {}
+            t1 = time.perf_counter()
+            log(f"改提交（真实确认页，金额 {amount} 円）", tag=tag)
+            res2 = await _submit_create_flag(lp2, cfg, T2, make_marker(T2, t1), p["action"], pp, amount,
+                                             "hedge-create-timeout")
+            res2.t0, res2.page = t1, lp2
+            rec.update(real=amount, recover_ms=round((t1 - t0) * 1000), lock_ms=T2.get("create_commit"))
+            tl.mark("改提交（真实确认页）", f"金额 {amount} → {res2.status}", start=t1)
+            await self._spec_wait_first(spec_t, lp, tag, early_fix)
+            return res2
+        finally:
+            self.spawn(self.reopen_launchpads(shop))
+
+    async def reopen_launchpads(self, shop: Shop, delay: float = 5.0) -> None:
+        """模板提交用掉了两个起跳页（一个跳到 coban、一个可能也跳走了）：等 coban 付款页先加载完，再补开两个，
+        给同一次运行里的下一次（比如取消放回）用。"""
+        await asyncio.sleep(delay)
+        if not self._page_ok(shop.launch):
+            await self.open_launchpad(shop)
+        if not self._page_ok(shop.launch2):
+            await self.open_launchpad(shop, "launch2")
+
+    def _spec_cleanup(self, *tasks) -> None:
+        for t in tasks:
+            t.add_done_callback(lambda f: f.cancelled() or f.exception())
+
+    async def _spec_wait_first(self, spec_t, lp, tag: str, early_fix: bool) -> None:
+        """确认页先到就改提交时，第一笔（金额不对）还在路上：等它结束，确认它被退回了。
+        金额不对 BOOTH 一定退回（第 7 / 19 / 20 轮多次验证）；万一没退回 = 可能有两笔订单，马上提醒。"""
+        if not early_fix:
+            return
+        try:
+            r1 = await asyncio.wait_for(asyncio.shield(spec_t), 15)
+        except Exception:
+            return
+        if not self._spec_bounced(r1, lp) and r1.status not in (FAILED, ABORTED, CART_EMPTY):
+            log(f"⚠⚠ 第一笔（猜的金额）没有被退回（{r1.status} {lp.url[:60]}），可能有两笔订单！请到 BOOTH 订单列表检查",
+                tag=tag)
+            await notify(self.cfg, "⚠⚠ 可能下了两笔订单（猜错金额的那笔没有被退回），请到 BOOTH 订单列表检查",
+                         event="need_human", title="⚠ 请检查订单列表")
+
+    async def capture_template(self, item_id: int, tl: Timeline) -> tuple[list | None, str]:
+        """用一件现在能加购的商品取订单字段：在它的店铺页加购 → 在起跳页读一次确认页字段 → 移出购物车（不下单）。"""
+        cfg = self.cfg
+        r = await self.engine.item(item_id)
+        d = r.get("data") or {}
+        picks = pick_variations(d, [])
+        if not picks:
+            return None, f"模板商品 {item_id} 现在不能加购（{r.get('status')}）"
+        sub, uuid, vid, price = d["shop"]["subdomain"], d["shop"]["uuid"], picks[0]["id"], int(picks[0].get("price") or 0)
+        t = time.perf_counter()
+        page = await self.ctx.new_page()
+        added = False
+        try:
+            await page.goto(f"https://{sub}.booth.pm/items/{item_id}", wait_until="domcontentloaded", timeout=20000)
+            if is_cf_challenge_html(await page.content()):
+                return None, "模板商品的店铺页出现 Cloudflare 验证"
+            csrf = await page.evaluate("() => document.querySelector('meta[name=csrf-token]')?.content")
+            cart = await fetch_json(page, "/cart.json")
+            if re.search(rf"\b{vid}\b", json.dumps(cart)):
+                return None, "模板商品已经在你的购物车里（不动你的购物车，换一件或先移出）"
+            a = await page.evaluate(JS_CART_ADD, {"vid": vid, "manual": True})
+            if not 200 <= (a.get("status") or 0) < 400:
+                return None, f"模板商品加购失败 {a.get('status')}"
+            added = True
+            await asyncio.sleep(0.3)
+            pp = await fast_prepare(self.token_page, uuid, cfg.payment_type, csrf, max_tries=3, token_mode="none")
+            pairs = pp.get("pairs")
+            if not pairs:
+                return None, f"模板商品的确认页没取到（{pp.get('err')}）"
+            save_template(pairs, cfg.payment_type, source=f"商品 {item_id}")
+            amount = pp.get("amount")
+            if isinstance(amount, int) and amount >= price:
+                self.template_ship[sub] = amount - price
+            tl.mark("取订单字段模板", f"商品 {item_id}：{len(pairs)} 个字段，确认页金额 {amount}（商品 {price}）", start=t)
+            tmpl, _ = load_template(cfg.payment_type)
+            return tmpl, f"刚取的（商品 {item_id}）"
+        except Exception as e:
+            return None, f"取模板出错 {e!r}"[:120]
+        finally:
+            if added:
+                try:
+                    await page.evaluate(JS_CART_REMOVE, {"vid": vid})
+                except Exception:
+                    log(f"⚠ 模板商品 {item_id} 没能移出购物车，请手动移出", tag="preflight")
+            try:
+                await page.close()
+            except Exception:
+                pass
+
+    async def prepare_spec(self, tl: Timeline) -> None:
+        """预检：准备模板提交（订单字段模板 + 每个店铺两个起跳页 + CSRF）。准备不好就用普通路线（慢约 0.7 秒），不影响下单。"""
+        cfg = self.cfg
+        if cfg.spec == "off":
+            self.check("模板提交", None, "已关闭（checkout.spec: off）→ 普通路线")
+            return
+        tmpl, src = None, ""
+        if cfg.template_item:
+            tmpl, src = await self.capture_template(cfg.template_item, tl)
+            if not tmpl:
+                log(f"取模板没成功：{src} → 用已保存的模板", tag="preflight")
+        if not tmpl:
+            tmpl, info = load_template(cfg.payment_type)
+            src = (f"已保存的模板（{template_age_note(info)}，来自{info.get('source') or '?'}）" if tmpl
+                   else info.get("why") or "没有已保存的模板")
+        self.template = tmpl
+        for shop in self.shops.values():
+            if not shop.csrf and shop.page is not None:
+                shop.csrf = await self.token_for(shop)
+            if not self._page_ok(shop.launch2) and self.caps["token"]:
+                await self.open_launchpad(shop, "launch2")
+        if not tmpl:
+            self.check("模板提交", False, f"{src} → 这次走普通路线（慢约 0.7 秒）。"
+                                        "在配置里填 template_item（任意一件现在能加购的商品）就能用")
+            return
+        parts = []
+        for st in self.items.values():
+            shop = self.shops.get(st.shop_sub)
+            if shop is None:
+                parts.append(f"{st.cfg.id}：店铺未知（公开后再定）")
+                continue
+            ship, how = self.ship_guess(st, shop)
+            parts.append(f"{st.cfg.id}：{st.price or '?'} + 运费 {ship}（{how}）")
+        pages = all(self._page_ok(s.launch) and self._page_ok(s.launch2) for s in self.shops.values())
+        self.check("模板提交", pages, f"{src}；猜的金额 " + "；".join(parts) +
+                   ("" if pages else "；⚠ 起跳页没准备好，下单时现开"))
+
+    def check(self, name: str, ok: bool | None, note: str = "") -> None:
+        self.preflight_checks.append((name, ok, note))
+
     async def checkout_browser(self, shop: Shop, ensure_task, expected, expected_total, tl: Timeline,
                                reason: str, early=None) -> CheckoutResult:
         """浏览器结算：用预先打开、已预热 reCAPTCHA 的起跳页。fast_create 时不加载确认页：
@@ -2350,7 +2725,7 @@ class Bot:
             log("开售当天的安排（本机时间，已用 NTP 校准）：", tag="plan")
             for line in schedule_lines(cfg, self.clock.now(), n, (self.KA_PRE_FIRE, self.KA_QUIET_BEFORE,
                                                                   self.KA_QUIET_AFTER), self.REFRESH_MIN_LEAD,
-                                       self.PREMINT_LEAD, self.PREMINT_SPAN):
+                                       max(self.PREMINT_LEAD, cfg.lead_seconds), self.PREMINT_SPAN):
                 log("  " + line, tag="plan")
         if self.drill:
             self.drill_until = time.perf_counter() + self.drill
@@ -2364,12 +2739,18 @@ class Bot:
         coban_w = asyncio.create_task(self.coban_watch())
         final_w = asyncio.create_task(self.final_auth_check())
         announced = False
+        last_status = 0.0
         try:
             while not self.all_done():
+                cw = self.cancel_watch_state(self.clock.now())
+                if cw == "ended":
+                    self.end_cancel_watch()
+                    break
                 if cfg.window_start and not self.drill:
                     now = self.clock.now()
                     t_fast = cfg.window_start.timestamp() - cfg.lead_seconds
-                    in_win = now >= t_fast and (cfg.window_end is None or now <= cfg.window_end.timestamp())
+                    in_win = (now >= t_fast and (cfg.window_end is None or now <= cfg.window_end.timestamp())) \
+                        or cw is not None                   # 卖完后继续盯：窗口结束了也继续
                     if in_win != self.hmon.fast:
                         self.hmon.fast = in_win
                         log("进入开售窗口：高频监控" if in_win else "开售窗口外：低频监控", tag="main")
@@ -2383,8 +2764,13 @@ class Bot:
                 for iid in list(self.hmon.targets):
                     if not any(s.cfg.id == iid for s in self.pending()):
                         self.hmon.drop(iid)
+                if time.monotonic() - last_status >= 1.0:
+                    last_status = time.monotonic()
+                    if not any(s.busy for s in self.shops.values()):     # 正在买的时候不刷新（不占时间）
+                        set_status(self.status_line())
                 await asyncio.sleep(0.2)
         finally:
+            set_status("")
             ka.cancel()
             ka_tabs.cancel()
             login_w.cancel()
@@ -2393,6 +2779,90 @@ class Bot:
             await self.hmon.stop()
         if self.tasks:
             await asyncio.gather(*self.tasks, return_exceptions=True)
+
+    def cancel_watch_state(self, now: float) -> str | None:
+        """第 21 轮：所有还没买到的目标都卖完了（见过有货、现在没货）→ 继续盯 cancel_watch_minutes 分钟。
+        平时 after_sold_rps 次/秒；每件「卖完 + 14.5 ~ 17 分钟」（coban 未付款 15 分钟自动取消的高峰）回到 max_rps。
+        返回 None（不在盯取消）/ "peak" / "low" / "ended"（盯完了）。"""
+        cfg = self.cfg
+        pend = self.pending()
+        if not cfg.cancel_watch_minutes or not pend or not all(s.sold_at for s in pend):
+            if self.hmon and self.hmon.rps_override:
+                self.hmon.rps_override = None
+            self.cancel_note = ""
+            return None
+        last = max(s.sold_at for s in pend)
+        until = last + cfg.cancel_watch_minutes * 60
+        if now >= until:
+            return "ended"
+        peak = any(s.sold_at + 870 <= now <= s.sold_at + 1020 for s in pend)
+        rps = None if peak else cfg.after_sold_rps
+        if self.hmon and self.hmon.rps_override != rps:
+            self.hmon.rps_override = rps
+            log(f"卖完后继续盯：{'取消高峰，回到 ' + format(cfg.max_rps, 'g') if peak else '降到 ' + format(rps, 'g')} 次/秒"
+                f"（盯到 {time.strftime('%H:%M:%S', time.localtime(until))}）", tag="main")
+        self.cancel_note = f"卖完后盯{'·高峰' if peak else ''} 剩 {(until - now) / 60:.0f} 分"
+        return "peak" if peak else "low"
+
+    def end_cancel_watch(self) -> None:
+        names = [s.cfg.id for s in self.pending()]
+        for s in self.pending():
+            s.done = True
+        msg = f"卖完后又盯了 {self.cfg.cancel_watch_minutes:g} 分钟，没有放回 → 结束（商品 {names}）"
+        log(msg, tag="main")
+        self.spawn(notify(self.cfg, msg, event="result", title="结束：没有放回"))
+
+    def status_line(self) -> str:
+        """等待期间的一行状态（第 21 轮）。"""
+        cfg, hm = self.cfg, self.hmon
+        now = self.clock.now()
+        parts = [time.strftime("[%H:%M:%S]")]
+        if hm:
+            lat = hm.stats["lat"][-1] if hm.stats["lat"] else None
+            n = len([i for i in hm.targets if i not in hm.paused]) or 1
+            rate = min(cfg.max_rps if not hm.rps_override else hm.rps_override, n / max(hm.base_interval, 1e-3)) \
+                if hm.fast else n / hm.idle_interval
+            parts.append(f"{'高频' if hm.fast else '低频'} {rate:.1f}/s" + (f" 最近{lat:.0f}ms" if lat else ""))
+            if hm.stats["limited"]:
+                parts.append(f"限流{hm.stats['limited']}")
+        pm = self.premint
+        if pm:
+            parts.append(f"令牌{time.perf_counter() - pm['t1']:.0f}s")
+        parts.append("登录✘" if self.login_alerting else "登录✔")
+        if cfg.payment_type == "pixivcoban":
+            parts.append("coban✘" if self.coban_alerting else "coban✔")
+        if cfg.window_start:
+            d = cfg.window_start.timestamp() - now
+            parts.append(f"距开售 {int(d // 60):02d}:{int(d % 60):02d}" if d > 0 else f"开售后 {int(-d // 60)} 分")
+        if self.cancel_note:
+            parts.append(self.cancel_note)
+        sts = []
+        for s in self.items.values():
+            if s.done:
+                sts.append("完成")
+            elif s.sold_at:
+                sts.append("卖完")
+            elif s.latest_pick:
+                sts.append("有货")
+            elif not s.shop_uuid:
+                sts.append("未公开")
+            else:
+                sts.append("没货")
+        parts.append("商品：" + "/".join(sts))
+        if cfg.lock_only:
+            parts.append("锁单测试")
+        return " ".join(parts)
+
+    def print_checklist(self) -> None:
+        """预检清单（第 21 轮）：一眼看出哪里不对。"""
+        log("====== 预检清单 ======", tag="preflight")
+        for name, ok, note in self.preflight_checks:
+            mark = "✔" if ok else ("✘" if ok is False else "⚠")
+            log(f"  {mark} {name:<8} {note}", tag="preflight")
+        mode = "锁单测试（提交订单、不付款）" if self.cfg.lock_only else (
+            "演练（不提交订单）" if self.cfg.dry_run else
+            f"正式（会真实下单；{'自动点「支払う」' if self.cfg.coban_auto_pay else '你自己点「支払う」'}）")
+        log(f"  模式：{mode}", tag="preflight")
 
     # ================================================================== 浏览器引擎（原流程）
     async def preflight(self) -> bool:
@@ -2462,20 +2932,29 @@ class Bot:
             f"dry_run={cfg.dry_run}", tag="preflight")
         return ok
 
-    async def open_launchpad(self, shop: Shop) -> None:
+    async def open_launchpad(self, shop: Shop, slot: str = "launch") -> None:
         try:
             p = await self.ctx.new_page()
             if not await open_launchpad_page(p):
                 log("起跳页显示的是 Cloudflare 验证页且未通过，本店铺将使用 skip_step2 路线", tag=shop.sub)
-                shop.launch_bad = True
+                if slot == "launch":
+                    shop.launch_bad = True
                 await p.close()
                 return
-            shop.launch_bad = False
+            if slot == "launch":
+                shop.launch_bad = False
             if self.cfg.fast_create:
                 rc = await warm_recaptcha(p)
                 log(f"起跳页 reCAPTCHA {'✔' if rc.get('ok') else '✘'} 加载 {fmt_ms(rc.get('ms'))}，"
                     f"预热令牌 {fmt_ms(rc.get('first_token_ms'))}", tag=shop.sub)
-            shop.launch = p
+            old = getattr(shop, slot)
+            setattr(shop, slot, p)
+            if old is not None and old is not p and not shop.busy:
+                try:
+                    if urlparse(old.url).netloc == "checkout.booth.pm":
+                        await old.close()            # 用过的起跳页（已经跳到 coban 的不关：那是付款页）
+                except Exception:
+                    pass
         except Exception as e:
             log(f"打开起跳页失败（不影响，会现场打开）: {e!r}", tag=shop.sub)
 
@@ -2820,6 +3299,11 @@ class Bot:
                 await self.time_sync()
                 ok = await self.preflight()
             log(f"预检总耗时 {(time.perf_counter() - t_start) * 1000:.0f}ms", tag="main")
+            self.check("Chrome", True, "已连接")
+            self.check("推送", bool(cfg.serverchan_sendkey or cfg.discord_webhook or cfg.telegram_bot_token) or None,
+                       "已设置" if (cfg.serverchan_sendkey or cfg.discord_webhook or cfg.telegram_bot_token)
+                       else "没有设置（菜单里「推送设置」）")
+            self.print_checklist()
             if self.netlog:
                 self.netlog.stop("预检")
                 self.save_netlog("preflight", self.netlog.entries)
@@ -2882,6 +3366,9 @@ def schedule_lines(cfg: Config, now: float, n_items: int, ka_quiet=(2.0, 0.5, 8.
              + "；实际上架晚几分钟也一样快：保活请求极小，和购买请求走 HTTP/2 同一条连接，不排队")
     if end:
         L.append(f"{fmt(end)}：窗口结束 → 回到低频监控")
+    if cfg.cancel_watch_minutes:
+        L.append(f"目标卖完（被别人锁单）后：继续盯 {cfg.cancel_watch_minutes:g} 分钟，平时 {cfg.after_sold_rps:g} 次/秒，"
+                 f"「卖完 + 14.5~17 分钟」（coban 未付款自动取消的高峰）回到 {cfg.max_rps:g} 次/秒；窗口结束了也照样盯完")
     warn = []
     if cfg.lead_seconds < 300:
         warn.append(f"lead_seconds={cfg.lead_seconds:g}：卖家可能提前几分钟上架，建议 300~600（窗口前每 "
@@ -2958,6 +3445,8 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="config.yaml")
     ap.add_argument("--live", action="store_true", help="真实下单（覆盖配置中的 dry_run）")
+    ap.add_argument("--lock-only", action="store_true",
+                    help="锁单测试：真实提交订单、停在 coban 付款页，不付款（15 分钟后自动取消）")
     ap.add_argument("--engine", choices=["http", "browser"], help="覆盖配置中的 engine")
     ap.add_argument("--early-confirm", metavar="毫秒", nargs="+",
                     help="覆盖 checkout.early_confirm_ms：加购发出后第几毫秒各试一次取确认页，如 30 90；off = 关闭")
@@ -2978,11 +3467,15 @@ def main() -> None:
             ap.error(str(e))
     if a.live and not a.drill:
         cfg.dry_run = False
+    if a.lock_only and not a.drill:
+        cfg.lock_only, cfg.dry_run = True, False
     if a.drill:
         cfg.dry_run = True
     if not cfg.items:
         sys.exit("config 里没有配置 items")
-    if not cfg.dry_run:
+    if cfg.lock_only:
+        log("锁单测试：会真实提交订单、停在 coban 付款页，不付款（15 分钟后自动取消）", tag="main")
+    elif not cfg.dry_run:
         log("⚠ LIVE 模式：将会真实提交订单", tag="main")
     try:
         asyncio.run(Bot(cfg, drill=a.drill).run())

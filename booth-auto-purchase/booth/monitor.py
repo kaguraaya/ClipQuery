@@ -37,6 +37,7 @@ class HttpMonitor:
         self.retry_after_cap = 10.0                # 最多遵从多少秒（开售窗口里停太久等于放弃）
         self._backups: list[float] = []            # 最近 1 秒内的补发时刻（补发也受总请求预算限制）
         self.fast = False
+        self.rps_override: float | None = None     # 第 21 轮：卖完后降频（None = 用 max_rps）
         self.backoff_until = 0.0
         self.backoff_factor = 1.0
         self.inflight: dict[tuple[int, int], int] = {}    # (商品, 连接) → 在途请求数
@@ -56,7 +57,7 @@ class HttpMonitor:
     # 当前每个商品的请求间隔
     def interval(self) -> float:
         n = max(1, len([i for i in self.targets if i not in self.paused]))
-        base = max(self.base_interval, n / self.max_rps) if self.fast else self.idle_interval
+        base = max(self.base_interval, n / (self.rps_override or self.max_rps)) if self.fast else self.idle_interval
         if time.monotonic() < self.backoff_until:
             base *= self.backoff_factor
         else:

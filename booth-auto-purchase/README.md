@@ -451,6 +451,13 @@ run.bat probe_lab --target-item <同上> --test-item <测试商品ID> --payment 
 不记录 Cookie、表单内容、令牌和查询参数的值（只留参数名）。
 跨站 iframe（比如 reCAPTCHA 生成令牌的框架）里的请求也会记录，带 `"oopif": true`。
 
+## 菜单（第 21 轮起推荐）：双击 `booth.bat`
+
+一个窗口里完成所有事：`1 立即抢购`（选配置，最新的排最前 → 正式 / 锁单测试 / 演练）、`2 新增配置`（问答，回车 = 默认值）、
+`3 修改配置`、`4 推送设置`（所有配置共用）、`5 工具`（节点测速、测运费、删配置、打开日志）。
+详细说明和「模拟一次真实抢购」的步骤见 [docs/final-design.md §10](docs/final-design.md)。
+下面的 wizard / start 还能用，和菜单读的是不同的配置文件（菜单的配置在 `%LOCALAPPDATA%\booth-bot\profiles\`）。
+
 ## 一键启动（正式抢购用）
 
 1. 双击 `wizard_windows.bat`（设置向导）：粘贴商品链接 → 选购买项 → 填开售时间（日本时间）→ 选付款方式 →

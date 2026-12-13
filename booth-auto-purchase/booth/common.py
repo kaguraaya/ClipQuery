@@ -11,6 +11,7 @@ import asyncio
 import json
 import os
 import re
+import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -36,10 +37,40 @@ def redact(s: str) -> str:
     return _SECRET_Q.sub(lambda m: m.group(1) + m.group(0)[len(m.group(1)):][:4] + "***", s) if s else s
 
 
+_STATUS = {"line": "", "on": False}
+
+
+def _status_clear() -> None:
+    if _STATUS["on"] and _STATUS["line"]:
+        sys.stdout.write("\r" + " " * _status_width(_STATUS["line"]) + "\r")
+
+
+def _status_width(s: str) -> int:
+    return sum(2 if ord(c) > 0x2e80 else 1 for c in s)     # 中文占两格
+
+
+def set_status(line: str) -> None:
+    """第 21 轮：等待期间只保留一行状态（每秒刷新，不刷屏）。只在交互式命令行里显示；日志文件里不写。
+    关键窗口（正在购买）里不刷新：调用方负责。"""
+    if not sys.stdout.isatty():
+        return
+    _status_clear()
+    _STATUS["line"], _STATUS["on"] = line, bool(line)
+    if line:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+
 def log(msg: str, *, tag: str = "") -> None:
     now = datetime.now().strftime("%H:%M:%S.%f")[:-3]
     line = f"{now} [{tag or 'main'}] {redact(str(msg))}"
-    print(line, flush=True)
+    if _STATUS["on"]:
+        _status_clear()
+        print(line)
+        sys.stdout.write(_STATUS["line"])
+        sys.stdout.flush()
+    else:
+        print(line, flush=True)
     with open(LOG_DIR / f"run-{datetime.now():%Y%m%d}.log", "a", encoding="utf-8") as f:
         f.write(line + "\n")
 
@@ -52,6 +83,7 @@ class ItemCfg:
     variation_ids: list[int] = field(default_factory=list)  # 空 = 任意可购买规格
     label: str = ""
     shop: str = ""        # 可选：店铺子域名。商品还没公开（404）时，用它预先打开店铺页、建好连接
+    shipping: int | None = None   # 第 21 轮：这件商品的运费（日元，用来猜提交金额）；None = 用 checkout.shipping_yen
 
 
 @dataclass
@@ -107,6 +139,15 @@ class Config:
     login_check_minutes: float = 10.0  # 等待开售期间每隔多久检查一次 BOOTH 结算登录（pixiv 授权会过期）；0 = 只在预检时查
     token_premint: bool = False        # 实验：计划开售前 10 秒先生成好一个 reCAPTCHA 令牌（有效 2 分钟），发现有货时直接用
     pay_no_click: bool = False         # 试验用（probe_lab L7 page 模式）：停在 pixiv 支付页，不点确认（不会触发 3D 验证）
+    # 第 21 轮：定型方案（docs/final-design.md）
+    name: str = ""                     # 配置名（菜单里显示）
+    spec: str = "auto"                 # 模板提交（specfast2）：auto = 有订单字段模板就用 / off = 总是先取确认页
+    shipping_yen: int | None = None    # 猜提交金额用的运费；None = 不知道（同店模板能算出来就用算出来的，否则按 0 猜）
+    template_item: int = 0             # 取订单字段模板用的商品（任意一件现在能加购的；加进购物车读一次字段就移出，不下单）
+    cancel_watch_minutes: float = 20.0  # 目标都卖完后继续盯多久（等别人不付款被取消）；0 = 不盯
+    after_sold_rps: float = 2.0        # 卖完后的轮询频率（取消高峰「售罄 + 14.5~17 分钟」回到 max_rps）
+    max_adds_10min: int = 6            # 每件商品 10 分钟内最多自动加购几次（防止对着没货的商品反复加购）
+    lock_only: bool = False            # 锁单测试：提交订单、停在 coban 付款页，不付款（15 分钟后自动取消）
     # 对照测试用（bench）：恢复旧行为
     legacy_dom_wait: bool = False      # 提交后总是等页面 DOMContentLoaded 再继续
     legacy_cookie_sync: bool = False   # 浏览器每加购一件都把 Cookie 同步回 HTTP 引擎
@@ -175,7 +216,18 @@ def load_config(path: str | os.PathLike) -> Config:
     w = raw.get("window", {}) or {}
     poll = raw.get("polling", {}) or {}
     co = raw.get("checkout", {}) or {}
-    nt = raw.get("notify", {}) or {}
+    nt = dict(raw.get("notify", {}) or {})
+    g = load_global_notify()
+    if g and not any(nt.get(k) for k in ("serverchan_sendkey", "discord_webhook", "telegram_bot_token")):
+        nt.update(g)          # 配置里没写推送 → 用菜单里「推送设置」保存的全局设置（第 21 轮）
+
+    def opt_int(v):
+        return None if v in (None, "", "auto") else int(v)
+    for it_raw in raw.get("items", []) or []:
+        if isinstance(it_raw, dict) and it_raw.get("shipping") not in (None, ""):
+            for x in items:
+                if x.id == int(it_raw["id"]):
+                    x.shipping = int(it_raw["shipping"])
     return Config(
         cdp_url=raw.get("cdp_url", "http://127.0.0.1:9222"),
         items=items,
@@ -217,7 +269,7 @@ def load_config(path: str | os.PathLike) -> Config:
         netlog=bool((raw.get("log") or {}).get("network", True)),
         pay_click=str(co.get("pay_click", "pw") or "pw").lower(),
         front_on_buy=bool(co.get("front_on_buy", False)),
-        token_premint=bool(co.get("token_premint", False)),
+        token_premint=bool(co.get("token_premint", True)),     # 第 21 轮：默认开（模板提交要用；被拒自动停用）
         coban_auto_pay=bool(co.get("coban_auto_pay", False)),
         hedge_ms=max(0, int(co.get("hedge_ms", 1500) or 0)),
         coban_stuck_seconds=max(1.0, float(co.get("coban_stuck_seconds", 3.0) or 3.0)),
@@ -227,6 +279,14 @@ def load_config(path: str | os.PathLike) -> Config:
         http_step3=bool(co.get("http_step3", True)),
         legacy_dom_wait=bool(co.get("legacy_dom_wait", False)),
         legacy_cookie_sync=bool(co.get("legacy_cookie_sync", False)),
+        name=str(raw.get("name", "") or ""),
+        spec=str(co.get("spec", "auto") or "auto").lower(),
+        shipping_yen=opt_int(co.get("shipping_yen")),
+        template_item=int(co.get("template_item") or 0),
+        cancel_watch_minutes=max(0.0, float(poll.get("cancel_watch_minutes", 20) or 0)),
+        after_sold_rps=min(8.0, max(0.5, float(poll.get("after_sold_rps", 2) or 2))),
+        max_adds_10min=max(1, int(co.get("max_adds_per_10min", 6) or 6)),
+        lock_only=bool(raw.get("lock_only", False)),
         discord_webhook=nt.get("discord_webhook", "") or "",
         telegram_bot_token=nt.get("telegram_bot_token", "") or "",
         telegram_chat_id=str(nt.get("telegram_chat_id", "") or ""),
@@ -239,6 +299,18 @@ def load_config(path: str | os.PathLike) -> Config:
 # 事件：started / detected（发现有货）/ locked（已进入 3D 验证，等待 App 确认，越快越好）/ paid（支付完成）/
 #       result（其它下单结果）/ need_human（需要人工：验证、登录、结果不明确）/ error / info
 _NOTIFY_TASKS: set = set()
+
+
+GLOBAL_NOTIFY = SHARED_DIR / "notify.yaml"
+
+
+def load_global_notify() -> dict:
+    """菜单「推送设置」保存的全局推送设置（所有配置共用）。"""
+    try:
+        with open(GLOBAL_NOTIFY, encoding="utf-8") as f:
+            return dict(yaml.safe_load(f) or {})
+    except (OSError, yaml.YAMLError):
+        return {}
 
 
 def serverchan_url(key: str) -> str:
