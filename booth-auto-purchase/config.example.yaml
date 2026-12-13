@@ -214,6 +214,10 @@ notify:
   # 不急的推送（启动 / 发现有货 / 一般信息）先排队，已锁单 / 需要人工 / 支付完成马上发 —— 每次推送是 1 个小请求，
   # 发生在提交订单之后，不占购买请求的时间
   serverchan_sendkey: ""
+  # 第 27 轮：锁单后把 coban 付款页链接（coban.pixiv.net/usages/…）打印在命令行并推送，人不在电脑前也能用手机付款。
+  # 这个链接要登录同一个 pixiv 账号才能打开（不是凭链接就能付的那种）；BOOTH 提交后那个 clearance?token=… 跳转链接
+  # 不推送（它能直接打开这笔订单的支付页）。false = 只打印不推送。
+  pay_link: true
   # 推送哪些事件：all，或从下面选：
   #   started 启动 / detected 发现有货 / locked 已锁单（coban：15 分钟内点「支払う」）或已进入 3D 等待确认（银行卡：5 分钟内去 App 确认；付款完成前库存没被占住）/ paid 支付完成 /
   #   need_human 需要人工（验证、登录、结果不明确、没能点 pixiv 确认）/ result 其它结果

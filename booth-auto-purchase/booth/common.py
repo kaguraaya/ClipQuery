@@ -119,6 +119,7 @@ class Config:
     retry_seconds: float = 90.0    # 从发现有货算起，超过这个时间不再重试
     http_proxy: str = "auto"       # HTTP 引擎的代理：auto = 跟随系统代理（和 Chrome 一样）；none = 直连；或 http://host:port
     serverchan_sendkey: str = ""   # Server酱（³ 或 Turbo）的 SendKey，留空 = 不用
+    push_pay_link: bool = True     # 第 27 轮：锁单后把 coban 付款页链接打印出来并推送（异地用手机付款）
     notify_events: list = field(default_factory=lambda: ["all"])   # 哪些事件推送到手机（见 config.example.yaml）
     cart_add_redirect: str = "manual"   # manual（默认，实测更快更稳）/ follow（跟随加购后的跳转，和手点一样）
     tab_keepalive: bool = True         # 定时在预开的店铺页 / 起跳页里发极小请求，保持浏览器到这些域名的连接是热的
@@ -261,6 +262,7 @@ def load_config(path: str | os.PathLike) -> Config:
         http_proxy=str(raw.get("http_proxy", "auto") or "auto").strip(),
         serverchan_sendkey=str(nt.get("serverchan_sendkey", "") or "").strip(),
         notify_events=[str(x) for x in (nt.get("events") or ["all"])],
+        push_pay_link=bool(nt.get("pay_link", True)),
         cart_via=str(co.get("cart_via", raw.get("cart_via", "browser")) or "browser").lower(),
         cart_add_redirect=str(co.get("cart_add_redirect", "manual") or "manual").lower(),
         tab_keepalive=bool(poll.get("tab_keepalive", True)),

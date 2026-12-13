@@ -2246,7 +2246,8 @@ class Bot:
                         beep()
                 elif u.netloc == "coban.pixiv.net" and u.path.startswith("/usages/") and "ready" not in seen:
                     usage_path = u.path
-                    once("usage", "coban 付款页打开（/usages，利用内容の確認）")
+                    if once("usage", "coban 付款页打开（/usages，利用内容の確認）"):
+                        await self.announce_pay_link(f"https://coban.pixiv.net{u.path}", names, tag)
                     info = await coban_usage_info(page)
                     v, msg = coban_verdict(info, expected)
                     if v == "short":
@@ -2688,6 +2689,19 @@ class Bot:
             return res2
         finally:
             self.spawn(self.reopen_launchpads(shop))
+
+    async def announce_pay_link(self, link: str, names, tag: str) -> None:
+        """第 27 轮：锁单后把 coban 付款页链接显眼地打出来并推送 —— 人不在电脑前也能用手机打开付款。
+        推的是 /usages/<id>（要登录同一个 pixiv 账号才能看到 / 付款），不推 clearance?token=…（那个凭链接就能打开支付页）。"""
+        bar = "=" * 60
+        mode = ("锁单测试：不用付，15 分钟后自动取消" if self.cfg.lock_only else
+                "程序会核对金额后自动点「支払う」，一般不用你点" if self.cfg.coban_auto_pay else
+                "15 分钟内打开点「支払う」")
+        log(f"\n{bar}\n💳 coban 付款页链接（{mode}）：\n   {link}\n"
+            f"   手机 / 别的电脑：登录同一个 pixiv 账号后打开就能付（第一次在那台设备上会先走一遍 coban 登录）\n{bar}", tag=tag)
+        if self.cfg.push_pay_link:
+            await notify(self.cfg, f"💳 coban 付款页（商品 {names}，{mode}）：\n{link}\n"
+                         "手机上登录同一个 pixiv 账号后打开即可付款", event="need_human", title="💳 coban 付款链接")
 
     async def reopen_launchpads(self, shop: Shop, delay: float = 5.0) -> None:
         """模板提交用掉了两个起跳页（一个跳到 coban、一个可能也跳走了）：等 coban 付款页先加载完，再补开两个，

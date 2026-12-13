@@ -536,7 +536,8 @@ def notify_settings() -> None:
     key = str(g.get("serverchan_sendkey") or "")
     print("\n【推送设置】所有配置共用（配置文件里单独写了推送的，以配置文件为准）")
     print(f"  现在：Server酱 SendKey {'已设置（' + key[:6] + '…）' if key else '没有'}；"
-          f"推送 {'全部事件' if 'all' in (g.get('events') or ['all']) else '只推重要的'}")
+          f"推送 {'全部事件' if 'all' in (g.get('events') or ['all']) else '只推重要的'}；"
+          f"付款链接 {'推送' if g.get('pay_link', True) else '只打印'}")
     v = ask("  Server酱³ SendKey（回车 = 不改；输入 - 清除）", "", show_default=False)
     if v == "-":
         key = ""
@@ -545,7 +546,9 @@ def notify_settings() -> None:
     ev = choose("  推送哪些", ["全部（启动、发现有货、锁单、付款、需要你操作、出错…）",
                             "只推重要的（发现有货、锁单、付款完成、需要你操作、出错、结果）"],
                 1 if "all" in (g.get("events") or ["all"]) else 2)
-    g.update(serverchan_sendkey=key, events=["all"] if ev == 1 else IMPORTANT_EVENTS)
+    pl = ask_yn("  锁单后推送 coban 付款页链接（手机登录同一个 pixiv 账号就能打开付款；命令行里总会打印）",
+                bool(g.get("pay_link", True)))
+    g.update(serverchan_sendkey=key, events=["all"] if ev == 1 else IMPORTANT_EVENTS, pay_link=pl)
     GLOBAL_NOTIFY.parent.mkdir(parents=True, exist_ok=True)
     GLOBAL_NOTIFY.write_text(yaml.safe_dump(g, allow_unicode=True, sort_keys=False), encoding="utf-8")
     print(f"✔ 已保存 {GLOBAL_NOTIFY}")

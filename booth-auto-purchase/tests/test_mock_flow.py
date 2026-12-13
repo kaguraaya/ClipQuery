@@ -1635,7 +1635,8 @@ async def coban_short_case() -> tuple[bool, dict]:
     print("coban short", out)
     ok = (st == NEED_COBAN and m.created == 1 and m.coban_pays == 0 and out["short_loads"] == 1
           and out["charge_clicks"] == 0 and any("不够付" in x and "还差" in x for x in sent)
-          and any("余额已够" in x for x in sent))
+          and any("余额已够" in x for x in sent)
+          and any(x.startswith("💳") and "coban.pixiv.net/usages/" in x and "token" not in x for x in sent))
     return ok, out
 
 
@@ -2352,7 +2353,8 @@ async def main() -> None:
         okr, _ = await coban_refresh_case(mode)
         checks.append((f"第 24 轮 coban 开售前刷新：{name}", okr))
     oks, _ = await coban_short_case()
-    checks.append(("第 26 轮：coban 余额不够照样锁单；付款页认出「足りません / チャージする」→ 提醒充值，不刷新、不点充值、不付款", oks))
+    checks.append(("第 26 轮：coban 余额不够照样锁单；付款页认出「足りません / チャージする」→ 提醒充值，不刷新、不点充值、不付款；"
+                   "第 27 轮：打印并推送付款页链接（/usages，不推 clearance token）", oks))
     for name, okx in await bot_spec_cases():
         checks.append((name, okx))
     checks.append(("推送（Server酱³）：发出不阻塞；发现有货后的关键窗口里不急的推送排队、已锁单马上发；客户端复用", await notify_units()))
