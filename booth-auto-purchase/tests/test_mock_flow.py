@@ -1107,7 +1107,15 @@ async def bot_spec_cases() -> list[tuple[str, bool]]:
     """第 21 轮：正式流程里的模板提交（specfast2）。模板文件写到临时目录（不碰你本机保存的模板）。"""
     import tempfile
     import booth.template as BT
+    saved = BT.TEMPLATE_FILE
     BT.TEMPLATE_FILE = Path(tempfile.mkdtemp()) / "order-template.json"
+    try:
+        return await _bot_spec_cases(BT)
+    finally:
+        BT.TEMPLATE_FILE = saved     # 其它用例按「没有模板 = 普通路线」写的
+
+
+async def _bot_spec_cases(BT) -> list[tuple[str, bool]]:
     H = {"engine": "http", "route": "direct_step3", "cart_via": "auto", "fast_create": True}
     out = []
 
@@ -1445,6 +1453,9 @@ def release_item_unit() -> bool:
 
 
 async def main() -> None:
+    import tempfile
+    import booth.template as BT
+    BT.TEMPLATE_FILE = Path(tempfile.mkdtemp()) / "order-template.json"   # 不读本机真实保存的模板
     checks = []
 
     m = MockBooth()
