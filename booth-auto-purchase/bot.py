@@ -42,6 +42,7 @@ from booth.common import (JS_CART_ADD, JS_CART_ADD_FORM, JS_CART_ENSURE, JS_CART
                           flush_notify, is_cf_challenge_html, notify_hold, notify_warm, load_config, log, notify, parse_ms_list, pick_variations,
                           resolve_proxy, set_status, snapshot)
 from booth.http_engine import HttpEngine, parse_trace
+from booth.shipping import guess_from_item as ship_from_item
 from booth.template import build_pairs, load_template, save_template, strip_template, template_age_note, template_ok
 from booth.monitor import HttpMonitor, stall_summary
 from booth.netlog import NetLog
@@ -181,6 +182,9 @@ def coban_balance(j) -> tuple[int | None, str]:
             for i, v in enumerate(x[:10]):
                 walk(v, f"{path}[{i}]")
         elif isinstance(x, (int, float)) and not isinstance(x, bool):
+            last = path.lower().split(".")[-1]
+            if last.endswith("id") or "user" in last:     # 第 22 轮：pixiv_user_id 之类不是金额，也不写进日志
+                return
             found.append((path, int(x)))
     walk(j)
     shape = ", ".join(f"{k}={v}" for k, v in found[:12]) or str(j)[:80]
@@ -285,6 +289,7 @@ class ItemState:
     sold_at: float = 0.0             # 从有货变成无货的时刻（本机校准时间，秒）；0 = 现在不是「卖完」状态
     add_times: list = field(default_factory=list)   # 最近的自动加购时刻（monotonic），10 分钟内最多 max_adds_10min 次
     capped_note: float = 0.0
+    ship_hint: tuple | None = None   # 第 22 轮：从商品说明里认出的运费 (金额, 依据)
 
 
 @dataclass
@@ -481,7 +486,9 @@ class Bot:
                 continue
             st.name = (d.get("name") or "")[:40]
             st.shop_sub, st.shop_uuid = d["shop"]["subdomain"], d["shop"]["uuid"]
-            log(f"商品 {st.cfg.id} 「{st.name}」 店铺={st.shop_sub}", tag="preflight")
+            st.ship_hint = ship_from_item(d)
+            log(f"商品 {st.cfg.id} 「{st.name}」 店铺={st.shop_sub}"
+                + (f"；运费猜 {st.ship_hint[0]} 円（{st.ship_hint[1]}）" if st.ship_hint else ""), tag="preflight")
             for v in d.get("variations") or []:
                 want = "→ 目标" if (not st.cfg.variation_ids or v["id"] in st.cfg.variation_ids) else ""
                 log(f"    购买项 {v['id']}  {v.get('name') or '-'}  {v.get('price')}円  {v.get('status')} {want}",
@@ -1306,6 +1313,7 @@ class Bot:
         """预检时还没公开（404）的商品第一次读到数据：补上店铺信息。"""
         sub, uuid = d["shop"]["subdomain"], d["shop"]["uuid"]
         st.shop_sub, st.shop_uuid, st.name = sub, uuid, (d.get("name") or "")[:40]
+        st.ship_hint = st.ship_hint or ship_from_item(d)
         new = sub not in self.shops
         shop = self.shops.setdefault(sub, Shop(sub, uuid))
         shop.uuid = shop.uuid or uuid
@@ -2354,6 +2362,8 @@ class Bot:
             return st.cfg.shipping, "配置（这件商品）"
         if cfg.shipping_yen is not None:
             return cfg.shipping_yen, "配置"
+        if st.ship_hint:
+            return st.ship_hint[0], st.ship_hint[1]
         if shop.sub in self.template_ship:
             return self.template_ship[shop.sub], "同店模板商品的确认页"
         return 0, "不知道，按 0 猜"

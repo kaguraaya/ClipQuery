@@ -234,7 +234,7 @@ def load_config(path: str | os.PathLike) -> Config:
         window_start=_dt(w.get("start")),
         window_end=_dt(w.get("end")),
         lead_seconds=float(w.get("lead_seconds", 600)),
-        poll_interval=max(0.2, float(poll.get("interval", 0.5))),
+        poll_interval=max(0.05, float(poll.get("interval", 0.125))),
         idle_poll_interval=max(5.0, float(poll.get("idle_interval", 10))),
         payment_type=co.get("payment_type", "pixivcoban"),
         route=co.get("route") or ("skip_step2" if co.get("skip_step2") else "direct_step3"),

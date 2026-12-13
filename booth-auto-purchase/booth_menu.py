@@ -23,6 +23,7 @@ import httpx
 import yaml
 
 from booth.common import GLOBAL_NOTIFY, LOG_DIR, ROOT, SHARED_DIR, load_config, load_global_notify, serverchan_url
+from booth.shipping import guess_from_item as ship_from_item
 from booth.template import load_template, template_age_note
 
 JST = timezone(timedelta(hours=9))
@@ -30,6 +31,7 @@ PROFILES = SHARED_DIR / "profiles"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 MODES = {"live": "正式抢购（真实下单）", "lock": "锁单测试（提交订单、停在付款页不付款，15 分钟后自动取消）",
          "dry": "演练（走到确认页，不提交订单）"}
+SHIP_HINTS: dict = {}     # 商品 ID → 从说明里猜的运费（只用来提示；程序启动时会自己再猜一次）
 IMPORTANT_EVENTS = ["detected", "locked", "need_human", "paid", "error", "result"]
 
 
@@ -222,6 +224,9 @@ def ask_items(old: list[dict]) -> list[dict]:
         for i, v in enumerate(vs, 1):
             print(f"    {i}. {v.get('name') or '-'}  {v.get('price')}円  状态 {v.get('status')}")
         ent = {"id": iid, "label": (d.get("name") or str(iid))[:16], "shop": d["shop"]["subdomain"]}
+        hint = ship_from_item(d)
+        SHIP_HINTS[iid] = hint
+        print(f"  运费：{'猜 ' + str(hint[0]) + ' 円（' + hint[1] + '）' if hint else '说明里没写（商品页本身不显示运费）'}")
         if len(vs) > 1:
             sel = ask("  要哪一个？（序号；回车 = 任意一个有货的）", "", show_default=False)
             idx = [int(x) for x in re.findall(r"\d+", sel)]
@@ -287,11 +292,16 @@ def describe(d: dict) -> str:
 def migrate(d: dict) -> bool:
     """旧配置里从示例抄来的旧默认值改成新的（第 22 轮：窗口外 60 秒 → 10 秒）。返回是否改了。"""
     poll = d.get("polling") or {}
+    changed = False
     if poll.get("idle_interval") == 60:
         poll["idle_interval"] = 10
+        changed = True
+    if poll.get("interval") in (0.25, 0.5):          # 第 23 轮：只买 1 件时 0.25 会把 8 次/秒卡成 4 次/秒
+        poll["interval"] = round(1 / float(poll.get("max_rps") or 8), 4)
+        changed = True
+    if changed:
         d["polling"] = poll
-        return True
-    return False
+    return changed
 
 
 def edit_profile(old: dict | None) -> dict | None:
@@ -327,8 +337,12 @@ def edit_profile(old: dict | None) -> dict | None:
                                       True if old is None else bool(co.get("coban_auto_pay", True)))
 
     print("\n【运费 / 订单模板】（用来「加购一返回就提交」，比先取确认页快约 0.7 秒；填错只会慢回普通速度，不会买错）")
-    ship = ask_int("  运费（日元；商品页本身不显示运费，只有商品说明里卖家写了才知道；不知道就回车）", co.get("shipping_yen"), 0, 100000,
-                   allow_empty=True)
+    hints = [SHIP_HINTS.get(it["id"]) for it in items if SHIP_HINTS.get(it["id"])]
+    ship = ask_int("  运费（日元；商品页不显示运费，只有确认页才有。卖家后台的价目：ネコポス 270 / 宅急便コンパクト 440 / "
+                   "ゆうパケット 270 / 60 サイズ 740 …；送料込み = 0。"
+                   + (f"说明里认出 {hints[0][0]} 円，回车 = 用它" if hints else "不知道就回车") + "）",
+                   co.get("shipping_yen") if co.get("shipping_yen") is not None else (hints[0][0] if hints else None),
+                   0, 100000, allow_empty=True)
     co["shipping_yen"] = ship
     tmpl, info = load_template(co["payment_type"])
     have = f"本机已有模板（{template_age_note(info)}，来自{info.get('source') or '?'}）" if tmpl else "本机还没有模板"
@@ -341,7 +355,8 @@ def edit_profile(old: dict | None) -> dict | None:
         print("  ⚠ 没有模板时这次走普通路线（慢约 0.7 秒）；普通路线锁单一次后会自动保存模板，以后就不用填了")
 
     print("\n【其它】（直接回车 = 默认）")
-    poll["max_rps"] = ask_int("  每秒最多查询几次（实测 8 次持续不限流，16 次会被限流）", poll.get("max_rps", 8), 1, 10)
+    poll["max_rps"] = ask_int("  每秒查询几次（实测 8 次持续不限流，16 次会被限流）", poll.get("max_rps", 8), 1, 10)
+    poll["interval"] = round(1 / poll["max_rps"], 4)     # 只买 1 件时就是这个频率（多件时平分）
     poll["cancel_watch_minutes"] = ask_int("  卖完后继续盯几分钟（别人锁单不付款 15 分钟后会放回）",
                                            poll.get("cancel_watch_minutes", 20), 0, 120)
     mode = ["live", "lock", "dry"][choose("  默认运行方式", [MODES["live"], MODES["lock"], MODES["dry"]],

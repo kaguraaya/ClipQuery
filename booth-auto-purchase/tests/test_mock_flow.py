@@ -1340,6 +1340,36 @@ def round22_units() -> bool:
     return ok1 and ok2 and ok3 and ok4 and ok5 and ok6 and ok7
 
 
+def round23_units() -> bool:
+    """第 23 轮：1 件商品时按 max_rps 查（原来被 interval 0.25 卡成 4 次/秒）；从说明里猜运费；余额日志不带用户 ID。"""
+    import booth_menu as BM
+    from booth.shipping import guess_from_text as g
+    ok1 = (g("ネコポスで発送") == (270, "说明里提到 ネコポス（270 円）") and g("送料込み")[0] == 0
+           and g("ゆうパケットポストmini")[0] == 200 and g("ゆうパケットポスト")[0] == 250 and g("ゆうパケット")[0] == 270
+           and g("宅急便80サイズ")[0] == 940 and g("ゆうパック170サイズ")[0] == 2140 and g("送料：３７０円")[0] == 370
+           and g("ネコポス または 宅急便コンパクト") is None and g("ただの説明") is None)
+    bal, shape = botmod.coban_balance({"balance": 400, "paid_coin": 400, "pixiv_user_id": 12345678})
+    ok2 = bal == 400 and "12345678" not in shape and "user" not in shape
+    bal2, _ = botmod.coban_balance({"coin": 300, "user_id": 99999999})
+    ok2 = ok2 and bal2 == 300
+    d = {"polling": {"interval": 0.25, "max_rps": 8, "idle_interval": 10}}
+    ok3 = BM.migrate(d) and d["polling"]["interval"] == 0.125
+    import tempfile
+    p = Path(tempfile.mkdtemp()) / "c.yaml"
+    p.write_text("items: [{id: 1}]\npolling: {max_rps: 8}\n", encoding="utf-8")
+    cfg = common.load_config(p)
+    ok3 = ok3 and max(cfg.poll_interval, 1 / cfg.max_rps) == 0.125
+    b = botmod.Bot(make_cfg(spec="auto"))
+    st = next(iter(b.items.values()))
+    st.ship_hint = (270, "说明里提到 ネコポス（270 円）")
+    shop = botmod.Shop(sub="s1", uuid="u1")
+    ok4 = b.ship_guess(st, shop)[0] == 270
+    shop.ship_learned = 440
+    ok4 = ok4 and b.ship_guess(st, shop)[0] == 440
+    print("round23 units", ok1, ok2, ok3, ok4)
+    return ok1 and ok2 and ok3 and ok4
+
+
 async def lab_l7_coban_case() -> tuple[bool, list]:
     """probe_lab L7 page 模式 + coban（第 16 轮）：成绩 = 加购发出 → create 返回（coban 已锁单），不再等「支払う」；
     normal / spec（加购 + 购物车核对后直接用模板提交，不等确认页）/ specfast（连购物车核对也不等）各一次，
@@ -1954,6 +1984,7 @@ async def main() -> None:
     checks.append(("第 21 轮菜单：开售时间解析 / 配置保存（程序读得懂）/ 新的在前 / 全局推送设置", menu_units()))
     checks.append(("第 22 轮：时区填错的防护（本机 / 日本时间、明天、窗口内）、旧 idle 60→10、窗口已结束的警告、成交后自动存模板",
                    await asyncio.to_thread(round22_units)))
+    checks.append(("第 23 轮：1 件商品按 max_rps 查、从说明里猜运费、余额日志不带用户 ID", round23_units()))
     for name, okx in await bot_spec_cases():
         checks.append((name, okx))
     checks.append(("推送（Server酱³）：发出不阻塞；发现有货后的关键窗口里不急的推送排队、已锁单马上发；客户端复用", await notify_units()))
