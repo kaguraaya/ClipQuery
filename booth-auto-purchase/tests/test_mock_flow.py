@@ -460,6 +460,7 @@ def make_cfg(**over) -> common.Config:
     over.setdefault("netlog", False)    # 对话记录会在每次下单后多等 8 秒，单独的用例里测
     over.setdefault("early_confirm_ms", [])   # 其它用例按「不提前取」写的请求计数；提前取单独测
     over.setdefault("tab_keepalive_seconds", 10.0)
+    over.setdefault("spec", "off")      # 第 22 轮：普通路线成交后会自动存模板；其它用例按普通路线写的，模板提交单独测
     cfg = common.Config(cdp_url="", items=over.pop("items", None) or [common.ItemCfg(id=ITEM)], window_start=None, window_end=None,
                         lead_seconds=0, poll_interval=0.5, idle_poll_interval=10, payment_type="pixivcoban",
                         route="standard", warmup_item=0, max_extra_yen=3000, dry_run=True,
@@ -1116,7 +1117,7 @@ async def bot_spec_cases() -> list[tuple[str, bool]]:
 
 
 async def _bot_spec_cases(BT) -> list[tuple[str, bool]]:
-    H = {"engine": "http", "route": "direct_step3", "cart_via": "auto", "fast_create": True}
+    H = {"engine": "http", "route": "direct_step3", "cart_via": "auto", "fast_create": True, "spec": "auto"}
     out = []
 
     def creates(m):
@@ -1162,8 +1163,18 @@ async def _bot_spec_cases(BT) -> list[tuple[str, bool]]:
                 st == NEED_COBAN and m.created == 1 and m.coban_pays == 0 and m.bot.cfg.lock_only))
     # 6) 没有模板（关掉）→ 普通路线照常
     m = MockBooth(amount_bounce=True)
-    st = await run_case("[spec] 关闭", m, dry_run=False, spec="off", shipping_yen=SHIPPING, **H)
+    st = await run_case("[spec] 关闭", m, dry_run=False, shipping_yen=SHIPPING, **{**H, "spec": "off"})
     out.append(("checkout.spec: off → 普通路线照常锁单", st == NEED_COBAN and m.created == 1 and not m.bot.spec_log))
+    # 7) 第 22 轮：本机没有模板、也没填模板商品 → 普通路线锁单 → 自动存模板 + 记住运费（下次走模板提交）
+    BT.TEMPLATE_FILE = BT.TEMPLATE_FILE.parent / "fresh-template.json"
+    m = MockBooth(amount_bounce=True)
+    st = await run_case("[spec] 自动存模板", m, dry_run=False, **H)
+    await asyncio.sleep(0.3)
+    tm, _ = BT.load_template("pixivcoban")
+    shop = next(iter(m.bot.shops.values()))
+    out.append(("没有模板时普通路线锁单 → 自动保存模板（令牌 / 金额 / uuid 不保存）、记住这家店的运费",
+                st == NEED_COBAN and m.created == 1 and not m.bot.spec_log and tm is not None
+                and dict(tm).get("authenticity_token") == "" and shop.ship_learned == SHIPPING))
     return out
 
 
@@ -1310,7 +1321,7 @@ def round22_units() -> bool:
     saved = BT.TEMPLATE_FILE
     BT.TEMPLATE_FILE = d0 / "order-template.json"
     try:
-        b2 = botmod.Bot(make_cfg())
+        b2 = botmod.Bot(make_cfg(spec="auto"))
         shop = botmod.Shop(sub="s1", uuid="u1")
         pairs = [["authenticity_token", "A"], ["uuid", "U"], ["shipping_address[name]", "N"],
                  ["order[payment_type]", "pixivcoban"], ["amount_of_customer_payment", "900"],
