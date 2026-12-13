@@ -43,7 +43,8 @@ from booth.common import (JS_CART_ADD, JS_CART_ADD_FORM, JS_CART_ENSURE, JS_CART
                           resolve_proxy, set_status, snapshot)
 from booth.http_engine import HttpEngine, parse_trace
 from booth.shipping import guess_from_item as ship_from_item
-from booth.template import build_pairs, load_template, save_template, strip_template, template_age_note, template_ok
+from booth.template import (KIND_NAME, KINDS, build_pairs, item_kind, kind_of, load_template, save_template,
+                            strip_template, template_age_note, template_ok)
 from booth.monitor import HttpMonitor, stall_summary
 from booth.netlog import NetLog
 from booth.timeline import Timeline, wall
@@ -290,6 +291,7 @@ class ItemState:
     add_times: list = field(default_factory=list)   # 最近的自动加购时刻（monotonic），10 分钟内最多 max_adds_10min 次
     capped_note: float = 0.0
     ship_hint: tuple | None = None   # 第 22 轮：从商品说明里认出的运费 (金额, 依据)
+    kind: str = "physical"           # 第 24 轮：实体 / 数字（商品 JSON 的购买项；还没公开时按实体）
 
 
 @dataclass
@@ -370,7 +372,10 @@ class Bot:
         self.moments: list[dict] = []     # 每次下单的 5 个关键时间点
         self.last_add: dict = {}           # 最近一次浏览器加购的结果（用来打「加购请求发出」的点）
         self.sale_lags: list[dict] = []    # 发现有货的时刻相对计划开售时刻（ms）
-        self.template: list | None = None  # 第 21 轮：订单字段模板（模板提交 / specfast2）
+        self.templates: dict = {}          # 第 21 轮：订单字段模板（模板提交 / specfast2）；第 24 轮按实体 / 数字分开
+        self.coban_authed_at: float | None = None   # 第 24 轮：coban 最近一次真正走完授权（点过按钮）的时刻
+        self.coban_refreshed = False
+        self.coban_last_auth: dict | None = None
         self.template_ship: dict = {}      # 模板商品所在店铺 → 由模板确认页算出的运费
         self.spec_log: list[dict] = []     # 每次模板提交：猜的金额、猜对没有、各时刻
         self.preflight_checks: list[tuple[str, bool | None, str]] = []   # 预检清单（✔ / ✘ / ⚠）
@@ -487,7 +492,8 @@ class Bot:
             st.name = (d.get("name") or "")[:40]
             st.shop_sub, st.shop_uuid = d["shop"]["subdomain"], d["shop"]["uuid"]
             st.ship_hint = ship_from_item(d)
-            log(f"商品 {st.cfg.id} 「{st.name}」 店铺={st.shop_sub}"
+            st.kind = item_kind(d.get("variations"))
+            log(f"商品 {st.cfg.id} 「{st.name}」 店铺={st.shop_sub}" + ("（数字商品）" if st.kind == "digital" else "")
                 + (f"；运费猜 {st.ship_hint[0]} 円（{st.ship_hint[1]}）" if st.ship_hint else ""), tag="preflight")
             for v in d.get("variations") or []:
                 want = "→ 目标" if (not st.cfg.variation_ids or v["id"] in st.cfg.variation_ids) else ""
@@ -759,6 +765,25 @@ class Bot:
                 while not await self.wait_login(600) and not self.stopping:
                     await self.login_alert("仍未登录")
 
+    @property
+    def template(self) -> list | None:
+        """兼容旧代码 / 测试：有实体模板用实体的，没有就数字的。"""
+        return self.templates.get("physical") or self.templates.get("digital")
+
+    @template.setter
+    def template(self, v: list | None) -> None:
+        self.templates = {kind_of(v): v} if v else {}
+
+    def template_for(self, st: ItemState) -> tuple[list | None, str]:
+        """这件商品用哪个模板：同类优先；数字商品没有数字模板时试实体模板（多了地址字段，BOOTH 收不收要实测，
+        不收 = 被退回 → 第二个起跳页兜底，普通速度）。实体商品不用数字模板（缺地址，肯定被退回）。"""
+        t = self.templates.get(st.kind)
+        if t:
+            return t, st.kind
+        if st.kind == "digital" and self.templates.get("physical"):
+            return self.templates["physical"], "physical"
+        return None, ""
+
     COBAN_WAIT_S = 600.0                  # 预检发现 coban 没登录时最多等你登录多久（等不到也继续运行）
     coban_remind_min = (5, 10, 13)     # coban 锁单后第几分钟还没付款就再提醒一次（付款单 15 分钟有效）
 
@@ -768,15 +793,107 @@ class Bot:
     def near_sale(self, s: float = 120) -> bool:
         return bool(self.cfg.window_start) and abs(self.cfg.window_start.timestamp() - self.clock.now()) < s
 
-    def auth_record(self, where: str, booth: bool | None, coban: bool | None = None) -> None:
-        """登录检查记录（logs/auth-checks.jsonl）：只有时间和真 / 假，没有 Cookie。用来算授权一般能保持多久。"""
+    def auth_record(self, where: str, booth: bool | None, coban: bool | None = None, clicks: int | None = None) -> None:
+        """登录检查记录（logs/auth-checks.jsonl）：只有时间和真 / 假，没有 Cookie。用来算授权一般能保持多久。
+        clicks：自动授权点了几次（>0 = 真的重新授权了，coban 的 2 小时从这一刻算起）。"""
         try:
             AUTH_LOG.parent.mkdir(parents=True, exist_ok=True)
+            rec = {"ts": round(time.time()), "where": where, "booth": booth, "coban": coban}
+            if clicks is not None:
+                rec["clicks"] = clicks
             with AUTH_LOG.open("a", encoding="utf-8") as f:
-                f.write(json.dumps({"ts": round(time.time()), "where": where, "booth": booth, "coban": coban},
-                                   ensure_ascii=False) + "\n")
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         except Exception:
             pass
+
+    @staticmethod
+    def last_coban_auth(path=None) -> float | None:
+        """上一次真正走完 coban 授权的时刻（logs/auth-checks.jsonl；以前的运行也算）。没有记录 = None。"""
+        try:
+            lines = (path or AUTH_LOG).read_text(encoding="utf-8").splitlines()[-500:]
+        except OSError:
+            return None
+        for ln in reversed(lines):
+            try:
+                r = json.loads(ln)
+            except ValueError:
+                continue
+            w = str(r.get("where") or "")
+            if r.get("coban") is True and ((w.startswith("自动授权") and r.get("clicks", 1) > 0) or w == "恢复"):
+                return float(r.get("ts") or 0) or None
+        return None
+
+    COBAN_REFRESH_AGE = 20 * 60          # 第 24 轮：授权超过这么久，进入高频窗口前重新授权一次
+    COBAN_SESSION_S = 2 * 3600           # A 轮实测：coban 登录从授权起固定约 2 小时（保活不延长）
+
+    async def coban_refresh_auth(self) -> str:
+        """第 24 轮：进入高频窗口前重新授权 coban（coban 登录固定约 2 小时，A 轮 2 小时后付款页要求重新登录，多花约 3 秒）。
+        只清 coban.pixiv.net 自己的 Cookie（pixiv 本身的登录在 .pixiv.net，不动），再在预开的 coban 页里自动授权（真实点击）。
+        授权没成功 → 把原来的 Cookie 放回去（原来的登录还能用到它自己过期）。返回一句结果（测试用）。"""
+        cfg = self.cfg
+        if cfg.payment_type != "pixivcoban" or not cfg.coban_auto_auth or not getattr(cfg, "coban_refresh", True) \
+                or cfg.dry_run or self.ctx is None:
+            return "skip"
+        T = cfg.window_start.timestamp() if cfg.window_start else None
+        if T is not None and T - self.clock.now() < 60:
+            log("离开售不到 1 分钟：不刷新 coban 授权（不在开售那一刻跳页面）", tag="login")
+            return "late"
+        if self.coban_authed_at is None:
+            self.coban_authed_at = self.last_coban_auth()
+        age = time.time() - self.coban_authed_at if self.coban_authed_at else None
+        if age is not None and age < self.COBAN_REFRESH_AGE:
+            log(f"coban 授权是 {age / 60:.0f} 分钟前做的（约 2 小时有效，到 "
+                f"{time.strftime('%H:%M', time.localtime(self.coban_authed_at + self.COBAN_SESSION_S))}）→ 不用刷新", tag="login")
+            return "fresh"
+        if self.coban_authing or self.paying() or any(s.busy for s in self.shops.values()):
+            log("正在授权 / 下单 / 付款：这次不刷新 coban 授权", tag="login")
+            return "busy"
+        t = time.perf_counter()
+        try:
+            allc = await self.ctx.cookies(COBAN_HOME)
+        except Exception as e:
+            log(f"读不到 coban 的 Cookie（{e!r}）→ 不刷新"[:160], tag="login")
+            return "error"
+        own = [c for c in allc if str(c.get("domain") or "").lstrip(".") == "coban.pixiv.net"]
+
+        def desc(c):
+            e = c.get("expires") or -1
+            return f"{c.get('name')}@{c.get('domain')}（{'会话' if e < 0 else f'{(e - time.time()) / 3600:.1f}h 后过期'}）"
+        log("刷新 coban 授权（上次授权 " + (f"{age / 60:.0f} 分钟前" if age is not None else "时间不知道")
+            + "；coban 登录固定约 2 小时，开售时过期付款页要先登录，A 轮因此多花约 3 秒）。coban 页的 Cookie（只列名字）："
+            + ("、".join(desc(c) for c in allc[:20]) or "没有"), tag="login")
+        if not own:
+            log("coban.pixiv.net 下没有它自己的 Cookie → 登录状态存在别处，没法单独刷新，保持原样", tag="login")
+            return "no-cookie"
+        await self.ctx.clear_cookies(domain=re.compile(r"^\.?coban\.pixiv\.net$"))
+        try:
+            await self.open_coban_prewarm()          # 重新打开 coban 首页（没有 Cookie = 未登录的首页，有「ログイン」）
+        except Exception:
+            pass
+        ok = await self.coban_try_auto("开售前刷新")
+        clicks = int((self.coban_last_auth or {}).get("clicks") or 0)
+        ms = round((time.perf_counter() - t) * 1000)
+        if ok and clicks > 0:
+            log(f"✔ coban 授权已刷新（{ms}ms）：到 "
+                f"{time.strftime('%H:%M', time.localtime(time.time() + self.COBAN_SESSION_S))} 之前付款页都不用再登录",
+                tag="login")
+            return "refreshed"
+        try:
+            await self.ctx.add_cookies([{k: c[k] for k in ("name", "value", "domain", "path", "expires", "httpOnly",
+                                                             "secure", "sameSite") if k in c} for c in own])
+            await self.open_coban_prewarm()
+        except Exception as e:
+            log(f"放回原来的 coban Cookie 失败：{e!r}"[:160], tag="login")
+        if ok:
+            log("清掉 coban.pixiv.net 的 Cookie 后 coban 仍是登录的 → 登录状态不在这些 Cookie 里，没法这样刷新；"
+                "已放回原样（开售时如果过期，付款页会自动授权，约多 3 秒）", tag="login")
+            return "no-effect"
+        cok, _ = await self.coban_auth_state()
+        log(f"⚠ 重新授权没成功 → 已把原来的 coban Cookie 放回，现在 coban {'仍是登录的' if cok else '没登录'}", tag="login")
+        if cok is False:
+            await self.coban_auth_alert("开售前刷新没成功")
+            self.spawn(self.wait_coban_auth(600))
+        return "failed"
 
     async def coban_auth_state(self) -> tuple[bool | None, str]:
         """coban 是否登录：在预开的 coban 标签页里读 /api/v1/users/me（不在 coban 域名上就先回 coban 首页）。"""
@@ -812,13 +929,16 @@ class Bot:
             r = {"ok": False, "why": f"自动授权出错 {e!r}"[:120], "ms": round((time.perf_counter() - t) * 1000), "steps": []}
         finally:
             self.coban_authing = False
+        self.coban_last_auth = r
+        if r.get("ok") and int(r.get("clicks") or 0) > 0:
+            self.coban_authed_at = time.time()
         log(f"coban 自动授权（{where}）：{auth_summary(r)}", tag="login")
         self.coban_auth_why = "" if r.get("ok") else str(r.get("why") or "")
         if not r.get("ok") and r.get("texts"):
             log(f"   停下时页面上的按钮：{r.get('texts')}", tag="login")
         if tl:
             tl.mark("coban 自动授权", f"{'✔' if r.get('ok') else '✘'} {r.get('why')}", start=t)
-        self.auth_record(f"自动授权（{where}）", None, True if r.get("ok") else None)
+        self.auth_record(f"自动授权（{where}）", None, True if r.get("ok") else None, int(r.get("clicks") or 0))
         if r.get("ok"):
             self.coban_state["me"] = 200
             self.coban_checks.append((time.time(), True))
@@ -869,6 +989,7 @@ class Bot:
             if ok:
                 self.coban_alerting = False
                 self.coban_state["me"] = 200
+                self.coban_authed_at = time.time()
                 self.auth_record("恢复", None, True)
                 log("✔ coban 登录已恢复，继续", tag="login")
                 await notify(self.cfg, "✔ coban 登录已恢复", event="info", title="✔ coban 已登录")
@@ -1314,6 +1435,7 @@ class Bot:
         sub, uuid = d["shop"]["subdomain"], d["shop"]["uuid"]
         st.shop_sub, st.shop_uuid, st.name = sub, uuid, (d.get("name") or "")[:40]
         st.ship_hint = st.ship_hint or ship_from_item(d)
+        st.kind = item_kind(d.get("variations"))
         new = sub not in self.shops
         shop = self.shops.setdefault(sub, Shop(sub, uuid))
         shop.uuid = shop.uuid or uuid
@@ -1336,7 +1458,7 @@ class Bot:
             if self.caps["token"]:
                 if not self._page_ok(shop.launch):
                     await self.open_launchpad(shop)
-                if self.template and not self._page_ok(shop.launch2):
+                if self.templates and not self._page_ok(shop.launch2):
                     await self.open_launchpad(shop, "launch2")
         except Exception as e:
             log(f"补开页面失败（不影响，会现场打开）: {e!r}", tag=shop.sub)
@@ -1830,10 +1952,21 @@ class Bot:
             if self.cfg.spec == "off":
                 return
             fresh = strip_template(pairs)
-            if self.template is None and template_ok(fresh):
-                self.template = fresh
-            asyncio.get_running_loop().run_in_executor(
+            if not template_ok(fresh):
+                log("这次的确认页字段不完整，没有存成订单模板", tag="spec")
+                return
+            k = kind_of(fresh)
+            had = k in self.templates
+            self.templates.setdefault(k, fresh)
+            fut = asyncio.get_running_loop().run_in_executor(
                 None, lambda: save_template(pairs, self.cfg.payment_type, source="上一次成交的确认页"))
+
+            def _saved(f) -> None:
+                ok = not f.cancelled() and f.exception() is None and f.result()
+                log((f"已保存订单模板：{KIND_NAME[k]}，{len(fresh)} 个字段（来自这次成交的确认页，"
+                     f"{'更新了本机原有的同类模板' if had else '本机第一次有这类模板'}）→ 之后同类商品加购一返回就直接提交"
+                     if ok else "⚠ 订单模板没保存成功（写文件失败），下次还是普通路线"), tag="spec")
+            fut.add_done_callback(_saved)
         except Exception as e:
             log(f"保存订单模板失败（不影响这次）：{e!r}", tag="spec")
 
@@ -2350,12 +2483,14 @@ class Bot:
 
     def spec_usable(self, shop: Shop, todo: list) -> bool:
         cfg = self.cfg
-        return bool(cfg.spec != "off" and self.template and not cfg.dry_run and cfg.auto_click_create
-                    and len(todo) == 1 and shop.uuid and self.caps["token"] and cfg.fast_create
+        return bool(cfg.spec != "off" and len(todo) == 1 and self.template_for(todo[0][0])[0]
+                    and not cfg.dry_run and cfg.auto_click_create and shop.uuid and self.caps["token"] and cfg.fast_create
                     and self._page_ok(shop.launch) and self._page_ok(shop.launch2))
 
     def ship_guess(self, st: ItemState, shop: Shop) -> tuple[int, str]:
         cfg = self.cfg
+        if st.kind == "digital":
+            return 0, "数字商品没有运费"
         if shop.ship_learned is not None:
             return shop.ship_learned, "这家店上一次的真实确认页"
         if st.cfg.shipping is not None:
@@ -2407,13 +2542,16 @@ class Bot:
         price = int(v.get("price") or 0)
         ship, ship_src = self.ship_guess(st, shop)
         guess = price + ship
+        tmpl, tk = self.template_for(st)
         rec: dict = {"item": st.cfg.id, "guess": guess, "price": price, "ship": ship, "ship_src": ship_src,
-                     "premint": bool(tok.get("premint"))}
+                     "premint": bool(tok.get("premint")), "tmpl": tk, "item_kind": st.kind}
         self.spec_log.append(rec)
-        pairs = build_pairs(self.template, shop.uuid, shop.csrf, tok["token"], guess)
+        pairs = build_pairs(tmpl, shop.uuid, shop.csrf, tok["token"], guess)
         T: dict = {}
         t0 = time.perf_counter()
-        log(f"模板提交：金额 {guess} 円（商品 {price} + 运费 {ship}，运费来源：{ship_src}）", tag=tag)
+        log(f"模板提交：金额 {guess} 円（商品 {price} + 运费 {ship}，运费来源：{ship_src}）；用{KIND_NAME.get(tk, tk)}模板"
+            + ("——这件是数字商品、本机只有实体模板：看 BOOTH 收不收带地址的表单（收 = 锁单；不收 = 退回 → 兜底）"
+               if tk != st.kind else ""), tag=tag)
         spec_t = self.spawn(_submit_create_flag(lp, cfg, T, make_marker(T, t0), f"{CHECKOUT}/checkout/create", pairs,
                                                 guess, "spec-create-timeout"))
         await asyncio.sleep(0)                          # 让提交先发出去，再做下面这些不急的
@@ -2484,6 +2622,8 @@ class Bot:
             res2.t0, res2.page = t1, lp2
             rec.update(real=amount, recover_ms=round((t1 - t0) * 1000), lock_ms=T2.get("create_commit"))
             tl.mark("改提交（真实确认页）", f"金额 {amount} → {res2.status}", start=t1)
+            if res2.status in (NEED_COBAN, NEED_3DS):
+                self.learn_from_order(shop, p["pairs"], amount, price)   # 第 24 轮：兜底成交 → 存这一类的模板（实体 / 数字）
             await self._spec_wait_first(spec_t, lp, tag, early_fix)
             return res2
         finally:
@@ -2551,8 +2691,12 @@ class Bot:
             if isinstance(amount, int) and amount >= price:
                 self.template_ship[sub] = amount - price
             tl.mark("取订单字段模板", f"商品 {item_id}：{len(pairs)} 个字段，确认页金额 {amount}（商品 {price}）", start=t)
-            tmpl, _ = load_template(cfg.payment_type)
-            return tmpl, f"刚取的（商品 {item_id}）"
+            k = kind_of(pairs)
+            tmpl, _ = load_template(cfg.payment_type, kind=k)
+            if tmpl:
+                self.templates[k] = tmpl
+            log(f"已保存订单模板：{KIND_NAME[k]}，{len(pairs)} 个字段（来自模板商品 {item_id}）", tag="preflight")
+            return tmpl, f"刚取的（商品 {item_id}，{KIND_NAME[k]}）"
         except Exception as e:
             return None, f"取模板出错 {e!r}"[:120]
         finally:
@@ -2572,16 +2716,27 @@ class Bot:
         if cfg.spec == "off":
             self.check("模板提交", None, "已关闭（checkout.spec: off）→ 普通路线")
             return
-        tmpl, src = None, ""
+        src_l, why = [], ""
+        for k in KINDS:
+            t, info = load_template(cfg.payment_type, kind=k)
+            if t and not info.get("fallback"):
+                self.templates[k] = t
+                src_l.append(f"{KIND_NAME[k]}（{template_age_note(info)}，来自{info.get('source') or '?'}）")
+            elif info.get("why"):
+                why = info["why"]
         if cfg.template_item:
-            tmpl, src = await self.capture_template(cfg.template_item, tl)
-            if not tmpl:
-                log(f"取模板没成功：{src} → 用已保存的模板", tag="preflight")
-        if not tmpl:
-            tmpl, info = load_template(cfg.payment_type)
-            src = (f"已保存的模板（{template_age_note(info)}，来自{info.get('source') or '?'}）" if tmpl
-                   else info.get("why") or "没有已保存的模板")
-        self.template = tmpl
+            tmpl, s1 = await self.capture_template(cfg.template_item, tl)
+            if tmpl:
+                src_l = [s1]
+            else:
+                log(f"取模板没成功：{s1} → 用已保存的模板", tag="preflight")
+        tmpl = any(self.template_for(st)[0] for st in self.items.values()) if self.items else bool(self.templates)
+        src = ("本机模板：" + "；".join(src_l)) if src_l else (why or "没有已保存的模板")
+        for st in self.items.values():
+            if st.kind == "digital" and not self.templates.get("digital") and self.templates.get("physical"):
+                src += f"；商品 {st.cfg.id} 是数字商品、本机只有实体模板 → 用实体模板试（看 BOOTH 收不收带地址的表单）"
+            if st.kind == "physical" and not self.templates.get("physical") and self.templates.get("digital"):
+                src += f"；商品 {st.cfg.id} 是实体商品、本机只有数字模板（没有地址）→ 这件走普通路线"
         for shop in self.shops.values():
             if not shop.csrf and shop.page is not None:
                 shop.csrf = await self.token_for(shop)
@@ -2782,6 +2937,9 @@ class Bot:
                     t_fast = cfg.window_start.timestamp() - cfg.lead_seconds
                     in_win = (now >= t_fast and (cfg.window_end is None or now <= cfg.window_end.timestamp())) \
                         or cw is not None                   # 卖完后继续盯：窗口结束了也继续
+                    if not self.coban_refreshed and now >= t_fast - 45 and cfg.window_start.timestamp() - now >= 60:
+                        self.coban_refreshed = True        # 第 24 轮：高频开始前 45 秒刷新 coban 授权（低频期间做）
+                        self.spawn(self.coban_refresh_auth())
                     if in_win != self.hmon.fast:
                         self.hmon.fast = in_win
                         log("进入开售窗口：高频监控" if in_win else "开售窗口外：低频监控", tag="main")
@@ -3401,6 +3559,10 @@ def schedule_lines(cfg: Config, now: float, n_items: int, ka_quiet=(2.0, 0.5, 8.
     if now < T - cfg.lead_seconds:
         L.append(f"{fmt(now)} ~ {fmt(T - cfg.lead_seconds)}：低频监控，每 {cfg.idle_poll_interval:g}s 看一次"
                  f"（卖家在这段时间提前上架，最多晚 {cfg.idle_poll_interval:g}s 发现）")
+    if getattr(cfg, "payment_type", "") == "pixivcoban" and getattr(cfg, "coban_auto_auth", False) \
+            and getattr(cfg, "coban_refresh", False) and cfg.lead_seconds >= 15:
+        L.append(f"{fmt(T - cfg.lead_seconds - 45)}：coban 授权超过 20 分钟就重新授权一次（coban 登录固定约 2 小时；"
+                 f"只清 coban 自己的 Cookie、真实点击，pixiv 登录不动）→ 开售后 2 小时内付款页不用再登录")
     L.append(f"{fmt(T - cfg.lead_seconds)}：进入高频监控（{n_items} 个商品各每 {eff:.2f}s 一次，平均发现延迟约 "
              f"{eff / 2 * 1000:.0f}ms + 一次请求），同时刷新店铺页 / 起跳页（开售前 {refresh_lead:g}s 内不再刷新）")
     if cfg.token_premint:

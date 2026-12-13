@@ -24,7 +24,7 @@ import yaml
 
 from booth.common import GLOBAL_NOTIFY, LOG_DIR, ROOT, SHARED_DIR, load_config, load_global_notify, serverchan_url
 from booth.shipping import guess_from_item as ship_from_item
-from booth.template import load_template, template_age_note
+from booth.template import templates_summary
 
 JST = timezone(timedelta(hours=9))
 PROFILES = SHARED_DIR / "profiles"
@@ -344,9 +344,8 @@ def edit_profile(old: dict | None) -> dict | None:
                    co.get("shipping_yen") if co.get("shipping_yen") is not None else (hints[0][0] if hints else None),
                    0, 100000, allow_empty=True)
     co["shipping_yen"] = ship
-    tmpl, info = load_template(co["payment_type"])
-    have = f"本机已有模板（{template_age_note(info)}，来自{info.get('source') or '?'}）" if tmpl else "本机还没有模板"
-    print(f"  {have}")
+    tmpl, tdesc = templates_summary(co["payment_type"])
+    print(f"  {'本机已有模板：' + tdesc if tdesc else '本机还没有模板'}")
     ti = ask_int("  取订单字段用的商品 ID（任意一件现在能加购的商品；只加进购物车读一次字段就移出，不下单；"
                  "回车 = " + ("用本机模板" if tmpl else "不填") + "）", co.get("template_item") or None, 1, 10 ** 10,
                  allow_empty=True)
@@ -444,9 +443,9 @@ def buy_now() -> None:
         print(f"  开售 {cfg.window_start.astimezone(JST):%Y-%m-%d %H:%M} 日本时间"
               f"（本机 {cfg.window_start.astimezone():%H:%M}），提前 {cfg.lead_seconds / 60:.0f} 分钟高频，"
               f"之后最多等 {(cfg.window_end - cfg.window_start).total_seconds() / 60:.0f} 分钟" if cfg.window_end else "")
-    tm, tinfo = load_template(cfg.payment_type)
-    tnote = (f"本机已有（{template_age_note(tinfo)}，来自{tinfo.get('source') or '?'}）→ 加购一返回就提交" if tm else
-             "本机还没有 → 这次走普通路线（慢约 0.7 秒），锁单后自动保存")
+    tm, tdesc = templates_summary(cfg.payment_type)
+    tnote = (f"本机已有 {tdesc} → 同类商品加购一返回就提交（数字商品没有数字模板时用实体模板试）" if tm else
+             (tdesc + "；" if tdesc else "") + "本机还没有能用的 → 这次走普通路线（慢约 0.7 秒），锁单后自动保存（实体 / 数字分开存）")
     if cfg.template_item:
         tnote = f"预检时用商品 {cfg.template_item} 重新取一次（不下单）；" + tnote
     print(f"  付款 {cfg.payment_type}{'，自动点「支払う」' if cfg.coban_auto_pay else ''}；运费 "

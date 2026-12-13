@@ -172,6 +172,11 @@ checkout:
   # 用在：启动预检、等待期间的定时检查、开售前 4 分钟的检查，以及（万一）下单后付款页跳登录时。
   # 不会输密码（pixiv 也退出了就照旧提醒你）、不点「別のアカウント」、不点任何付款按钮。false = 只提醒、你自己点。
   coban_auto_auth: true
+  # 第 24 轮：coban 的登录从授权那一刻起固定约 2 小时（不会因为保活延长；A 轮实测 21:04 授权，23:04 付款时要求重新登录）。
+  # 进入高频窗口（开售前 lead_seconds）时，如果距上次授权超过 20 分钟（或不知道），就只清掉 coban.pixiv.net 自己的 Cookie、
+  # 在预开的 coban 页里重新自动授权一次（真实点击，和上面一样；pixiv 本身的登录不动）。没成功就把原来的 Cookie 放回去。
+  # 这样开售后 2 小时内付款页都不会再跳登录（A 轮因此多花约 3 秒）。需要 coban_auto_auth: true。false = 不刷新。
+  coban_refresh: true
   # 单件抢购时确认页怎么取：true（默认，现状）= HTTP 引擎在加购完成后取；false = 浏览器起跳页里提前取（early_confirm_ms）。
   # 第 3 轮 4 次真实放货走的都是 HTTP：加购发出 → 可以提交 P50 约 1.1s；L5 里浏览器提前取 P50 567ms（不同时间、不是逐轮对比）。
   # 第 4 轮放货测试时交替用 run.bat bot --route http / --route early，release_report 会按路线分开汇总，再决定默认值。

@@ -21,7 +21,7 @@ from datetime import datetime
 import httpx
 
 from booth.checkout import fast_prepare, open_launchpad_page
-from booth.template import compare_template, load_template, save_template
+from booth.template import KIND_NAME, compare_template, kind_of, load_template, save_template
 from booth.common import (JS_CART_ADD, JS_CART_REMOVE, LOG_DIR, connect, load_config, log, pick_variations,
                           resolve_proxy)
 
@@ -104,10 +104,14 @@ async def main() -> None:
                         r.update(amount=amt, shipping=(amt - price) if amt is not None else None,
                                  fields=len(p.get("pairs") or []), err=None if amt is not None else p.get("err"))
                         if p.get("pairs"):         # 第 23 轮：顺便核对订单模板能不能用在这家店（不下单）
-                            saved, _ = load_template(payment)
+                            k = kind_of(p["pairs"])
+                            saved, _ = load_template(payment, kind=k if k == "physical" else None)
                             r["template_ok"], r["template"] = compare_template(saved, p["pairs"])
-                            if saved is None and save_template(p["pairs"], payment, source=f"{sub} 的确认页（测运费时）"):
-                                r["template"] = "本机还没有模板 → 已用这次读到的字段保存（开售时就能用模板提交）"
+                            r["template"] = f"{KIND_NAME[k]}：" + r["template"]
+                            saved_k, info_k = load_template(payment, kind=k)
+                            if (saved_k is None or info_k.get("fallback")) and \
+                                    save_template(p["pairs"], payment, source=f"{sub} 的确认页（测运费时）"):
+                                r["template"] += f"；本机还没有{KIND_NAME[k]}模板 → 已用这次读到的字段保存"
                     finally:
                         r["removed"] = await page.evaluate(JS_CART_REMOVE, {"vid": v["id"]})
                 finally:

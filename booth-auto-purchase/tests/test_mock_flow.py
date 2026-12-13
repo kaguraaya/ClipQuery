@@ -41,7 +41,12 @@ class MockBooth:
                  coban_login=True, coban_balance=5000, coban_amount_delta=0, coban_blank_n=0,
                  signed_out_s=0.0, checkout_signin=False, add_stall_n=0, step3_stall_n=0,
                  coban_out_s=0.0, recompute_amount=False, amount_bounce=False,
-                 pixiv_pw=False, coban_drop_on_create=False, pixiv_security=None):
+                 pixiv_pw=False, coban_drop_on_create=False, pixiv_security=None, coban_cookie=False,
+                 digital=False, digital_reject_address=False):
+        self.digital = digital                      # 第 24 轮：目标是数字商品（没有运费、确认页没有地址字段）
+        self.digital_reject_address = digital_reject_address   # 数字商品的订单带了地址字段 → 退回（BOOTH 真实行为待实测）
+        self.coban_cookie = coban_cookie            # 第 24 轮：coban 登录绑在 coban.pixiv.net 的 Cookie 上（测开售前刷新授权）
+        self.coban_reauths = 0
         self.pixiv_security = pixiv_security        # 第 18 轮：选完账号后插一页「セキュリティ確認」（"skip" 有跳过按钮 / "noskip" 没有）
         self.pixiv_pw = pixiv_pw                    # pixiv 本身也退出了：选择账号页变成要输密码的登录页
         self.coban_drop_on_create = coban_drop_on_create  # 下单（create）的一刻 coban 授权过期 → 付款页 /clearance 显示「ログイン」
@@ -101,13 +106,15 @@ class MockBooth:
             st = "addable_to_cart" if self.polls > self.available_after else "before_sale"
             vid = VID
         vs = [{"id": vid, "name": "A", "status": st, "price": PRICE}]
+        if self.digital and iid == ITEM:
+            vs[0]["type"] = "digital"
         if self.two_vars and iid == ITEM:
             vs += [{"id": VID2, "name": "B", "status": st, "price": PRICE},
                    {"id": VID3, "name": "C", "status": st, "price": PRICE}]   # C 不在配置里，不应被买
         return {"id": iid, "name": "テスト商品", "shop": {"subdomain": SHOP, "uuid": UUID}, "variations": vs}
 
     def amount(self):
-        return sum(q * PRICE for q in self.cart.values()) + SHIPPING
+        return sum(q * PRICE for q in self.cart.values()) + (0 if self.digital and VID in self.cart else SHIPPING)
 
     async def handle(self, route, request):
         u = urlparse(request.url)
@@ -264,6 +271,10 @@ class MockBooth:
                     f"<form class=recaptcha-form data-action='booth/checkout_order' data-site-key='{RC_KEY}' "
                     "action='/checkout/create' method=post>"
                     "<input type=hidden name=authenticity_token value='CSRF'>"
+                    + ("" if self.digital and VID in self.cart else
+                       "<input type=hidden name='order[warehouse_shipping_method]' value=''>"
+                       "<input type=hidden name='shipping_address[name]' value='TEST'>"
+                       "<input type=hidden name='shipping_address[zip_code]' value='0000000'>") +
                     "<input type=hidden name='order[save_address]' value=''>"
                     "<input type=checkbox name=follow_shop value=true checked>"
                     f"<input type=hidden name=amount_of_customer_payment value='{self.amount()}'>"
@@ -273,6 +284,10 @@ class MockBooth:
                     "const f=e.target; if(f.dataset.ok)return; e.preventDefault();"
                     "setTimeout(()=>{f.querySelector('[name=g-recaptcha-response]').value='TOKEN';"
                     "f.dataset.ok=1; f.submit();},200);});</script>")
+            if path == "/checkout/create" and self.digital_reject_address and self.digital \
+                    and any(k.startswith("shipping_address") for k in form):
+                self.log.append("CREATE-BOUNCE digital+address")
+                return await redirect(f"https://{SHOP}.booth.pm/cart")
             if path == "/checkout/create" and self.amount_bounce \
                     and form.get("amount_of_customer_payment") != str(self.amount()):
                 self.log.append(f"CREATE-BOUNCE {form.get('amount_of_customer_payment')}")
@@ -371,6 +386,12 @@ class MockBooth:
         J = lambda st, d: route.fulfill(status=st, content_type="application/json", body=json.dumps(d))   # noqa: E731
         uid = "59ae4b82-a8ef-4b88-af96-55f181db3f01"
         logged = self.coban_login and time.monotonic() >= self.coban_out_until
+        if self.coban_cookie:
+            try:
+                ck = (await route.request.all_headers()).get("cookie") or ""
+            except Exception:
+                ck = ""
+            logged = logged and "cobansess=" in ck
         if path == "/api/v1/users/me":
             self.log.append("COBAN-ME")
             return await J(200 if logged else 401, {"id": 1} if logged else {"error": "unauthorized"})
@@ -394,7 +415,12 @@ class MockBooth:
             return await J(200, {"url": "https://oauth.secure.pixiv.net/v2/auth/authorize?x=1"})
         if path == "/auth/callback":
             self.coban_login, self.coban_out_until = True, 0.0
+            self.coban_reauths += 1
             self.log.append("COBAN-AUTHED")
+            if self.coban_cookie:
+                return await route.fulfill(status=200, content_type="text/html; charset=utf-8",
+                                           headers={"set-cookie": f"cobansess=S{self.coban_reauths}; Path=/; Secure"},
+                                           body=f"<script>setTimeout(()=>location.replace('{self.coban_return}'),100)</script>")
             return await html(f"<script>setTimeout(()=>location.replace('{self.coban_return}'),100)</script>")
         if path == "/clearance":
             if not logged:          # 真实页面：没登录时停在 /clearance，显示「ログイン」（抓包 2026-12-11）
@@ -1165,6 +1191,31 @@ async def _bot_spec_cases(BT) -> list[tuple[str, bool]]:
     m = MockBooth(amount_bounce=True)
     st = await run_case("[spec] 关闭", m, dry_run=False, shipping_yen=SHIPPING, **{**H, "spec": "off"})
     out.append(("checkout.spec: off → 普通路线照常锁单", st == NEED_COBAN and m.created == 1 and not m.bot.spec_log))
+    # 8) 第 24 轮：数字商品 + 本机只有实体模板（带地址）。BOOTH 收 → 一次锁单；不收（退回）→ 兜底锁单，存下数字模板，实体模板不变
+    import shutil
+    tmp_b = BT.TEMPLATE_FILE.with_suffix(".bak")
+    m = MockBooth(amount_bounce=True)
+    await run_case("[spec] 实体模板（准备）", m, dry_run=False, shipping_yen=SHIPPING, **H)
+    phys0 = BT.load_template("pixivcoban", kind="physical")
+    shutil.copy(BT.TEMPLATE_FILE, tmp_b)
+    m = MockBooth(amount_bounce=True, digital=True)
+    st = await run_case("[spec] 数字商品用实体模板（收）", m, dry_run=False, **H)
+    rec = m.bot.spec_log[0] if m.bot.spec_log else {}
+    ok8a = (st == NEED_COBAN and m.created == 1 and rec.get("tmpl") == "physical" and rec.get("item_kind") == "digital"
+            and rec.get("guess") == PRICE and rec.get("result") == "猜对" and phys0[0] is not None)
+    shutil.copy(tmp_b, BT.TEMPLATE_FILE)
+    m = MockBooth(amount_bounce=True, digital=True, digital_reject_address=True)
+    st = await run_case("[spec] 数字商品用实体模板（不收）", m, dry_run=False, **H)
+    await asyncio.sleep(0.5)
+    rec = m.bot.spec_log[0] if m.bot.spec_log else {}
+    dg, dinfo = BT.load_template("pixivcoban", kind="digital")
+    ph, pinfo = BT.load_template("pixivcoban", kind="physical")
+    ok8b = (st == NEED_COBAN and m.created == 1 and str(rec.get("result", "")).startswith("猜错")
+            and any("digital+address" in x for x in m.log) and dg is not None and not dinfo.get("fallback")
+            and BT.kind_of(dg) == "digital" and ph == phys0[0] and pinfo.get("saved_at") == phys0[1].get("saved_at"))
+    print("spec digital", ok8a, ok8b, rec, dinfo)
+    out.append(("第 24 轮：数字商品 + 只有实体模板 → 用实体模板提交（金额不加运费），收了就一次锁单", ok8a))
+    out.append(("第 24 轮：数字商品带地址被退回 → 兜底锁单，存下数字模板；实体模板原样不动", ok8b))
     # 7) 第 22 轮：本机没有模板、也没填模板商品 → 普通路线锁单 → 自动存模板 + 记住运费（下次走模板提交）
     BT.TEMPLATE_FILE = BT.TEMPLATE_FILE.parent / "fresh-template.json"
     m = MockBooth(amount_bounce=True)
@@ -1382,6 +1433,123 @@ def round23_units() -> bool:
            and "anshin" not in r2[1] and "N" not in r2[1].replace("N", "", 0) and r3[0] is None)
     print("round23 units", ok1, ok2, ok3, ok4, ok5, r1[1][:30], r2[1][:80])
     return ok1 and ok2 and ok3 and ok4 and ok5
+
+
+def round24_units() -> bool:
+    """第 24 轮：模板按实体 / 数字分开存（互不覆盖；数字商品没有数字模板时试实体模板）、旧格式兼容、
+    数字商品运费 0、coban 上次授权时刻（从检查记录读）、开售安排里的 coban 刷新一行。"""
+    import tempfile
+    import booth.template as BT
+    from types import SimpleNamespace
+    d0 = Path(tempfile.mkdtemp())
+    f = d0 / "t.json"
+    phys = [["authenticity_token", "A"], ["uuid", "U"], ["order[warehouse_shipping_method]", ""],
+            ["shipping_address[name]", "N"], ["order[payment_type]", "pixivcoban"],
+            ["amount_of_customer_payment", "900"], ["commit", "x"], ["g-recaptcha-response", "T"]]
+    digi = [p for p in phys if not p[0].startswith(("shipping_address", "order[warehouse"))]
+    ok1 = (BT.kind_of(phys) == "physical" and BT.kind_of(digi) == "digital"
+           and BT.item_kind([{"type": "digital"}]) == "digital" and BT.item_kind([{"downloadable": True}]) == "digital"
+           and BT.item_kind([{"type": "digital"}, {"type": "physical"}]) == "physical" and BT.item_kind([]) == "physical")
+    # 旧格式（第 21~23 轮：一个文件一个模板）照样读，按字段认出是实体
+    f.write_text(json.dumps({"payment_type": "pixivcoban", "saved_at": time.time(), "source": "old",
+                             "pairs": BT.strip_template(phys)}), encoding="utf-8")
+    t_old, i_old = BT.load_template("pixivcoban", f)
+    t_d, i_d = BT.load_template("pixivcoban", f, kind="digital")
+    ok2 = (t_old is not None and i_old.get("kind") == "physical" and t_d is not None and i_d.get("fallback") is True
+           and BT.load_template("pixivcoban", f, kind="physical")[1].get("fallback") is False)
+    # 存数字模板不会覆盖实体模板
+    BT.save_template(digi, "pixivcoban", source="digital item", path=f)
+    tp, ip = BT.load_template("pixivcoban", f, kind="physical")
+    td, idg = BT.load_template("pixivcoban", f, kind="digital")
+    ok3 = (tp is not None and ip.get("source") == "old" and td is not None and idg.get("source") == "digital item"
+           and not idg.get("fallback") and BT.kind_of(td) == "digital" and BT.kind_of(tp) == "physical"
+           and json.loads(f.read_text(encoding="utf-8")).get("v") == 2)
+    okm, desc = BT.templates_summary("pixivcoban", f)
+    ok3 = ok3 and okm and "实体" in desc and "数字" in desc and "N" not in desc.replace("N", "", 0)
+    ok3 = ok3 and BT.load_template("ucc", f)[0] is None
+    # 只有数字模板：实体商品不用它
+    f2 = d0 / "t2.json"
+    BT.save_template(digi, "pixivcoban", path=f2)
+    ok3 = ok3 and BT.load_template("pixivcoban", f2, kind="physical")[0] is None
+    # 机器人：template_for / 数字商品运费 0
+    b = botmod.Bot(make_cfg(spec="auto", shipping_yen=270))
+    st = next(iter(b.items.values()))
+    shop = botmod.Shop(sub="s1", uuid="u1")
+    b.templates = {"physical": BT.strip_template(phys)}
+    st.kind = "digital"
+    a1 = b.template_for(st)
+    g1 = b.ship_guess(st, shop)
+    st.kind = "physical"
+    a2 = b.template_for(st)
+    b.templates = {"digital": BT.strip_template(digi)}
+    a3 = b.template_for(st)
+    ok4 = (a1[1] == "physical" and g1[0] == 0 and a2[1] == "physical" and a3 == (None, "")
+           and b.ship_guess(st, shop)[0] == 270)
+    # coban 上次授权：只算真的点过按钮的（clicks>0）和你手动登录恢复的；「本来就是登录的」不算
+    al = d0 / "auth.jsonl"
+    now = time.time()
+    al.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in [
+        {"ts": round(now - 5000), "where": "自动授权（预检）", "coban": True, "clicks": 3},
+        {"ts": round(now - 3000), "where": "保活", "coban": True},
+        {"ts": round(now - 1000), "where": "自动授权（定时）", "coban": True, "clicks": 0}]) + "\n", encoding="utf-8")
+    ok5 = abs(botmod.Bot.last_coban_auth(al) - round(now - 5000)) < 2 and botmod.Bot.last_coban_auth(d0 / "none") is None
+    # 开售安排：coban 刷新那一行（高频开始前 45 秒）
+    import datetime as _d
+    T = _d.datetime.fromtimestamp(now + 3600, _d.timezone.utc)
+    base = dict(window_start=T, window_end=T + _d.timedelta(minutes=40), lead_seconds=300, tab_keepalive_seconds=5.0,
+                poll_interval=0.125, max_rps=8, idle_poll_interval=10, token_premint=True, cancel_watch_minutes=20,
+                after_sold_rps=2, payment_type="pixivcoban", coban_auto_auth=True, coban_refresh=True)
+    L1 = botmod.schedule_lines(SimpleNamespace(**base), now, 1)
+    L2 = botmod.schedule_lines(SimpleNamespace(**{**base, "payment_type": "ucc"}), now, 1)
+    ok6 = any("重新授权" in x for x in L1) and not any("重新授权" in x for x in L2)
+    print("round24 units", ok1, ok2, ok3, ok4, ok5, ok6)
+    return ok1 and ok2 and ok3 and ok4 and ok5 and ok6
+
+
+async def coban_refresh_case(mode: str = "ok") -> tuple[bool, dict]:
+    """第 24 轮：进入高频窗口前刷新 coban 授权。mock 的 coban 登录绑在 coban.pixiv.net 的 Cookie 上：
+    ok = 清掉 coban 自己的 Cookie → 自动授权（真实点击）→ 新 Cookie，users/me 200；
+    pw = pixiv 本身也退出了（要密码）→ 授权失败 → 原来的 Cookie 放回，coban 仍是登录的；
+    fresh = 20 分钟内授权过 → 不动。"""
+    import datetime as _d
+    import tempfile
+    m = MockBooth(coban_cookie=True, pixiv_pw=(mode == "pw"))
+    pw, br = await _browser(m.handle)
+    old_log = botmod.AUTH_LOG
+    botmod.AUTH_LOG = Path(tempfile.mkdtemp()) / "auth.jsonl"
+    out: dict = {}
+    try:
+        ctx = await br.new_context()
+        await ctx.route("**/*", m.handle)
+        await ctx.add_cookies([{"name": "cobansess", "value": "OLD", "domain": "coban.pixiv.net", "path": "/",
+                                "secure": True}])
+        await ctx.add_cookies([{"name": "PHPSESSID", "value": "P", "domain": ".pixiv.net", "path": "/", "secure": True}])
+        cfg = make_cfg(dry_run=False, coban_auto_auth=True,
+                       window_start=_d.datetime.now(_d.timezone.utc) + _d.timedelta(minutes=10))
+        b = botmod.Bot(cfg)
+        b.ctx = ctx
+        if mode == "fresh":
+            b.coban_authed_at = time.time() - 300
+        r = await asyncio.wait_for(b.coban_refresh_auth(), 60)
+        ck = {c["name"]: c["value"] for c in await ctx.cookies("https://coban.pixiv.net/")}
+        me = await b.coban_auth_state()
+        out = {"r": r, "reauths": m.coban_reauths, "clicks": list(m.coban_auth_clicks), "sess": ck.get("cobansess"),
+               "pixiv": ck.get("PHPSESSID"), "me": me[0], "authed_at": b.coban_authed_at}
+    finally:
+        botmod.AUTH_LOG = old_log
+        await br.close()
+        await pw.stop()
+    print(f"coban refresh [{mode}]", out)
+    if mode == "ok":
+        ok = (out["r"] == "refreshed" and out["reauths"] == 1 and out["sess"] not in (None, "OLD")
+              and out["pixiv"] == "P" and out["me"] is True and time.time() - (out["authed_at"] or 0) < 60
+              and "login" in out["clicks"] and "account" in out["clicks"])
+    elif mode == "pw":
+        ok = (out["r"] == "failed" and out["reauths"] == 0 and out["sess"] == "OLD" and out["pixiv"] == "P"
+              and out["me"] is True)
+    else:
+        ok = out["r"] == "fresh" and out["reauths"] == 0 and out["sess"] == "OLD" and not out["clicks"]
+    return ok, out
 
 
 async def lab_l7_coban_case() -> tuple[bool, list]:
@@ -2042,6 +2210,12 @@ async def main() -> None:
     checks.append(("第 22 轮：时区填错的防护（本机 / 日本时间、明天、窗口内）、旧 idle 60→10、窗口已结束的警告、成交后自动存模板",
                    await asyncio.to_thread(round22_units)))
     checks.append(("第 23 轮：1 件商品按 max_rps 查、从说明里猜运费、余额日志不带用户 ID、模板跨店核对", round23_units()))
+    checks.append(("第 24 轮：模板按实体 / 数字分开存、旧格式兼容、数字运费 0、coban 上次授权时刻、开售安排", round24_units()))
+    for mode, name in (("ok", "清掉 coban 自己的 Cookie → 自动授权（真实点击）→ 新登录；pixiv 的 Cookie 不动"),
+                       ("pw", "pixiv 也要密码 → 不输密码，把原来的 coban Cookie 放回，仍是登录的"),
+                       ("fresh", "20 分钟内授权过 → 不刷新")):
+        okr, _ = await coban_refresh_case(mode)
+        checks.append((f"第 24 轮 coban 开售前刷新：{name}", okr))
     for name, okx in await bot_spec_cases():
         checks.append((name, okx))
     checks.append(("推送（Server酱³）：发出不阻塞；发现有货后的关键窗口里不急的推送排队、已锁单马上发；客户端复用", await notify_units()))
