@@ -3,7 +3,7 @@
     1. 立即抢购      选一个已保存的配置（新的在前）→ 选运行方式（正式 / 锁单测试 / 演练）→ 自动打开 Chrome → 开始
     2. 新增配置      一问一答：商品、开售时间、运费……每一项都有默认值，直接回车 = 用默认
     3. 修改配置      在已有配置上改（默认值 = 原来的值），可以另存为新名字
-    4. 推送设置      Server酱³ 的 SendKey、推哪些事件、发一条测试（所有配置共用）
+    4. 设置          推送（Server酱³ 的 SendKey、推哪些事件、测试）/ 开售时间按日本时间还是本机时间输入（所有配置共用）
     5. 工具          节点测速 / 测运费 / 删除配置 / 打开日志文件夹
 
 配置保存在 %LOCALAPPDATA%\\booth-bot\\profiles\\（换新版本程序也不会丢），推送设置在 %LOCALAPPDATA%\\booth-bot\\notify.yaml。
@@ -92,9 +92,35 @@ def fetch_item(iid: int) -> dict | None:
         return None
 
 
-def parse_sale_time(s: str, now: datetime | None = None) -> datetime | None:
-    """2026-12-20 20:00 / 12-20 20:00 / 20:00（今天，日本时间）。"""
-    now = now or datetime.now(JST)
+MENU_SETTINGS = SHARED_DIR / "menu.yaml"
+
+
+def menu_settings() -> dict:
+    try:
+        return yaml.safe_load(MENU_SETTINGS.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        return {}
+
+
+def save_menu_settings(d: dict) -> None:
+    MENU_SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+    MENU_SETTINGS.write_text(yaml.safe_dump(d, allow_unicode=True, sort_keys=False), encoding="utf-8")
+
+
+def local_tz():
+    return datetime.now().astimezone().tzinfo
+
+
+def input_zone() -> tuple:
+    """开售时间按哪个时区输入（第 22 轮）：默认日本时间（画师公告用的），菜单 4 可以改成本机时间。"""
+    if menu_settings().get("time_zone") == "local":
+        return local_tz(), "本机时间"
+    return JST, "日本时间"
+
+
+def parse_sale_time(s: str, now: datetime | None = None, tz=JST) -> datetime | None:
+    """2026-12-20 20:00 / 12-20 20:00 / 20:00（今天）。按 tz 理解（默认日本时间）。"""
+    now = (now or datetime.now(tz)).astimezone(tz)
     s = s.strip().replace("/", "-").replace("　", " ").replace("：", ":")
     if re.match(r"^\d{1,2}-\d{1,2}\s", s):
         s = f"{now.year}-{s}"                     # 12-20 20:00 → 今年
@@ -107,8 +133,58 @@ def parse_sale_time(s: str, now: datetime | None = None) -> datetime | None:
             t = now.replace(hour=t.hour, minute=t.minute, second=0, microsecond=0).replace(tzinfo=None)
         elif fmt.startswith("%m"):
             t = t.replace(year=now.year)
-        return t.replace(tzinfo=JST)
+        return t.replace(tzinfo=tz)
     return None
+
+
+def both(t: datetime) -> str:
+    j, lo = t.astimezone(JST), t.astimezone()
+    if j.utcoffset() == lo.utcoffset():
+        return f"日本时间 {j:%Y-%m-%d %H:%M}（和本机时间相同）"
+    return f"日本时间 {j:%Y-%m-%d %H:%M} ｜ 本机时间 {lo:%Y-%m-%d %H:%M}"
+
+
+def ask_sale_time(old_start, span: int, now: datetime | None = None) -> datetime:
+    """问开售时间。第 22 轮：填了本机时间被当成日本时间 → 窗口已经过去 → 只低频查，上架 60 秒后才发现。
+    现在：提示里同时显示两边的「现在」；整个窗口已经过去时不接受，给出「按另一个时区理解 / 明天 / 重新输入」。"""
+    tz, zname = input_zone()
+    other, oname = (local_tz(), "本机时间") if tz is JST else (JST, "日本时间")
+    same = datetime.now(JST).utcoffset() == datetime.now(other).utcoffset()
+    n0 = now or datetime.now(JST)
+    print(f"\n【开售时间】按{zname}填。现在：日本 {n0.astimezone(JST):%m-%d %H:%M}"
+          + ("" if same else f" ｜ 本机 {n0.astimezone():%m-%d %H:%M}")
+          + ("" if same else f"（菜单 4 可以改成按{oname}填）"))
+    print("  例：2026-12-20 20:00 / 12-20 20:00 / 17:35（= 今天）")
+    old_s = ""
+    if old_start:
+        try:
+            old_s = datetime.fromisoformat(str(old_start)).astimezone(tz).strftime("%Y-%m-%d %H:%M")
+        except ValueError:
+            old_s = ""
+    while True:
+        t = parse_sale_time(ask("  开售时间", old_s), now, tz)
+        if not t:
+            print("  格式不对")
+            continue
+        cur = now or datetime.now(JST)
+        if t + timedelta(minutes=span) < cur:
+            ago = (cur - t).total_seconds() / 60
+            print(f"  ⚠ {zname} {t:%m-%d %H:%M} 已经过去 {ago:.0f} 分钟，开售窗口（{span} 分钟）已经结束 → 程序只会低频查")
+            opts = []
+            if not same:
+                alt = t.replace(tzinfo=other)
+                if alt + timedelta(minutes=span) >= cur:
+                    opts.append((alt, f"我填的是{oname} → {both(alt)}"))
+            opts.append((t + timedelta(days=1), f"明天这个时间 → {both(t + timedelta(days=1))}"))
+            opts.append((None, "重新输入"))
+            c = choose("  你是指", [o[1] for o in opts], 1)
+            if opts[c - 1][0] is None:
+                continue
+            t = opts[c - 1][0]
+        elif t < cur - timedelta(minutes=1):
+            print(f"  （已经开售 {(cur - t).total_seconds() / 60:.0f} 分钟：启动后直接高频）")
+        print(f"  = {both(t)}")
+        return t
 
 
 def ask_items(old: list[dict]) -> list[dict]:
@@ -205,35 +281,27 @@ def describe(d: dict) -> str:
                      for it in d.get("items") or [])
     pay = "coban" if co.get("payment_type", "pixivcoban") == "pixivcoban" else "银行卡"
     auto = "自动付款" if co.get("coban_auto_pay") else "手动付款"
-    return f"{items} ｜ 开售 {st}（日本）｜ {pay}·{auto} ｜ 默认：{MODES.get(d.get('mode', 'live'), '?')[:4]}"
+    return f"{items} ｜ 开售 {st}（日本时间）｜ {pay}·{auto} ｜ 默认：{MODES.get(d.get('mode', 'live'), '?')[:4]}"
+
+
+def migrate(d: dict) -> bool:
+    """旧配置里从示例抄来的旧默认值改成新的（第 22 轮：窗口外 60 秒 → 10 秒）。返回是否改了。"""
+    poll = d.get("polling") or {}
+    if poll.get("idle_interval") == 60:
+        poll["idle_interval"] = 10
+        d["polling"] = poll
+        return True
+    return False
 
 
 def edit_profile(old: dict | None) -> dict | None:
     """新增 / 修改：一问一答。old = 已有配置（默认值用它的）。"""
     d = base_config() if old is None else dict(old)
+    migrate(d)
     w, co, poll = dict(d.get("window") or {}), dict(d.get("checkout") or {}), dict(d.get("polling") or {})
     old_items = (old or {}).get("items") or []
     items = ask_items(old_items)
 
-    print("\n【开售时间】日本时间。例：2026-12-20 20:00 / 12-20 20:00 / 17:35（= 今天）")
-    old_start = w.get("start") if old is not None else None      # 新配置不用示例里的时间当默认值
-    old_s = ""
-    if old_start:
-        try:
-            old_s = datetime.fromisoformat(str(old_start)).astimezone(JST).strftime("%Y-%m-%d %H:%M")
-        except ValueError:
-            old_s = ""
-    while True:
-        t = parse_sale_time(ask("  开售时间", old_s))
-        if not t:
-            print("  格式不对")
-            continue
-        if t < datetime.now(JST) - timedelta(minutes=1):
-            if ask_yn(f"  {t:%m-%d %H:%M} 已经过了，是指明天吗", True):
-                t += timedelta(days=1)
-        break
-    print(f"  = 本机时间 {t.astimezone():%Y-%m-%d %H:%M}")
-    lead_min = ask_int("  提前几分钟开始高频查询（卖家可能提前上架）", round(float(w.get("lead_seconds", 600)) / 60), 1, 60)
     old_span = 40
     if w.get("start") and w.get("end"):
         try:
@@ -241,7 +309,13 @@ def edit_profile(old: dict | None) -> dict | None:
                              .total_seconds() / 60)
         except ValueError:
             pass
-    span = ask_int("  开售后最多等多少分钟（实际上架可能晚很多）", old_span, 5, 600)
+    t = ask_sale_time(w.get("start") if old is not None else None, old_span)   # 新配置不用示例里的时间当默认值
+    lead_min = ask_int("  提前几分钟开始高频查询（卖家可能提前上架）", round(float(w.get("lead_seconds", 600)) / 60), 1, 60)
+    while True:
+        span = ask_int("  开售后最多等多少分钟（实际上架可能晚很多）", old_span, 5, 600)
+        if t + timedelta(minutes=span) > datetime.now(JST):
+            break
+        print("  ⚠ 这样窗口已经结束了，请填大一点")
     w.update(start=t.isoformat(), end=(t + timedelta(minutes=span)).isoformat(), lead_seconds=int(lead_min * 60))
 
     print("\n【付款】")
@@ -253,7 +327,7 @@ def edit_profile(old: dict | None) -> dict | None:
                                       True if old is None else bool(co.get("coban_auto_pay", True)))
 
     print("\n【运费 / 订单模板】（用来「加购一返回就提交」，比先取确认页快约 0.7 秒；填错只会慢回普通速度，不会买错）")
-    ship = ask_int("  运费（日元，商品页上写的；不知道就回车 = 不知道）", co.get("shipping_yen"), 0, 100000,
+    ship = ask_int("  运费（日元；商品页本身不显示运费，只有商品说明里卖家写了才知道；不知道就回车）", co.get("shipping_yen"), 0, 100000,
                    allow_empty=True)
     co["shipping_yen"] = ship
     tmpl, info = load_template(co["payment_type"])
@@ -264,7 +338,7 @@ def edit_profile(old: dict | None) -> dict | None:
                  allow_empty=True)
     co["template_item"] = ti or 0
     if not ti and not tmpl:
-        print("  ⚠ 没有模板时会走普通路线（每次慢约 0.7 秒）。建议填一件能加购的商品")
+        print("  ⚠ 没有模板时这次走普通路线（慢约 0.7 秒）；普通路线锁单一次后会自动保存模板，以后就不用填了")
 
     print("\n【其它】（直接回车 = 默认）")
     poll["max_rps"] = ask_int("  每秒最多查询几次（实测 8 次持续不限流，16 次会被限流）", poll.get("max_rps", 8), 1, 10)
@@ -302,6 +376,14 @@ def save_profile(d: dict, old_path: Path | None = None) -> Path:
     return p
 
 
+def save_quiet(d: dict, p: Path) -> None:
+    try:
+        p.write_text("# 由 booth.bat 菜单生成。固定参数用程序默认值；要改高级参数可以直接编辑这个文件\n"
+                     + yaml.safe_dump(d, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def pick_profile(title: str) -> Path | None:
     fs = profile_files()
     if not fs:
@@ -327,7 +409,18 @@ def buy_now() -> None:
     if not p:
         return
     d = read_profile(p)
+    if migrate(d):
+        save_quiet(d, p)
     cfg = load_config(p)
+    if cfg.window_end and cfg.window_end < datetime.now(JST):
+        print(f"\n⚠ 这个配置的开售窗口已经结束（开售 {both(cfg.window_start)}）：现在开始只会低频查")
+        if choose("  怎么办", ["改开售时间（推荐）", "仍然开始"], 1) == 1:
+            nd = edit_profile(d)
+            if not nd:
+                return
+            p = save_profile(nd, old_path=p)
+            d = read_profile(p)
+            cfg = load_config(p)
     print("\n" + "=" * 56)
     print(f"配置：{d.get('name')}")
     for it in cfg.items:
@@ -375,6 +468,20 @@ def modify_profile() -> None:
     d = edit_profile(read_profile(p))
     if d:
         save_profile(d, old_path=p)
+
+
+def settings() -> None:
+    c = choose("\n设置（所有配置共用）", ["推送（Server酱³）", "开售时间按哪个时区输入（现在：" + input_zone()[1] + "）", "返回"], 1)
+    if c == 1:
+        notify_settings()
+    elif c == 2:
+        ms = menu_settings()
+        lo = datetime.now().astimezone()
+        z = choose("  开售时间按", [f"日本时间（推荐：画师公告用的；现在 {datetime.now(JST):%H:%M}）",
+                                  f"本机时间（现在 {lo:%H:%M}）"], 2 if ms.get("time_zone") == "local" else 1)
+        ms["time_zone"] = "local" if z == 2 else "jst"
+        save_menu_settings(ms)
+        print(f"  ✔ 以后按{input_zone()[1]}输入；保存时会同时显示两边的时间")
 
 
 def notify_settings() -> None:
@@ -434,7 +541,7 @@ def main() -> None:
                 print(f"  最新的配置：{read_profile(fs[0]).get('name') or fs[0].stem}")
             except Exception:
                 pass
-        c = choose("选择", ["立即抢购（选择已保存的配置）", "新增配置", "修改配置", "推送设置（所有配置共用）", "工具", "退出"],
+        c = choose("选择", ["立即抢购（选择已保存的配置）", "新增配置", "修改配置", "设置（推送 / 时区）", "工具", "退出"],
                    1 if fs else 2)
         try:
             if c == 1:
@@ -444,7 +551,7 @@ def main() -> None:
             elif c == 3:
                 modify_profile()
             elif c == 4:
-                notify_settings()
+                settings()
             elif c == 5:
                 tools()
             else:

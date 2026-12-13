@@ -42,7 +42,7 @@ from booth.common import (JS_CART_ADD, JS_CART_ADD_FORM, JS_CART_ENSURE, JS_CART
                           flush_notify, is_cf_challenge_html, notify_hold, notify_warm, load_config, log, notify, parse_ms_list, pick_variations,
                           resolve_proxy, set_status, snapshot)
 from booth.http_engine import HttpEngine, parse_trace
-from booth.template import build_pairs, load_template, save_template, template_age_note
+from booth.template import build_pairs, load_template, save_template, strip_template, template_age_note, template_ok
 from booth.monitor import HttpMonitor, stall_summary
 from booth.netlog import NetLog
 from booth.timeline import Timeline, wall
@@ -585,6 +585,9 @@ class Bot:
                     log("⚠ coban 仍未登录：程序继续运行，但开售付款时会先跳到 pixiv 登录 / 本人確認，要你在页面上完成，"
                         "会多花十几秒到几十秒。等待期间每隔 coban_ping_minutes 还会再查、再提醒", tag="preflight")
                 self.check("coban 登录", bool(good), "已自动授权" if good else "没登录：付款时要在页面上登录")
+                if good and self.coban_state.get("balance") is None:
+                    await self.open_coban_prewarm(tl, check=True)     # 第 22 轮：授权后余额还是「读不到」→ 重读一次
+                    self.coban_state["me"] = 200
             elif me == 200:
                 self.check("coban 登录", True, "")
             else:
@@ -1810,6 +1813,22 @@ class Bot:
         task.page = page                       # 只在同一个起跳页上结算时才用（令牌和页面状态都在这个页面里）
         return task
 
+    def learn_from_order(self, shop: Shop, pairs: list, amount, item_total) -> None:
+        """第 22 轮：普通路线成交后，把这次确认页的字段存成模板（不含令牌 / 金额 / uuid）、记住这家店的运费。
+        下次（包括取消放回后再抢）直接走「加购一返回就提交」。不发请求；写文件放到线程里，不占下单的时间。"""
+        try:
+            if amount is not None and item_total:
+                shop.ship_learned = int(amount) - int(item_total)
+            if self.cfg.spec == "off":
+                return
+            fresh = strip_template(pairs)
+            if self.template is None and template_ok(fresh):
+                self.template = fresh
+            asyncio.get_running_loop().run_in_executor(
+                None, lambda: save_template(pairs, self.cfg.payment_type, source="上一次成交的确认页"))
+        except Exception as e:
+            log(f"保存订单模板失败（不影响这次）：{e!r}", tag="spec")
+
     async def checkout_once(self, shop: Shop, http_checkout: bool, ensure_task, tok_task, expected, expected_total,
                             tl: Timeline, early=None) -> CheckoutResult:
         try:
@@ -2248,6 +2267,7 @@ class Bot:
             k = classify(loc)
             host, path = urlparse(loc).netloc, urlparse(loc).path
             if k in (NEED_COBAN, NEED_3DS):
+                self.learn_from_order(shop, conf["pairs"], amount, expected_total)
                 p = await (self.open_coban_pay(loc, tl) if k == NEED_COBAN else self.open_in_browser(loc, tl, "支付页"))
                 msg = "订单已提交（HTTP），请在浏览器中完成支付确认"
                 if p and k == NEED_3DS and PIXIV_CARD_CONFIRM in p.url and cfg.auto_confirm_payment:
@@ -2559,7 +2579,8 @@ class Bot:
                 await self.open_launchpad(shop, "launch2")
         if not tmpl:
             self.check("模板提交", False, f"{src} → 这次走普通路线（慢约 0.7 秒）。"
-                                        "在配置里填 template_item（任意一件现在能加购的商品）就能用")
+                                        "在配置里填 template_item（任意一件现在能加购的商品）就能用；"
+                                        "这次普通路线锁单后也会自动保存，下次自动用")
             return
         parts = []
         for st in self.items.values():
@@ -2833,7 +2854,15 @@ class Bot:
             parts.append("coban✘" if self.coban_alerting else "coban✔")
         if cfg.window_start:
             d = cfg.window_start.timestamp() - now
-            parts.append(f"距开售 {int(d // 60):02d}:{int(d % 60):02d}" if d > 0 else f"开售后 {int(-d // 60)} 分")
+            if cfg.window_end and now > cfg.window_end.timestamp() and not self.cancel_note:
+                parts.append(f"⚠窗口已结束（每 {cfg.idle_poll_interval:g}s 查一次）")
+            elif d > 0:
+                df = d - cfg.lead_seconds
+                parts.append(f"距开售 {int(d // 60):02d}:{int(d % 60):02d}"
+                             + (f"（{int(df // 60):02d}:{int(df % 60):02d} 后高频；现在每 {cfg.idle_poll_interval:g}s 一次）"
+                                if df > 0 else ""))
+            else:
+                parts.append(f"开售后 {int(-d // 60)} 分")
         if self.cancel_note:
             parts.append(self.cancel_note)
         sts = []
@@ -3286,6 +3315,12 @@ class Bot:
             f"{' 提前取确认页@' + '/'.join(f'{d:g}' for d in cfg.early_confirm_ms) + 'ms（只在浏览器结算路线生效）' if cfg.early_confirm_ms else ''}"
             f"{' 备用令牌（实验）' if cfg.token_premint else ''}",
             tag="main")
+        if cfg.window_end and not self.drill and time.time() > cfg.window_end.timestamp():
+            # 第 22 轮：时区填错 → 窗口已经过去 → 一直按 idle_interval 低频查，上架 60 秒后才发现
+            log(f"⚠⚠ 开售窗口已经结束（开售 = 日本时间 {cfg.window_start.astimezone(timezone(timedelta(hours=9))):%m-%d %H:%M}，"
+                f"本机 {cfg.window_start.astimezone():%m-%d %H:%M}；窗口到本机 {cfg.window_end.astimezone():%H:%M}）："
+                f"只会每 {cfg.idle_poll_interval:g}s 查一次。时间填错了的话 Ctrl+C 停下，在菜单里改开售时间", tag="main")
+            beep()
         pw, browser, self.ctx = await connect(cfg.cdp_url)
         log(f"已连接 Chrome（{(time.perf_counter() - t_start) * 1000:.0f}ms）", tag="main")
         if cfg.netlog:
@@ -3349,6 +3384,10 @@ def schedule_lines(cfg: Config, now: float, n_items: int, ka_quiet=(2.0, 0.5, 8.
     end = cfg.window_end.timestamp() if cfg.window_end else None
     pre, q0, q1 = ka_quiet
     L = [f"现在 {fmt(now)}：预检完成，页面 / 连接已准备好；保活每 {cfg.tab_keepalive_seconds:g}s 一个极小请求（不占监控和购买的连接）"]
+    if end and now > end:
+        jst0 = cfg.window_start.astimezone(timezone(timedelta(hours=9))).strftime("%m-%d %H:%M")
+        return L + [f"⚠⚠ 开售窗口已经结束（{fmt(T - cfg.lead_seconds)} ~ {fmt(end)}，开售 = 日本时间 {jst0}）："
+                    f"现在只会每 {cfg.idle_poll_interval:g}s 低频查一次！开售时间是不是填错了（菜单里按日本时间填）？"]
     if now < T - cfg.lead_seconds:
         L.append(f"{fmt(now)} ~ {fmt(T - cfg.lead_seconds)}：低频监控，每 {cfg.idle_poll_interval:g}s 看一次"
                  f"（卖家在这段时间提前上架，最多晚 {cfg.idle_poll_interval:g}s 发现）")

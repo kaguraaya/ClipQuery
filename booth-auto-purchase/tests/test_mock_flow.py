@@ -1255,6 +1255,80 @@ def menu_units() -> bool:
 
 
 
+def round22_units() -> bool:
+    """第 22 轮：时区填错（本机时间被当成日本时间 → 窗口已过 → 每 60 秒才查一次）的防护；成交后自动存模板。"""
+    import builtins
+    import tempfile
+    import booth.template as BT
+    import booth_menu as BM
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    d0 = Path(tempfile.mkdtemp())
+    old = (BM.MENU_SETTINGS, BM.local_tz, builtins.input)
+    UTC8 = _tz(_td(hours=8))
+    BM.MENU_SETTINGS = d0 / "menu.yaml"
+    BM.local_tz = lambda: UTC8                              # 本机 = UTC+8
+    try:
+        now = _dt(2026, 12, 13, 22, 4, tzinfo=BM.JST)      # 本机 21:04
+        # 1) 按日本时间理解「21:03」→ 已经过去 61 分钟（窗口 40 分钟已结束）→ 第一个选项是「我填的是本机时间」
+        answers = iter(["21:03", "1"])
+        builtins.input = lambda *_: next(answers)
+        t = BM.ask_sale_time(None, 40, now)
+        ok1 = t.utcoffset() == _td(hours=8) and (t.hour, t.minute) == (21, 3) and t.astimezone(BM.JST).hour == 22
+        # 2) 选「明天」
+        answers = iter(["21:03", "2"])
+        t2 = BM.ask_sale_time(None, 40, now)
+        ok2 = t2.astimezone(BM.JST) == _dt(2026, 12, 14, 21, 3, tzinfo=BM.JST)
+        # 3) 窗口内（1 分钟前）直接接受
+        answers = iter(["22:03"])
+        t3 = BM.ask_sale_time(None, 40, now)
+        ok3 = t3 == _dt(2026, 12, 13, 22, 3, tzinfo=BM.JST)
+        # 4) 设置成按本机时间输入
+        BM.save_menu_settings({"time_zone": "local"})
+        answers = iter(["21:03"])
+        t4 = BM.ask_sale_time(None, 40, now)
+        ok4 = t4 == t
+        # 5) 旧配置的 idle_interval 60 → 10
+        dd = {"polling": {"idle_interval": 60}}
+        ok5 = BM.migrate(dd) and dd["polling"]["idle_interval"] == 10 and not BM.migrate(dd)
+    finally:
+        BM.MENU_SETTINGS, BM.local_tz, builtins.input = old
+    # 6) 窗口已结束时计划表第一条就是大警告；状态栏写明
+    from types import SimpleNamespace
+    import datetime as _d
+    nw = time.time()
+    c = SimpleNamespace(window_start=_d.datetime.fromtimestamp(nw - 3600, _d.timezone.utc),
+                        window_end=_d.datetime.fromtimestamp(nw - 1200, _d.timezone.utc), lead_seconds=180,
+                        tab_keepalive_seconds=5.0, poll_interval=0.25, max_rps=8, idle_poll_interval=10,
+                        token_premint=True, cancel_watch_minutes=20, after_sold_rps=2)
+    L = botmod.schedule_lines(c, nw, 1)
+    ok6 = any("开售窗口已经结束" in x for x in L) and len(L) == 2
+    cfg = make_cfg(window_start=c.window_start, window_end=c.window_end, lead_seconds=180, idle_poll_interval=10)
+    b = botmod.Bot(cfg)
+    b.hmon = None
+    ok6 = ok6 and "窗口已结束" in b.status_line()
+    # 7) 普通路线成交后：模板 + 运费记住、文件写好
+    saved = BT.TEMPLATE_FILE
+    BT.TEMPLATE_FILE = d0 / "order-template.json"
+    try:
+        b2 = botmod.Bot(make_cfg())
+        shop = botmod.Shop(sub="s1", uuid="u1")
+        pairs = [["authenticity_token", "A"], ["uuid", "U"], ["shipping_address[name]", "N"],
+                 ["order[payment_type]", "pixivcoban"], ["amount_of_customer_payment", "900"],
+                 ["g-recaptcha-response", "T"]]
+
+        async def go():
+            b2.learn_from_order(shop, pairs, 900, 100)
+            await asyncio.sleep(0.3)
+        asyncio.run(go())
+        tm, info = BT.load_template("pixivcoban")
+        ok7 = (shop is not None and shop.ship_learned == 800 and b2.template is not None
+               and tm is not None and dict(tm)["authenticity_token"] == "" and dict(tm)["g-recaptcha-response"] == "")
+    finally:
+        BT.TEMPLATE_FILE = saved
+    print("round22 units", ok1, ok2, ok3, ok4, ok5, ok6, ok7)
+    return ok1 and ok2 and ok3 and ok4 and ok5 and ok6 and ok7
+
+
 async def lab_l7_coban_case() -> tuple[bool, list]:
     """probe_lab L7 page 模式 + coban（第 16 轮）：成绩 = 加购发出 → create 返回（coban 已锁单），不再等「支払う」；
     normal / spec（加购 + 购物车核对后直接用模板提交，不等确认页）/ specfast（连购物车核对也不等）各一次，
@@ -1867,6 +1941,8 @@ async def main() -> None:
     checks.append(("一键测试套件：命令顺序 / normal 当对照 / L7 不逐笔询问；报告摘取；短时加密被限流立即停", await suite_units()))
     checks.append(("第 21 轮：模板字段替换 / 卖完后继续盯的节奏 / 加购次数上限 / 状态栏", round21_units()))
     checks.append(("第 21 轮菜单：开售时间解析 / 配置保存（程序读得懂）/ 新的在前 / 全局推送设置", menu_units()))
+    checks.append(("第 22 轮：时区填错的防护（本机 / 日本时间、明天、窗口内）、旧 idle 60→10、窗口已结束的警告、成交后自动存模板",
+                   await asyncio.to_thread(round22_units)))
     for name, okx in await bot_spec_cases():
         checks.append((name, okx))
     checks.append(("推送（Server酱³）：发出不阻塞；发现有货后的关键窗口里不急的推送排队、已锁单马上发；客户端复用", await notify_units()))
