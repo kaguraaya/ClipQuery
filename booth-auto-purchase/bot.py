@@ -3366,8 +3366,9 @@ def schedule_lines(cfg: Config, now: float, n_items: int, ka_quiet=(2.0, 0.5, 8.
              + "；实际上架晚几分钟也一样快：保活请求极小，和购买请求走 HTTP/2 同一条连接，不排队")
     if end:
         L.append(f"{fmt(end)}：窗口结束 → 回到低频监控")
-    if cfg.cancel_watch_minutes:
-        L.append(f"目标卖完（被别人锁单）后：继续盯 {cfg.cancel_watch_minutes:g} 分钟，平时 {cfg.after_sold_rps:g} 次/秒，"
+    cw = getattr(cfg, "cancel_watch_minutes", 0)
+    if cw:
+        L.append(f"目标卖完（被别人锁单）后：继续盯 {cw:g} 分钟，平时 {getattr(cfg, 'after_sold_rps', 2.0):g} 次/秒，"
                  f"「卖完 + 14.5~17 分钟」（coban 未付款自动取消的高峰）回到 {cfg.max_rps:g} 次/秒；窗口结束了也照样盯完")
     warn = []
     if cfg.lead_seconds < 300:
