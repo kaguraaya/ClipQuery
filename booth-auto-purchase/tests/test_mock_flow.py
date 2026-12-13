@@ -400,6 +400,9 @@ class MockBooth:
         if path.startswith("/api/v1/usages/") and m == "GET":
             return await J(200, {"amount": (self.order_amount or 0) + self.coban_amount_delta, "status": "created",
                                  "service_name": "booth"})
+        if path == "/charge-clicked":
+            self.log.append("COBAN-CHARGE-CLICK")
+            return await J(200, {})
         if path.startswith("/api/v1/usages/") and m == "POST":
             self.coban_pays += 1
             self.log.append("COBAN-PAY")
@@ -433,10 +436,18 @@ class MockBooth:
                 self.log.append("COBAN-BLANK")
                 return await html("")
             amt = (self.order_amount or 0) + self.coban_amount_delta
-            can = "false" if self.coban_balance >= amt else "true"   # 余额不够：「支払う」一直不能点（真实页面只能チャージ）
+            if self.coban_balance < amt:
+                # 真实页面（第 26 轮截图）：余额不够时订单照样锁住，没有「支払う」，显示差多少 +「チャージする」
+                self.log.append("COBAN-SHORT")
+                return await html(
+                    "<h1>利用内容の確認</h1><p>お支払いはまだ完了していません</p><p>14:51 以内にお支払いを完了してください。</p>"
+                    f"<div>お支払い額</div><div>{amt:,} コバン</div><div>総保有コバン</div><div>{self.coban_balance:,}</div>"
+                    f"<p>支払いには{amt - self.coban_balance:,}コバン足りません</p>"
+                    "<button onclick=\"fetch('/charge-clicked')\">チャージする</button>")
+            can = "false"
             return await html(
                 f"<h1>利用内容の確認</h1><div>支払いサービス BOOTH</div><div>お支払い額</div><div>{amt:,} コバン</div>"
-                f"<div>残高</div><div>{self.coban_balance:,} コバン</div><button id=pay disabled>支払う</button>"
+                f"<div>総保有コバン</div><div>{self.coban_balance:,}</div><button id=pay disabled>支払う</button>"
                 f"<script>setTimeout(()=>{{document.getElementById('pay').disabled={can}}},200);"
                 f"document.getElementById('pay').onclick=()=>fetch('/api/v1/usages/{uid}/payment',{{method:'POST'}})"
                 ".then(()=>location.replace('https://accounts.booth.pm/orders/123'))</script>")
@@ -1584,6 +1595,50 @@ def round25_units() -> bool:
     return ok1 and ok2 and ok3 and ok4 and ok5
 
 
+async def coban_short_case() -> tuple[bool, dict]:
+    """第 26 轮：余额不够也照样锁单。付款页没有「支払う」、显示差多少 +「チャージする」：
+    程序认出「余额不够」→ 提醒你充值（不刷新、不点充值、不付款）；你充值后回到付款页 → 提醒「可以付款了」（也不替你点）。"""
+    m = MockBooth(coban_balance=400)
+    sent = []
+    orig = botmod.notify
+
+    async def spy(cfg, msg, **k):
+        sent.append(msg)
+    botmod.notify = spy
+    try:
+        old_run = botmod.Bot.run
+        holder = {}
+
+        async def run_spy(self, *a, **k):
+            holder["b"] = self
+            return await old_run(self, *a, **k)
+        botmod.Bot.run = run_spy
+        try:
+            task = asyncio.create_task(run_case("[coban] 余额不够", m, dry_run=False, coban_auto_pay=True, settle=12,
+                                                watch=20, engine="http", route="direct_step3", cart_via="auto"))
+            t0 = time.perf_counter()
+            while not any("不够付" in x for x in sent) and time.perf_counter() - t0 < 40:
+                await asyncio.sleep(0.2)
+            await asyncio.sleep(4)                  # 期间不应该刷新付款页
+            m.coban_balance = 5000                  # 你在「チャージする」里充好了，回到付款页
+            pay = next(p for p in holder["b"].ctx.pages if "/usages/" in p.url)
+            await pay.reload()
+            while not any("余额已够" in x for x in sent) and time.perf_counter() - t0 < 50:
+                await asyncio.sleep(0.2)
+            st = await task
+        finally:
+            botmod.Bot.run = old_run
+    finally:
+        botmod.notify = orig
+    out = {"st": st, "created": m.created, "pays": m.coban_pays, "short_loads": m.log.count("COBAN-SHORT"),
+           "charge_clicks": m.log.count("COBAN-CHARGE-CLICK"), "msgs": [x[:60] for x in sent]}
+    print("coban short", out)
+    ok = (st == NEED_COBAN and m.created == 1 and m.coban_pays == 0 and out["short_loads"] == 1
+          and out["charge_clicks"] == 0 and any("不够付" in x and "还差" in x for x in sent)
+          and any("余额已够" in x for x in sent))
+    return ok, out
+
+
 async def coban_refresh_case(mode: str = "ok") -> tuple[bool, dict]:
     """第 24 轮：进入高频窗口前刷新 coban 授权。mock 的 coban 登录绑在 coban.pixiv.net 的 Cookie 上：
     ok = 清掉 coban 自己的 Cookie → 自动授权（真实点击）→ 新 Cookie，users/me 200；
@@ -2296,6 +2351,8 @@ async def main() -> None:
                        ("fresh", "20 分钟内授权过 → 不刷新")):
         okr, _ = await coban_refresh_case(mode)
         checks.append((f"第 24 轮 coban 开售前刷新：{name}", okr))
+    oks, _ = await coban_short_case()
+    checks.append(("第 26 轮：coban 余额不够照样锁单；付款页认出「足りません / チャージする」→ 提醒充值，不刷新、不点充值、不付款", oks))
     for name, okx in await bot_spec_cases():
         checks.append((name, okx))
     checks.append(("推送（Server酱³）：发出不阻塞；发现有货后的关键窗口里不急的推送排队、已锁单马上发；客户端复用", await notify_units()))

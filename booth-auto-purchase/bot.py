@@ -873,7 +873,8 @@ class Bot:
             return f"{c.get('name')}@{c.get('domain')}（{'会话' if e < 0 else f'{(e - time.time()) / 3600:.1f}h 后过期'}）"
         log("刷新 coban 授权（上次授权 " + (f"{age / 60:.0f} 分钟前" if age is not None else "时间不知道")
             + "；coban 登录固定约 2 小时，开售时过期付款页要先登录，A 轮因此多花约 3 秒）。coban 页的 Cookie（只列名字）："
-            + ("、".join(desc(c) for c in allc[:20]) or "没有"), tag="login")
+            + ("coban.pixiv.net 自己的：" + ("、".join(desc(c) for c in own) or "没有")
+               + f"；.pixiv.net 等共用的 {len(allc) - len(own)} 个（不动）"), tag="login")
         if not own:
             log("coban.pixiv.net 下没有它自己的 Cookie → 登录状态存在别处，没法单独刷新，保持原样", tag="login")
             return "no-cookie"
@@ -1853,6 +1854,10 @@ class Bot:
             extra = f"\n付款期限约 {time.strftime('%H:%M:%S', time.localtime(time.time() + 15 * 60))}（coban 付款单 15 分钟有效）"
             if cfg.lock_only:
                 extra = "\n锁单测试：不付款，这笔订单 15 分钟后自动取消"
+            bal = (self.coban_state or {}).get("balance")
+            if isinstance(bal, int) and isinstance(res.amount, int) and bal < res.amount:
+                extra += (f"\n⚠ coban 余额 {bal} 不够付 {res.amount}（还差 {res.amount - bal}）：付款页上先点「チャージする」"
+                          "充值，再回来点「支払う」")
         if res.status == LOCKED:
             extra = f"\n付款期限约 {time.strftime('%H:%M:%S', time.localtime(time.time() + 300))}（进入 3D 后约 5 分钟；越早确认越好，付款完成才占住库存）"
         await notify(cfg, f"{STATUS_MSG.get(res.status, res.status)} [{shop.sub}] 商品 {names} 金额 {res.amount}{extra}\n"
@@ -2173,7 +2178,9 @@ class Bot:
             r = await coban_auto_auth(page, timeout=45, open_home=False)
             mark("coban：自动授权完成" if r.get("ok") else "coban：自动授权没成功", f"{r.get('ms')}ms {r.get('why')}")
             log(f"coban 付款页自动授权：{auth_summary(r)}", tag=tag)
-            self.auth_record("付款时自动授权", None, True if r.get("ok") else None)
+            self.auth_record("自动授权（付款页）", None, True if r.get("ok") else None, int(r.get("clicks") or 0))
+            if r.get("ok") and int(r.get("clicks") or 0) > 0:
+                self.coban_authed_at = time.time()
             if not r.get("ok"):
                 log(f"⚠ 自动授权没成功（页面按钮 {r.get('texts')}）：请马上在打开的页面里自己登录 / 授权", tag=tag)
                 sec = "安全确认页" in str(r.get("why") or "")
@@ -2211,7 +2218,7 @@ class Bot:
                         continue
                 if coban_watchdog(stage, since, time.monotonic(), reloaded,
                                   "paywrite" in seen or (auth_task is not None and not auth_task.done())
-                                  or (stage == "clearance" and "login" in seen), "ready" in seen,
+                                  or (stage == "clearance" and "login" in seen), "ready" in seen or "short" in seen,
                                   self.cfg.coban_stuck_seconds):
                     reloaded.add(stage)
                     waited = time.monotonic() - since
@@ -2225,11 +2232,44 @@ class Bot:
                     continue
                 if u.netloc.endswith("accounts.pixiv.net") and "login" in u.path:
                     await login_needed("pixiv 登录页")
+                elif u.netloc == "coban.pixiv.net" and u.path.startswith("/usages/") and "short" in seen \
+                        and "ready" not in seen:
+                    # 第 26 轮：余额不够 → 等你充值。回到付款页、余额够了（出现「支払う」）就提醒你点（程序不点）
+                    usage_path = u.path
+                    info = await coban_usage_info(page)
+                    v, msg = coban_verdict(info, expected)
+                    if v in ("ready", "unknown"):
+                        once("ready", "coban：充值后「支払う」可点", msg)
+                        log(f"✔ coban 余额已经够了（{msg}）：请在 Chrome 里点「支払う」（充值之后程序不替你点）", tag=tag)
+                        await notify(self.cfg, f"✔ coban 余额已够，请马上点「支払う」（商品 {names}）", event="need_human",
+                                     title="✔ coban 可以付款了")
+                        beep()
                 elif u.netloc == "coban.pixiv.net" and u.path.startswith("/usages/") and "ready" not in seen:
                     usage_path = u.path
                     once("usage", "coban 付款页打开（/usages，利用内容の確認）")
                     info = await coban_usage_info(page)
                     v, msg = coban_verdict(info, expected)
+                    if v == "short":
+                        if "struct" not in seen:
+                            seen.add("struct")
+                            log("coban 付款页结构：" + json.dumps({k: info.get(k) for k in (
+                                "path", "title", "amount", "balance", "short", "charge", "remain", "ctx")},
+                                ensure_ascii=False)[:900], tag=tag)
+                        once("short", "coban：余额不够（订单已锁住，等你充值）", msg)
+                        rem = info.get("remain")
+                        log(f"⚠⚠ {msg}：订单已经锁住（库存占住了），请马上在 Chrome 的 coban 页点「チャージする」充值，"
+                            f"充值完回到这一页点「支払う」{'（页面显示剩余 ' + rem + '）' if rem else '（15 分钟内）'}。"
+                            "程序不会点充值，也不会替你付款", tag=tag)
+                        await notify(self.cfg, f"{msg}：订单已锁住，请马上在 coban 页点「チャージする」充值后付款"
+                                     f"{'（剩余 ' + rem + '）' if rem else ''}（商品 {names}）",
+                                     event="need_human", title="⚠ coban 余额不够：快充值")
+                        beep()
+                        try:
+                            await page.bring_to_front()
+                        except Exception:
+                            pass
+                        await asyncio.sleep(1.0)
+                        continue
                     if info.get("btn") and "struct" not in seen:
                         seen.add("struct")
                         els = (await page_buttons(page)).get("els")
@@ -2238,7 +2278,7 @@ class Bot:
                                                               ensure_ascii=False)[:900], tag=tag)
                     if v != "wait":
                         once("ready", "coban「支払う」可点", msg)
-                        if v in ("mismatch", "short"):
+                        if v == "mismatch":
                             log(f"{msg}：不会自动点，请自己判断（商品 {names}）", tag=tag)
                             await notify(self.cfg, f"{msg}（商品 {names}）", event="need_human", title="⚠ coban 付款页")
                         elif self.cfg.lock_only:
@@ -2254,7 +2294,7 @@ class Bot:
                             log(f"coban 付款页就绪（{msg}）：请点「支払う」", tag=tag)
                 elif "ready" in seen and usage_path and u.path != usage_path and "left" not in seen:
                     once("left", "coban 付款页之后的页面", f"{u.netloc}{idpat.sub('#', u.path)[:40]}")
-                await asyncio.sleep(0.1 if "ready" not in seen else 0.5)
+                await asyncio.sleep(0.5 if "ready" in seen else 1.0 if "short" in seen else 0.1)
         finally:
             if auth_task and not auth_task.done():
                 auth_task.cancel()

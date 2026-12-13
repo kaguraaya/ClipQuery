@@ -1005,18 +1005,24 @@ JS_COBAN_USAGE = r"""
 () => {
   const txt = (document.body && document.body.innerText) || '';
   const num = (re) => { const m = txt.match(re); return m ? parseInt(m[1].replace(/[,，]/g, ''), 10) : null; };
-  let btn = null;
-  for (const el of document.querySelectorAll('button, [role=button], input[type=submit]')) {
+  let btn = null, charge = false;
+  for (const el of document.querySelectorAll('button, [role=button], input[type=submit], a')) {
     const t = ((el.innerText || el.value || '') + '').replace(/\s+/g, '');
-    if (t === '支払う') { btn = el; break; }
+    if (t === '支払う' && !btn) btn = el;
+    if (t === 'チャージする') charge = true;
   }
+  const rem = txt.match(/([0-9]{1,2}:[0-9]{2})\s*以内/);
   const r = btn ? btn.getBoundingClientRect() : null;
   return {
     host: location.host, path: location.pathname.replace(/[0-9a-f-]{16,}/gi, '#'), title: document.title.slice(0, 40),
-    amount: num(/お支払い額[^0-9]{0,30}([0-9][0-9,，]*)/), balance: num(/残高[^0-9]{0,30}([0-9][0-9,，]*)/),
+    amount: num(/お支払い額[^0-9]{0,30}([0-9][0-9,，]*)/),
+    balance: num(/(?:総保有コバン|残高)[^0-9]{0,30}([0-9][0-9,，]*)/),
+    short: num(/([0-9][0-9,，]*)\s*コバン足りません/), charge, remain: rem ? rem[1] : null,
     btn: btn ? {dis: !!btn.disabled || btn.getAttribute('aria-disabled') === 'true', vis: !!(r && r.width > 0 && r.height > 0),
                 cls: (btn.className || '').toString().slice(0, 40)} : null,
-    ctx: ((txt.match(/お支払い額[\s\S]{0,30}/) || [''])[0] + ' | ' + (txt.match(/残高[\s\S]{0,30}/) || [''])[0]).replace(/\s+/g, ' ')
+    ctx: ((txt.match(/お支払い額[\s\S]{0,30}/) || [''])[0] + ' | ' +
+          (txt.match(/(?:総保有コバン|残高)[\s\S]{0,30}/) || [''])[0] + ' | ' +
+          (txt.match(/[^\n]{0,20}足りません/) || [''])[0]).replace(/\s+/g, ' ')
   };
 }
 """
@@ -1034,9 +1040,14 @@ def coban_verdict(info: dict, expected: int | None) -> tuple[str, str]:
     ready = 按钮可点、金额 = 确认页金额、余额够；wait = 按钮还没出来 / 还不能点；
     mismatch = 金额对不上（不点）；short = 余额不够（不点，赶紧充值）；unknown = 读不到金额（自动点击不点）。"""
     b = info.get("btn")
+    am, bal = info.get("amount"), info.get("balance")
+    if info.get("short") or (info.get("charge") and not b):
+        # 第 26 轮实测：余额不够时付款页照样打开（订单已锁住），没有「支払う」，写「支払いには N コバン足りません」+「チャージする」
+        need = info.get("short") or (am - bal if am is not None and bal is not None else None)
+        return "short", (f"⚠ coban 余额 {bal if bal is not None else '?'} 不够付 {am if am is not None else '?'}"
+                         + (f"（还差 {need} コバン）" if need else ""))
     if not b or b.get("dis") or not b.get("vis"):
         return "wait", "「支払う」还不能点"
-    am, bal = info.get("amount"), info.get("balance")
     if am is None:
         return "unknown", f"没读到お支払い額（{info.get('ctx', '')[:40]}）"
     if expected is not None and am != expected:
