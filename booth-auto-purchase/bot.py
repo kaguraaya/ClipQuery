@@ -397,7 +397,19 @@ class Bot:
     def _check_vids(st: ItemState, d: dict) -> None:
         if not st.cfg.variation_ids:
             return
-        have = {v["id"] for v in d.get("variations") or []}
+        vs = d.get("variations") or []
+        have = {v["id"] for v in vs}
+        names = getattr(st.cfg, "variation_names", None) or []
+        if names and len(names) == len(st.cfg.variation_ids) and not (set(st.cfg.variation_ids) & have):
+            # 第 25 轮：卖家重新建了购买项（ID 变了）→ 按填配置时选的名字找回（名字唯一才认）
+            new = []
+            for vid, nm in zip(st.cfg.variation_ids, names):
+                hit = [v["id"] for v in vs if (v.get("name") or "") == nm]
+                new.append(hit[0] if len(hit) == 1 else vid)
+            if set(new) & have:
+                log(f"  ⚠ 配置的购买项 ID {st.cfg.variation_ids} 不在商品 {st.cfg.id} 里，按名字 {names} 找到 {new} → 用它们",
+                    tag="preflight")
+                st.cfg.variation_ids = new
         missing = set(st.cfg.variation_ids) - have
         if missing and not (set(st.cfg.variation_ids) & have):
             st.done = True    # 否则会一直等一个不存在的购买项，程序看起来像卡住
@@ -1099,8 +1111,14 @@ class Bot:
         如果出现需要人操作的验证，现在就提醒你，而不是等到开售那一刻。
         离开售不到 REFRESH_MIN_LEAD 秒时不刷新（重新打开的页面要重新建立连接、加载 reCAPTCHA，会和开售撞在一起）。"""
         if self.cfg.window_start and self.cfg.window_start.timestamp() - self.clock.now() < self.REFRESH_MIN_LEAD:
-            log(f"离开售不到 {self.REFRESH_MIN_LEAD:.0f} 秒，不再刷新预开的页面（window.lead_seconds 建议 ≥ 60）",
+            log(f"离开售不到 {self.REFRESH_MIN_LEAD:.0f} 秒，不再刷新预开的页面（程序启动得晚；预检刚打开的页面本来就是新的）",
                 tag="main")
+            return
+        age = time.monotonic() - self.preflight_done if self.preflight_done else None
+        if age is not None and age < self.REFRESH_FRESH_S:
+            # 第 25 轮：C 轮开售前 23 秒才启动，进窗口就刷新，正好撞上第一次轮询就有货 → 加购时页面在刷新，
+            # 第一次加购失败（Execution context was destroyed），重试多花约 0.6 秒。预检刚开的页面不用刷新。
+            log(f"页面是 {age:.0f} 秒前预检时刚打开的，不用再刷新", tag="main")
             return
         for shop in list(self.shops.values()):
             if shop.busy:
@@ -1512,6 +1530,8 @@ class Bot:
     PAY_WARM_ON_DETECT = 3.0
     EGRESS_EVERY = 60.0
     REFRESH_MIN_LEAD = 20.0
+    REFRESH_FRESH_S = 180.0         # 第 25 轮：预检结束不到这么久，进入窗口时不刷新页面
+    preflight_done: float = 0.0
 
     def ka_delay(self, interval: float) -> float:
         """下一次保活前要等多久。平时 = interval；设置了计划开售时刻（window.start）时按上面的安排避开开售瞬间。
@@ -3502,6 +3522,7 @@ class Bot:
                 await self.time_sync()
                 ok = await self.preflight()
             log(f"预检总耗时 {(time.perf_counter() - t_start) * 1000:.0f}ms", tag="main")
+            self.preflight_done = time.monotonic()
             self.check("Chrome", True, "已连接")
             self.check("推送", bool(cfg.serverchan_sendkey or cfg.discord_webhook or cfg.telegram_bot_token) or None,
                        "已设置" if (cfg.serverchan_sendkey or cfg.discord_webhook or cfg.telegram_bot_token)
@@ -3548,6 +3569,7 @@ def schedule_lines(cfg: Config, now: float, n_items: int, ka_quiet=(2.0, 0.5, 8.
                 f"{cfg.tab_keepalive_seconds:g}s；不会在某个时刻集中做准备动作"]
     T = cfg.window_start.timestamp()
     fmt = lambda x: time.strftime("%H:%M:%S", time.localtime(x))          # noqa: E731
+    fmtp = lambda x: fmt(x) + ("（已过，程序启动时已经在这一步之后）" if x < now - 1 else "")   # noqa: E731
     eff = max(cfg.poll_interval, n_items / cfg.max_rps)
     end = cfg.window_end.timestamp() if cfg.window_end else None
     pre, q0, q1 = ka_quiet
@@ -3561,12 +3583,15 @@ def schedule_lines(cfg: Config, now: float, n_items: int, ka_quiet=(2.0, 0.5, 8.
                  f"（卖家在这段时间提前上架，最多晚 {cfg.idle_poll_interval:g}s 发现）")
     if getattr(cfg, "payment_type", "") == "pixivcoban" and getattr(cfg, "coban_auto_auth", False) \
             and getattr(cfg, "coban_refresh", False) and cfg.lead_seconds >= 15:
-        L.append(f"{fmt(T - cfg.lead_seconds - 45)}：coban 授权超过 20 分钟就重新授权一次（coban 登录固定约 2 小时；"
-                 f"只清 coban 自己的 Cookie、真实点击，pixiv 登录不动）→ 开售后 2 小时内付款页不用再登录")
-    L.append(f"{fmt(T - cfg.lead_seconds)}：进入高频监控（{n_items} 个商品各每 {eff:.2f}s 一次，平均发现延迟约 "
+        c_at = max(now, T - cfg.lead_seconds - 45)
+        L.append(f"{fmt(c_at)}：" + ("离开售不到 1 分钟，不刷新 coban 授权（付款页万一要登录会自动授权，约多 3 秒）"
+                                     if T - c_at < 60 else
+                                     "coban 授权超过 20 分钟就重新授权一次（coban 登录固定约 2 小时；"
+                                     "只清 coban 自己的 Cookie、真实点击，pixiv 登录不动）→ 开售后 2 小时内付款页不用再登录"))
+    L.append(f"{fmtp(T - cfg.lead_seconds)}：进入高频监控（{n_items} 个商品各每 {eff:.2f}s 一次，平均发现延迟约 "
              f"{eff / 2 * 1000:.0f}ms + 一次请求），同时刷新店铺页 / 起跳页（开售前 {refresh_lead:g}s 内不再刷新）")
     if cfg.token_premint:
-        L.append(f"{fmt(T - premint_lead)}：开始准备备用令牌，之后每 90s 换新、用掉立刻补（单独的起跳页里生成）")
+        L.append(f"{fmtp(T - premint_lead)}：开始准备备用令牌，之后每 90s 换新、用掉立刻补（单独的起跳页里生成）")
     L.append(f"{fmt(T - pre)}：最后一次保活；{fmt(T - q0)} ~ {fmt(T + q1)} 保活暂停（避开计划开售那一刻）")
     jst = cfg.window_start.astimezone(timezone(timedelta(hours=9))).strftime("%H:%M")
     L.append(f"{fmt(T)}：计划开售（日本时间 {jst}）")

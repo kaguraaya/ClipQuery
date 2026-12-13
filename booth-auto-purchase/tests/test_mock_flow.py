@@ -1506,6 +1506,84 @@ def round24_units() -> bool:
     return ok1 and ok2 and ok3 and ok4 and ok5 and ok6
 
 
+def round25_units() -> bool:
+    """第 25 轮：多个购买项时必须选（可写备选、0 = 任意；只有一个时不问）；ID 变了按名字找回；
+    预检刚开的页面进入窗口时不刷新（C 轮撞车）；开售安排里标出已经过了的时刻。"""
+    import builtins
+    import tempfile
+    import datetime as _d
+    from types import SimpleNamespace
+    import booth_menu as BM
+    vs = [{"id": 11, "name": "S", "price": 500, "status": "addable_to_cart"},
+          {"id": 22, "name": "L", "price": 900, "status": "addable_to_cart", "type": "digital"}]
+    old_input = builtins.input
+    feed: list = []
+    builtins.input = lambda *_a, **_k: feed.pop(0)
+    try:
+        feed[:] = ["", "7", "2,1"]
+        r1 = BM.pick_variations_menu(vs, [])
+        feed[:] = [""]
+        r2 = BM.pick_variations_menu(vs, [22])
+        feed[:] = ["0"]
+        r3 = BM.pick_variations_menu(vs, [])
+        old_fetch = BM.fetch_item
+        try:
+            BM.fetch_item = lambda i: {"name": "N", "shop": {"subdomain": "s1"}, "description": "",
+                                       "variations": vs[:1]} if i == 5 else {"name": "M", "shop": {"subdomain": "s1"},
+                                                                             "description": "", "variations": vs}
+            feed[:] = ["5", "6", "2", ""]
+            items = BM.ask_items([])
+        finally:
+            BM.fetch_item = old_fetch
+    finally:
+        builtins.input = old_input
+    ok1 = (r1 == {"variation_ids": [22, 11], "variation_names": ["L", "S"]} and r2.get("variation_ids") == [22]
+           and r3 == {} and not feed and "variation_ids" not in items[0] and items[1].get("variation_ids") == [22])
+    p = Path(tempfile.mkdtemp()) / "c.yaml"
+    p.write_text("items: [{id: 6, variation_ids: [22, 11], variation_names: [L, S]}]\n", encoding="utf-8")
+    cfg = common.load_config(p)
+    ok2 = cfg.items[0].variation_names == ["L", "S"]
+    # ID 变了（卖家重建购买项）：按名字找回；没有名字的照旧跳过
+    b = botmod.Bot(make_cfg(items=[common.ItemCfg(id=6, variation_ids=[22, 11], variation_names=["L", "S"])]))
+    st = next(iter(b.items.values()))
+    b._check_vids(st, {"variations": [{"id": 33, "name": "S"}, {"id": 44, "name": "L"}]})
+    b2 = botmod.Bot(make_cfg(items=[common.ItemCfg(id=6, variation_ids=[22])]))
+    st2 = next(iter(b2.items.values()))
+    b2._check_vids(st2, {"variations": [{"id": 44, "name": "L"}]})
+    ok3 = st.cfg.variation_ids == [44, 33] and not st.done and st2.done
+    # 预检刚开的页面：进入窗口时不刷新
+    calls = []
+
+    class P:
+        def is_closed(self):
+            return False
+
+        async def reload(self, **_):
+            calls.append(1)
+
+        async def content(self):
+            return ""
+    b3 = botmod.Bot(make_cfg(route="standard"))
+    b3.shops["s1"] = botmod.Shop(sub="s1", uuid="u")
+    b3.shops["s1"].page = P()
+    b3.preflight_done = time.monotonic()
+    asyncio.run(b3.refresh_tabs())
+    n_fresh = len(calls)
+    b3.preflight_done = time.monotonic() - 600
+    asyncio.run(b3.refresh_tabs())
+    ok4 = n_fresh == 0 and len(calls) == 1
+    now = time.time()
+    T = _d.datetime.fromtimestamp(now + 30, _d.timezone.utc)
+    c = SimpleNamespace(window_start=T, window_end=T + _d.timedelta(minutes=40), lead_seconds=600,
+                        tab_keepalive_seconds=5.0, poll_interval=0.125, max_rps=8, idle_poll_interval=10,
+                        token_premint=True, cancel_watch_minutes=20, after_sold_rps=2, payment_type="pixivcoban",
+                        coban_auto_auth=True, coban_refresh=True)
+    L = botmod.schedule_lines(c, now, 1)
+    ok5 = any("已过" in x and "进入高频" in x for x in L) and any("不刷新 coban" in x for x in L)
+    print("round25 units", ok1, ok2, ok3, ok4, ok5, r1, items)
+    return ok1 and ok2 and ok3 and ok4 and ok5
+
+
 async def coban_refresh_case(mode: str = "ok") -> tuple[bool, dict]:
     """第 24 轮：进入高频窗口前刷新 coban 授权。mock 的 coban 登录绑在 coban.pixiv.net 的 Cookie 上：
     ok = 清掉 coban 自己的 Cookie → 自动授权（真实点击）→ 新 Cookie，users/me 200；
@@ -2211,6 +2289,8 @@ async def main() -> None:
                    await asyncio.to_thread(round22_units)))
     checks.append(("第 23 轮：1 件商品按 max_rps 查、从说明里猜运费、余额日志不带用户 ID、模板跨店核对", round23_units()))
     checks.append(("第 24 轮：模板按实体 / 数字分开存、旧格式兼容、数字运费 0、coban 上次授权时刻、开售安排", round24_units()))
+    checks.append(("第 25 轮：多个购买项必须选（备选 / 0 = 任意；只有一个不问）、ID 变了按名字找回、预检刚开的页面不刷新、已过的时刻",
+                   await asyncio.to_thread(round25_units)))
     for mode, name in (("ok", "清掉 coban 自己的 Cookie → 自动授权（真实点击）→ 新登录；pixiv 的 Cookie 不动"),
                        ("pw", "pixiv 也要密码 → 不输密码，把原来的 coban Cookie 放回，仍是登录的"),
                        ("fresh", "20 分钟内授权过 → 不刷新")):

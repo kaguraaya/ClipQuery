@@ -222,17 +222,43 @@ def ask_items(old: list[dict]) -> list[dict]:
         vs = d.get("variations") or []
         print(f"  「{d.get('name', '')}」 店铺 {d['shop']['subdomain']}")
         for i, v in enumerate(vs, 1):
-            print(f"    {i}. {v.get('name') or '-'}  {v.get('price')}円  状态 {v.get('status')}")
+            kind = "数字" if v.get("type") == "digital" else ""
+            print(f"    {i}. {v.get('name') or '-'}  {v.get('price')}円  状态 {v.get('status')}"
+                  + (f"  （{kind}）" if kind else ""))
         ent = {"id": iid, "label": (d.get("name") or str(iid))[:16], "shop": d["shop"]["subdomain"]}
         hint = ship_from_item(d)
         SHIP_HINTS[iid] = hint
         print(f"  运费：{'猜 ' + str(hint[0]) + ' 円（' + hint[1] + '）' if hint else '说明里没写（商品页本身不显示运费）'}")
         if len(vs) > 1:
-            sel = ask("  要哪一个？（序号；回车 = 任意一个有货的）", "", show_default=False)
-            idx = [int(x) for x in re.findall(r"\d+", sel)]
-            if idx:
-                ent["variation_ids"] = [vs[i - 1]["id"] for i in idx if 1 <= i <= len(vs)]
+            prev = next((it for it in old if it["id"] == iid), {})
+            ent.update(pick_variations_menu(vs, prev.get("variation_ids") or []))
         out.append(ent)
+
+
+def pick_variations_menu(vs: list[dict], prev_ids: list[int]) -> dict:
+    """第 25 轮：一个商品有多个购买项时必须自己选（只有一个时不问，和以前一样）。
+    可以写几个当备选（按顺序优先，只会买一个）；0 = 任意一个有货的。选好的 ID 和名字都存下（ID 变了按名字找回）。
+    对速度没有影响：监控本来就读整个商品的数据，只是从里面挑你选的那个；反而价格确定了，模板提交的金额能猜对。"""
+    keep = [i for i, v in enumerate(vs, 1) if v["id"] in prev_ids]
+    hint = ("回车 = 不改（" + ",".join(map(str, keep)) + "）；") if keep else ""
+    while True:
+        sel = input(f"  这个商品有 {len(vs)} 个购买项，要哪一个？（{hint}填序号；写几个当备选，按顺序优先、只买一个，"
+                    "例如 2,1；0 = 任意一个有货的）：").strip()
+        if not sel and keep:
+            idx = keep
+        else:
+            idx = [int(x) for x in re.findall(r"\d+", sel)]
+        if idx == [0]:
+            print("  ✔ 任意一个有货的（同时有好几个有货时买排在最前面的那个）")
+            return {}
+        idx = list(dict.fromkeys(i for i in idx if 1 <= i <= len(vs)))
+        if not idx:
+            print(f"  请填 1~{len(vs)} 的序号（或 0 = 任意一个）")
+            continue
+        picked = [vs[i - 1] for i in idx]
+        print("  ✔ 选了：" + " → ".join(f"{i}. {v.get('name') or '-'} {v.get('price')}円" for i, v in zip(idx, picked))
+              + ("（前面的优先；同时有货只买第一个）" if len(picked) > 1 else ""))
+        return {"variation_ids": [v["id"] for v in picked], "variation_names": [v.get("name") or "" for v in picked]}
 
 
 # ------------------------------------------------------------------ 配置文件
@@ -438,7 +464,8 @@ def buy_now() -> None:
     print("\n" + "=" * 56)
     print(f"配置：{d.get('name')}")
     for it in cfg.items:
-        print(f"  商品 {it.id} {it.label} {'店铺 ' + it.shop if it.shop else ''}")
+        print(f"  商品 {it.id} {it.label} {'店铺 ' + it.shop if it.shop else ''}"
+              + (f" 购买项 {' → '.join(it.variation_names or map(str, it.variation_ids))}" if it.variation_ids else ""))
     if cfg.window_start:
         print(f"  开售 {cfg.window_start.astimezone(JST):%Y-%m-%d %H:%M} 日本时间"
               f"（本机 {cfg.window_start.astimezone():%H:%M}），提前 {cfg.lead_seconds / 60:.0f} 分钟高频，"

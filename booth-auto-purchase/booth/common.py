@@ -83,6 +83,7 @@ class ItemCfg:
     variation_ids: list[int] = field(default_factory=list)  # 空 = 任意可购买规格
     label: str = ""
     shop: str = ""        # 可选：店铺子域名。商品还没公开（404）时，用它预先打开店铺页、建好连接
+    variation_names: list[str] = field(default_factory=list)  # 第 25 轮：选的购买项名字（ID 对不上时按名字找回）
     shipping: int | None = None   # 第 21 轮：这件商品的运费（日元，用来猜提交金额）；None = 用 checkout.shipping_yen
 
 
@@ -214,6 +215,9 @@ def load_config(path: str | os.PathLike) -> Config:
             for x in items:
                 if x.id == int(it["id"]):
                     x.shop = str(it.get("shop", "") or "").strip()
+                    if not x.variation_names and vids and len(vids) == len(it.get("variation_names") or []):
+                        names = [str(n) for n in it["variation_names"]]
+                        x.variation_names = [names[vids.index(v)] for v in x.variation_ids if v in vids]
     w = raw.get("window", {}) or {}
     poll = raw.get("polling", {}) or {}
     co = raw.get("checkout", {}) or {}
